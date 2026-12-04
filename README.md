@@ -213,10 +213,11 @@ length. This version was checked against Aurral v3.1.0.
 A track at least 30 seconds long qualifies for Aurral history after half its
 duration or four minutes of playback, whichever comes first. Sonix keeps
 pending listens on device storage and retries after reconnecting to the same
-server and account. Aurral v3.1.0 has no idempotent scrobble operation. If the
-server may have received a submission but its response was lost, Sonix shows
-the listen as unconfirmed and does not resend it. Subsonic listens go through
-Aurral for ListenBrainz if its integration is configured. Sonix's own
+server and account. A permission error for one listen delays that listen while
+other listens can still be submitted. Aurral v3.1.0 has no idempotent scrobble
+operation. If the response was lost after the server may have received a
+submission, Sonix shows the listen as unconfirmed and does not resend it.
+Subsonic listens go through Aurral for ListenBrainz if configured. Sonix's own
 ListenBrainz sign-in continues to handle other playback.
 
 ## Building for the device

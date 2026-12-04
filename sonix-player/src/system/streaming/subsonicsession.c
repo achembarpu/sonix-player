@@ -13,6 +13,7 @@
 
 #define OUTBOX_LIMIT 128
 #define OUTBOX_MAGIC "SONIX-SUBSONIC-1"
+#define RETRY_FIRST_SECS 5
 #define RETRY_MAX_SECS 120
 
 typedef struct {
@@ -22,16 +23,38 @@ typedef struct {
 	char unconfirmed;
 } listen_t;
 
+typedef struct {
+	listen_t listen;
+	// Retry timing is process state; only the listen is kept on disk.
+	struct timespec retry_at;
+	int retry_secs;
+} pending_t;
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_once_t changed_once = PTHREAD_ONCE_INIT;
+static pthread_cond_t changed;
+static clockid_t retry_clock = CLOCK_REALTIME;
 static subsonic_profile_t session;
 static unsigned revision;
-static listen_t outbox[OUTBOX_LIMIT];
+static pending_t outbox[OUTBOX_LIMIT];
 static int count;
 static char path[544];
 static bool storage_ok;
 static bool worker_started;
 static bool sending;
+
+static void init_changed(void) {
+	pthread_condattr_t attr;
+	if (pthread_condattr_init(&attr) == 0) {
+		if (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
+			retry_clock = CLOCK_MONOTONIC;
+		}
+		pthread_cond_init(&changed, &attr);
+		pthread_condattr_destroy(&attr);
+	} else {
+		pthread_cond_init(&changed, NULL);
+	}
+}
 
 static bool save_outbox(void) {
 	char tmp[sizeof(path) + 10];
@@ -46,9 +69,11 @@ static bool save_outbox(void) {
 		unlink(tmp);
 		return false;
 	}
-	bool ok = fwrite(OUTBOX_MAGIC, 1, sizeof(OUTBOX_MAGIC), file) == sizeof(OUTBOX_MAGIC) &&
-			  fwrite(outbox, sizeof(*outbox), (size_t)count, file) == (size_t)count && fflush(file) == 0 &&
-			  fsync(fd) == 0;
+	bool ok = fwrite(OUTBOX_MAGIC, 1, sizeof(OUTBOX_MAGIC), file) == sizeof(OUTBOX_MAGIC);
+	for (int i = 0; ok && i < count; i++) {
+		ok = fwrite(&outbox[i].listen, sizeof(listen_t), 1, file) == 1;
+	}
+	ok = ok && fflush(file) == 0 && fsync(fd) == 0;
 	ok = fclose(file) == 0 && ok;
 	if (ok && rename(tmp, path) == 0) {
 		char parent[sizeof(path)];
@@ -95,7 +120,7 @@ static bool load_outbox(void) {
 			 strlen(entry.account) == 64 && memchr(entry.id, '\0', sizeof(entry.id)) && entry.id[0] &&
 			 (entry.unconfirmed == 0 || entry.unconfirmed == 1);
 		if (ok) {
-			outbox[count++] = entry;
+			outbox[count++] = (pending_t){.listen = entry};
 		}
 	}
 	fclose(file);
@@ -120,8 +145,9 @@ typedef struct {
 
 static int find_listen(const listen_t *entry) {
 	for (int i = 0; i < count; i++) {
-		if (outbox[i].time == entry->time && strcmp(outbox[i].account, entry->account) == 0 &&
-			strcmp(outbox[i].id, entry->id) == 0) {
+		const listen_t *listen = &outbox[i].listen;
+		if (listen->time == entry->time && strcmp(listen->account, entry->account) == 0 &&
+			strcmp(listen->id, entry->id) == 0) {
 			return i;
 		}
 	}
@@ -132,13 +158,13 @@ static bool mark_sending(void *user) {
 	delivery_t *delivery = user;
 	pthread_mutex_lock(&lock);
 	int i = find_listen(&delivery->entry);
-	if (i >= 0 && !outbox[i].unconfirmed && delivery->revision == revision) {
+	if (i >= 0 && !outbox[i].listen.unconfirmed && delivery->revision == revision) {
 		// If power is cut after the body leaves, Aurral may already have
 		// recorded the play. v3.1.0 does not deduplicate retry timestamps.
-		outbox[i].unconfirmed = 1;
+		outbox[i].listen.unconfirmed = 1;
 		delivery->claimed = save_outbox();
 		if (!delivery->claimed) {
-			outbox[i].unconfirmed = 0;
+			outbox[i].listen.unconfirmed = 0;
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -150,10 +176,32 @@ static void remove_listen(int i) {
 	count--;
 }
 
-static int pending_listen(void) {
+static struct timespec retry_deadline(int *delay) {
+	struct timespec until;
+	clock_gettime(retry_clock, &until);
+	int seconds = *delay ? *delay : RETRY_FIRST_SECS;
+	until.tv_sec += seconds;
+	*delay = seconds < RETRY_MAX_SECS / 2 ? seconds * 2 : RETRY_MAX_SECS;
+	return until;
+}
+
+static bool before(struct timespec a, struct timespec b) {
+	return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+}
+
+static int pending_listen(struct timespec *wake) {
+	struct timespec now;
+	clock_gettime(retry_clock, &now);
 	for (int i = 0; session.password[0] && i < count; i++) {
-		if (!outbox[i].unconfirmed && strcmp(outbox[i].account, session.account) == 0) {
+		const pending_t *pending = &outbox[i];
+		if (pending->listen.unconfirmed || strcmp(pending->listen.account, session.account) != 0) {
+			continue;
+		}
+		if (!before(now, pending->retry_at)) {
 			return i;
+		}
+		if (!wake->tv_sec || before(pending->retry_at, *wake)) {
+			*wake = pending->retry_at;
 		}
 	}
 	return -1;
@@ -162,15 +210,20 @@ static int pending_listen(void) {
 static void *report_worker(void *unused) {
 	(void)unused;
 	pthread_mutex_lock(&lock);
-	int retry = 5;
+	int server_delay = 0;
 	for (;;) {
-		int i = pending_listen();
+		struct timespec wake = {0};
+		int i = pending_listen(&wake);
 		if (i < 0) {
-			pthread_cond_wait(&changed, &lock);
-			retry = 5;
+			if (wake.tv_sec) {
+				pthread_cond_timedwait(&changed, &lock, &wake);
+			} else {
+				pthread_cond_wait(&changed, &lock);
+			}
+			server_delay = 0;
 			continue;
 		}
-		delivery_t delivery = {.entry = outbox[i], .revision = revision};
+		delivery_t delivery = {.entry = outbox[i].listen, .revision = revision};
 		subsonic_profile_t profile = session;
 		sending = true;
 		pthread_mutex_unlock(&lock);
@@ -182,35 +235,43 @@ static void *report_worker(void *unused) {
 		pthread_mutex_lock(&lock);
 		sending = false;
 		i = find_listen(&delivery.entry);
-		bool rejected = error.status == 429 || error.code == 40 || error.code == 41 || error.code == 50;
+		bool same_session = delivery.revision == revision;
+		bool server_rejected = error.status == 429 || error.code == 40 || error.code == 41;
+		bool listen_rejected = error.code == 50;
 		if (i >= 0 && ok) {
 			remove_listen(i);
 			// A failed save leaves the durable record unconfirmed rather
 			// than replaying an already acknowledged listen on reboot.
 			save_outbox();
-		} else if (i >= 0 && delivery.claimed && rejected) {
-			outbox[i].unconfirmed = 0;
+		} else if (i >= 0 && delivery.claimed && (server_rejected || listen_rejected)) {
+			pending_t *pending = &outbox[i];
+			pending->listen.unconfirmed = 0;
 			if (!save_outbox()) {
-				outbox[i].unconfirmed = 1;
+				pending->listen.unconfirmed = 1;
+			} else if (listen_rejected && same_session) {
+				// Permission to submit this listen may change. Retry it later
+				// while allowing other listens on the account through.
+				pending->retry_at = retry_deadline(&pending->retry_secs);
 			}
 		}
 
-		if (!ok && revision == delivery.revision && (!delivery.claimed || rejected)) {
-			struct timespec until;
-			clock_gettime(CLOCK_REALTIME, &until);
-			until.tv_sec += retry;
+		if (!ok && same_session && (!delivery.claimed || server_rejected)) {
+			struct timespec until = retry_deadline(&server_delay);
 			// A new listen does not reset a server outage's backoff.
 			while (revision == delivery.revision && pthread_cond_timedwait(&changed, &lock, &until) == 0) {
 			}
-			retry = retry < RETRY_MAX_SECS / 2 ? retry * 2 : RETRY_MAX_SECS;
+			if (revision != delivery.revision) {
+				server_delay = 0;
+			}
 		} else {
-			retry = 5;
+			server_delay = 0;
 		}
 	}
 	return NULL;
 }
 
 void subsonic_session_set(const subsonic_profile_t *profile) {
+	pthread_once(&changed_once, init_changed);
 	pthread_mutex_lock(&lock);
 	subsonic_clear(&session, sizeof(session));
 	if (profile) {
@@ -250,15 +311,16 @@ bool subsonic_note_listen(const char *account, const char *id, long long started
 		int slot = count;
 		if (count == OUTBOX_LIMIT && !sending) {
 			for (int i = 0; i < count; i++) {
-				if (outbox[i].unconfirmed && (slot == count || outbox[i].time < outbox[slot].time)) {
+				if (outbox[i].listen.unconfirmed &&
+					(slot == count || outbox[i].listen.time < outbox[slot].listen.time)) {
 					slot = i;
 				}
 			}
 		}
 		if (slot < OUTBOX_LIMIT) {
 			bool append = slot == count;
-			listen_t previous = outbox[slot];
-			outbox[slot] = entry;
+			pending_t previous = outbox[slot];
+			outbox[slot] = (pending_t){.listen = entry};
 			count += append;
 			ok = save_outbox();
 			if (!ok) {
@@ -276,8 +338,9 @@ void subsonic_listen_status(int *pending, int *unconfirmed) {
 	*pending = *unconfirmed = 0;
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < count; i++) {
-		if (strcmp(outbox[i].account, session.account) == 0) {
-			if (outbox[i].unconfirmed) {
+		const listen_t *listen = &outbox[i].listen;
+		if (strcmp(listen->account, session.account) == 0) {
+			if (listen->unconfirmed) {
 				(*unconfirmed)++;
 			} else {
 				(*pending)++;

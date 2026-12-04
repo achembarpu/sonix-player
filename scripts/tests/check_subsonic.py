@@ -17,6 +17,7 @@ from urllib.parse import parse_qs
 REPO = Path(__file__).resolve().parents[2]
 PLAYER = REPO / "sonix-player"
 SONG = "song:name%3AArtist%20%26%20Title"
+SECOND_SONG = "song:second"
 USER = "fixture+listener"
 PASSWORD = "fixture-secret"
 TIME_MS = "1796000123000"
@@ -88,8 +89,15 @@ class Fixture(BaseHTTPRequestHandler):
                 self.server.release_slow.set()
                 self.send(b"music", "audio/flac")
         elif self.path.endswith("/scrobble.view"):
-            assert form["id"] == SONG and form["time"] == TIME_MS and form["submission"] == "true"
-            self.server.submissions.append(form["id"])
+            song = form["id"]
+            item_retry = self.path.startswith("/item-retry/")
+            assert song == SONG or (item_retry and song == SECOND_SONG)
+            assert form["time"] == (TIME_MS if song == SONG else str(int(TIME_MS) + 1000))
+            assert form["submission"] == "true"
+            self.server.submissions.append(song)
+            if item_retry and self.server.submissions == [SONG]:
+                self.json(status="failed", error={"code": 50})
+                return
             if self.path.startswith("/ambiguous/"):
                 return  # The server may have inserted the event before the reply was lost.
             if self.path.startswith("/retry/") and len(self.server.submissions) == 1:
@@ -186,10 +194,15 @@ def main():
         outbox.unlink()
 
         with serve(right_cert, right_key) as (server, url):
+            run("item-retry", url + "/item-retry")
+            assert server.submissions == [SONG, SECOND_SONG, SONG], server.submissions
+        outbox.unlink()
+
+        with serve(right_cert, right_key) as (server, url):
             run("uncertain", url + "/ambiguous")
             run("uncertain-restart", url + "/ambiguous")
             assert server.submissions == [SONG]
-        print("PASS durable offline delivery, retry after explicit rejection and no replay after an ambiguous reply")
+        print("PASS durable offline delivery, server and per-listen retries, and no replay after an ambiguous reply")
 
 
 if __name__ == "__main__":

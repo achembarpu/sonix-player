@@ -14,6 +14,7 @@
 #include "src/system/streaming/subsonicsession.h"
 
 #define SONG "song:name%3AArtist%20%26%20Title"
+#define SECOND_SONG "song:second"
 #define USER "fixture+listener"
 #define PASSWORD "fixture-secret"
 #define TIME_MS 1796000123000LL
@@ -175,12 +176,17 @@ int main(int argc, char **argv) {
 	} else {
 		subsonic_session_init(settings);
 		subsonic_session_set(&profile);
-		if (strcmp(mode, "queue") == 0 || strcmp(mode, "uncertain") == 0 || strcmp(mode, "retry") == 0) {
+		bool item_retry = strcmp(mode, "item-retry") == 0;
+		if (strcmp(mode, "queue") == 0 || strcmp(mode, "uncertain") == 0 || strcmp(mode, "retry") == 0 ||
+			item_retry) {
 			assert(subsonic_note_listen(profile.account, SONG, TIME_MS));
+		}
+		if (item_retry) {
+			assert(subsonic_note_listen(profile.account, SECOND_SONG, TIME_MS + 1000));
 		}
 		if (strcmp(mode, "uncertain") == 0 || strcmp(mode, "uncertain-restart") == 0) {
 			wait_for_outbox(0, 1);
-		} else if (strcmp(mode, "drain") == 0 || strcmp(mode, "retry") == 0) {
+		} else if (strcmp(mode, "drain") == 0 || strcmp(mode, "retry") == 0 || item_retry) {
 			wait_for_outbox(0, 0);
 		}
 	}
