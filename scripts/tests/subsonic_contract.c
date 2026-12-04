@@ -1,0 +1,189 @@
+#include <assert.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "src/system/core/config.h"
+#include "src/system/decode/growfile.h"
+#include "src/system/streaming/subsonic.h"
+#include "src/system/streaming/subsonicplay.h"
+#include "src/system/streaming/subsonicsession.h"
+
+#define SONG "song:name%3AArtist%20%26%20Title"
+#define USER "fixture+listener"
+#define PASSWORD "fixture-secret"
+#define TIME_MS 1796000123000LL
+
+static const char *card_root;
+static char paths[3][512];
+static char notice[192];
+static int resumed;
+
+const char *tr(const char *text) { return text; }
+const char *storage_sd_root(void) { return card_root; }
+bool storage_sd_ready(void) { return true; }
+bool storage_sd_writable(void) { return true; }
+void audio_stop(void) { subsonic_play_cancel_except(NULL); }
+void audio_get_current_file(char *out, size_t size) { snprintf(out, size, "%s", paths[1]); }
+void gui_notify_popup(const char *text) { snprintf(notice, sizeof(notice), "%s", text); }
+
+typedef struct {
+	void (*call)(void *);
+	void *arg;
+} posted_t;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
+static posted_t posted;
+
+bool gui_post(void (*call)(void *), void *arg) {
+	pthread_mutex_lock(&lock);
+	assert(!posted.call);
+	posted = (posted_t){call, arg};
+	pthread_cond_signal(&available);
+	pthread_mutex_unlock(&lock);
+	return true;
+}
+
+static posted_t take_post(void) {
+	struct timespec deadline;
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_sec += 4;
+	pthread_mutex_lock(&lock);
+	while (!posted.call) {
+		assert(pthread_cond_timedwait(&available, &lock, &deadline) == 0);
+	}
+	posted_t result = posted;
+	posted = (posted_t){0};
+	pthread_mutex_unlock(&lock);
+	return result;
+}
+
+void device_state_play_list(const char *const *list, int count, int start) {
+	assert(count == 3 && start == 0);
+	for (int i = 0; i < count; i++) {
+		snprintf(paths[i], sizeof(paths[i]), "%s", list[i]);
+	}
+	assert(!subsonic_play_prepare(paths[start], -1));
+}
+
+void device_state_resume_prepared(const char *path, double position) {
+	assert(strcmp(path, paths[1]) == 0 && position == 8.5);
+	assert(subsonic_play_prepare(path, position));
+	resumed++;
+}
+
+static void browse(const subsonic_profile_t *profile) {
+	subsonic_error_t error;
+	assert(subsonic_ping(profile, &error));
+	subsonic_list_t list;
+	assert(subsonic_list(profile, SUBSONIC_ALBUMS, "", 30, &list, &error));
+	assert(list.count == 1 && !list.more);
+	assert(strcmp(list.items[0].title, "Café") == 0);
+	assert(strcmp(list.items[0].id, "album:name%3A1") == 0);
+	free(list.items);
+	assert(subsonic_list(profile, SUBSONIC_ALBUM_TRACKS, "album:name%3A1", 0, &list, &error));
+	assert(list.count == 1 && strcmp(list.items[0].id, SONG) == 0);
+	assert(strcmp(list.items[0].artist, "Fixture artist") == 0);
+	free(list.items);
+
+	assert(subsonic_list(profile, SUBSONIC_PLAYLISTS, "", 0, &list, &error));
+	assert(list.count == 1 && strcmp(list.items[0].id, "shared:one%3Atwo") == 0);
+	free(list.items);
+	assert(subsonic_list(profile, SUBSONIC_PLAYLIST_TRACKS, "shared:one%3Atwo", 0, &list, &error));
+	assert(list.count == 3 && strcmp(list.items[1].id, SONG) == 0 && list.items[1].duration == 120);
+	assert(strcmp(subsonic_extension(&list.items[1]), "flac") == 0);
+
+	http_stream_t stream;
+	assert(subsonic_stream(profile, SONG, &stream, &error));
+	char audio[5];
+	assert(stream.content_length == sizeof(audio));
+	assert(http_stream_read(&stream, audio, sizeof(audio)) == sizeof(audio));
+	assert(memcmp(audio, "music", sizeof(audio)) == 0);
+	http_stream_close(&stream);
+
+	subsonic_session_set(profile);
+	subsonic_play_init();
+	assert(subsonic_play_list(&list, 0));
+	posted_t ready = take_post();
+	assert(growfile_is_growing(paths[0]));
+
+	// Change track before the pending GUI callback. It must not play the
+	// stale track, and the next transfer must not wait on the old socket.
+	assert(!subsonic_play_prepare(paths[1], 8.5));
+	ready.call(ready.arg);
+	assert(resumed == 0);
+	ready = take_post();
+	ready.call(ready.arg);
+	assert(resumed == 1);
+	assert(access(paths[0], F_OK) != 0);
+
+	assert(!subsonic_play_prepare(paths[2], -1));
+	posted_t failed = take_post();
+	failed.call(failed.arg);
+	assert(resumed == 1 && subsonic_play_failed(paths[2]));
+	assert(strcmp(notice, "subsonic_stream_interrupted") == 0);
+	free(list.items);
+}
+
+static void wait_for_outbox(int expected_pending, int expected_unconfirmed) {
+	struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 1000; i++) {
+		bool busy = subsonic_reporting_busy();
+		int pending, unconfirmed;
+		subsonic_listen_status(&pending, &unconfirmed);
+		if (!busy && pending == expected_pending && unconfirmed == expected_unconfirmed) {
+			return;
+		}
+		nanosleep(&delay, NULL);
+	}
+	assert(!"unexpected outbox state");
+}
+
+int main(int argc, char **argv) {
+	assert(argc == 7);
+	const char *mode = argv[1], *url = argv[2], *ca = argv[3], *settings = argv[4], *user = argv[6];
+	card_root = argv[5];
+	signal(SIGPIPE, SIG_IGN);
+	config_init(settings);
+	config_set("network", "ca_bundle", ca);
+	subsonic_profile_t profile;
+	assert(!subsonic_profile_create(&profile, "http://localhost", USER, PASSWORD));
+	assert(!subsonic_profile_create(&profile, "https://u@localhost", USER, PASSWORD));
+	assert(!subsonic_profile_create(&profile, "https://localhost/a?b=c", USER, PASSWORD));
+	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
+	subsonic_error_t error;
+
+	if (strcmp(mode, "browse") == 0) {
+		browse(&profile);
+	} else if (strcmp(mode, "auth-fail") == 0) {
+		assert(!subsonic_ping(&profile, &error));
+		assert(error.code == 41 && strcmp(error.text, "subsonic_auth_failed") == 0);
+	} else if (strcmp(mode, "redirect") == 0) {
+		assert(!subsonic_ping(&profile, &error));
+		assert(error.status == 307 && strcmp(error.text, "subsonic_redirect") == 0);
+		http_stream_t stream;
+		assert(!subsonic_stream(&profile, SONG, &stream, &error));
+		assert(error.status == 307);
+	} else if (strcmp(mode, "tls-fail") == 0) {
+		assert(!subsonic_ping(&profile, &error));
+		assert(strncmp(error.text, "tls_cert_", 9) == 0);
+	} else {
+		subsonic_session_init(settings);
+		subsonic_session_set(&profile);
+		if (strcmp(mode, "queue") == 0 || strcmp(mode, "uncertain") == 0 || strcmp(mode, "retry") == 0) {
+			assert(subsonic_note_listen(profile.account, SONG, TIME_MS));
+		}
+		if (strcmp(mode, "uncertain") == 0 || strcmp(mode, "uncertain-restart") == 0) {
+			wait_for_outbox(0, 1);
+		} else if (strcmp(mode, "drain") == 0 || strcmp(mode, "retry") == 0) {
+			wait_for_outbox(0, 0);
+		}
+	}
+	subsonic_clear(&profile, sizeof(profile));
+	return 0;
+}

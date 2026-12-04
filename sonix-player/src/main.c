@@ -43,6 +43,8 @@
 #include "src/system/input/keymap.h"
 #include "src/system/streaming/qobuz.h"
 #include "src/system/streaming/tidal.h"
+#include "src/system/streaming/subsonicplay.h"
+#include "src/system/streaming/subsonicsession.h"
 #include "src/system/remote/dlna.h"
 #include "src/system/gearboy/gbdb.h"
 #include "src/system/gearboy/gearboy.h"
@@ -1896,6 +1898,8 @@ int main(int argc, char **argv) {
 	bool first_start = stat(config_file, &config_st) != 0;
 #endif
 	config_init(config_file);
+	subsonic_session_init(config_path());
+	subsonic_play_init();
 
 	// A start by the cable is the charging screen alone, until the power key is
 	// held: before anything else opens the display, the keys or the audio.
@@ -2017,13 +2021,13 @@ int main(int argc, char **argv) {
 	// taking over that job, which is what manage_mount does; the player still
 	// stays out of the way if it finds the card already mounted.
 	storage_config_t storage_cfg = {
-		// Both NULL: the player probes the block devices and the mount-point
-		// names the stock firmware uses and reports what it found in the log.
 		.device = NULL,
-		.mount_point = NULL,
 #ifdef HOST_BUILD
-		.manage_mount = false, // never touch the developer's own filesystem
+		.mount_point = music_path,
+		.manage_mount = false,
 #else
+		// Probe the block devices and mount points used by the stock firmware.
+		.mount_point = NULL,
 		.manage_mount = true,
 #endif
 	};
@@ -2178,6 +2182,9 @@ int main(int argc, char **argv) {
 	const char *card_root = storage_sd_root();
 	qobuzcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	tidalcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
+	if (storage_sd_ready()) {
+		subsonic_play_card_ready(card_root);
+	}
 	podcastcache_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	podcastsubs_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);
 	podcaststate_set_root(card_root && card_root[0] ? card_root : gui_cfg.sd_root_path);

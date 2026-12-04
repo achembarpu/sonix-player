@@ -185,6 +185,40 @@ The device's buttons are on the keyboard:
 | `SONIX_AIRPODS_FAKE` | a pair of AirPods to show without any Bluetooth: model, three battery levels and the noise mode |
 
 
+## Subsonic
+
+In **Streaming → Subsonic → Subsonic connection**, enter the server's base
+HTTPS URL and your local Aurral username and password. Use the certificate's
+DNS name in the URL. Sonix remembers the URL and username and asks for the
+password again when it restarts. If Aurral rejects a local account's token, sign
+in to Aurral once using the local password, then try again on Sonix. An account
+created through another sign-in provider needs a local password for Subsonic.
+
+The player's Wi-Fi must resolve the name to a reachable IPv4 address and reach
+the HTTPS port. The device clock must be correct, and the server's certificate
+chain and name must verify. Sonix uses its existing trust bundle. If needed, put
+a suitable CA bundle at `<card>/.local/cacert.pem` or set the absolute
+`[network] ca_bundle` path in `device_config.ini`, then restart the player.
+The connection test uses the same TLS checks as playback and does not follow
+redirects.
+
+Choose an album or playlist and tap a track to start the queue at that track.
+Playback needs a writable microSD card for the current track's temporary audio.
+FLAC and MP3 can start while buffering. Other supported formats open once the
+file is in hand. A track interrupted by a Wi-Fi drop can be restarted with
+Play. Sonix browses albums in pages and shows up to 512 items per playlist or
+album. The server must support form POST and original audio with a content
+length. This version was checked against Aurral v3.1.0.
+
+A track at least 30 seconds long qualifies for Aurral history after half its
+duration or four minutes of playback, whichever comes first. Sonix keeps
+pending listens on device storage and retries after reconnecting to the same
+server and account. Aurral v3.1.0 has no idempotent scrobble operation. If the
+server may have received a submission but its response was lost, Sonix shows
+the listen as unconfirmed and does not resend it. Subsonic listens go through
+Aurral for ListenBrainz if its integration is configured. Sonix's own
+ListenBrainz sign-in continues to handle other playback.
+
 ## Building for the device
 
 ### What you need

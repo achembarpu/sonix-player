@@ -14,6 +14,9 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/radio.h"
+#include "src/system/streaming/subsonicplay.h"
+#include "src/system/streaming/subsonicsession.h"
+#include "src/gui/shell/gui.h"
 
 #define TICK_MS 1000
 
@@ -40,6 +43,11 @@
 static struct {
 	char file[512];
 	unsigned generation;
+	unsigned serial;
+	bool subsonic;
+	char subsonic_id[SUBSONIC_ID_SIZE];
+	char subsonic_account[65];
+	int subsonic_duration;
 	bool skip;
 	bool counted; // already added to the library's play count
 	bool was_playing;
@@ -81,9 +89,14 @@ static void end_play(void) {
 	play.was_playing = false;
 }
 
-static void start_play(const char *file, double position, bool skip, double t) {
+static void start_play(const char *file, double position, bool skip, double t, unsigned serial) {
 	snprintf(play.file, sizeof(play.file), "%s", file);
 	play.generation++;
+	play.serial = serial;
+	play.subsonic = subsonic_play_owns(file);
+	play.subsonic_id[0] = '\0';
+	play.subsonic_duration = 0;
+	subsonic_play_identity(file, play.subsonic_id, play.subsonic_account, &play.subsonic_duration);
 	play.skip = skip;
 	play.counted = false;
 	play.was_playing = true;
@@ -124,16 +137,22 @@ static void tick_cb(lv_timer_t *timer) {
 
 	double t = boot_seconds();
 	bool same = play.file[0] && strcmp(play.file, file) == 0;
-	bool again = same && position < AGAIN_NEAR_START_SECS && position + AGAIN_BACK_SECS < play.last_position;
+	unsigned serial = device_state_play_serial();
+	bool again = same && (play.subsonic ? serial != play.serial :
+						 position < AGAIN_NEAR_START_SECS && position + AGAIN_BACK_SECS < play.last_position);
 
 	if (playing && file[0] && (!same || again)) {
-		start_play(file, position, skip, t);
+		start_play(file, position, skip, t, serial);
 	} else if (!same) {
 		end_play();
 	} else {
 		if (playing && play.was_playing) {
 			double step = t - play.last_tick;
-			if (step > 0 && step < STEP_MAX_SECS) {
+			// A growing file can be marked playing while it waits on Wi-Fi.
+			// Count only plausible progress on either side of this tick.
+			double advance = position - play.last_position;
+			if (step > 0 && step < STEP_MAX_SECS &&
+				(!play.subsonic || (advance > 0 && advance < step + 1.0))) {
 				play.listened += step;
 			}
 		}
@@ -149,10 +168,18 @@ static void tick_cb(lv_timer_t *timer) {
 			play.duration = duration;
 		}
 		take_tags();
-		counts = !play.skip && playcount_play_counts(play.duration, play.listened);
+		double length = play.subsonic && play.subsonic_duration > 0 ? play.subsonic_duration : play.duration;
+		counts = !play.skip && playcount_play_counts(length, play.listened);
 		if (counts && !play.counted) {
 			play.counted = true;
-			library_note_play(play.file);
+			if (play.subsonic) {
+				if (play.subsonic_id[0] &&
+					!subsonic_note_listen(play.subsonic_account, play.subsonic_id, play.real_start * 1000)) {
+					gui_notify_popup("subsonic_history_failed");
+				}
+			} else {
+				library_note_play(play.file);
+			}
 		}
 	}
 
@@ -177,6 +204,8 @@ static void tick_cb(lv_timer_t *timer) {
 		lastfm_note_play(&now);
 	}
 	if (listenbrainz) {
+		// Aurral can deliver its own Subsonic history to ListenBrainz.
+		now.skip |= live && play.subsonic;
 		listenbrainz_note_play(&now);
 	}
 }

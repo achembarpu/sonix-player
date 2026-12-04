@@ -3,18 +3,8 @@
 
 #include <stddef.h>
 
-// MD5, for one reason: Qobuz signs the request for a track's URL with it. Not a
-// choice made here, and not a defensible one in 2026 -- MD5 has been broken for
-// collisions for twenty years -- but it protects nothing here: it is the lock
-// the service puts on its own door, and getting in means holding the key it
-// asks for.
-//
-// Written here rather than taken from the libcrypto the device already carries
-// (see tls.h) because it is a hundred and twenty dependency-free lines testable
-// against the RFC 1321 vectors, and there is no reason for playing a track to
-// depend on a library loading.
-//
-// Not to be used for anything that must withstand an attacker.
+// MD5 for compatibility with the Qobuz request and Subsonic token protocols.
+// It does not provide transport security or safe password storage.
 
 #define MD5_DIGEST_LEN 16
 #define MD5_HEX_LEN 33 // 32 characters plus the terminator

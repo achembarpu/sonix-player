@@ -51,6 +51,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/core/utils.h"
 #include "src/system/audio/waveform.h"
@@ -501,7 +502,14 @@ static void apply_live_mode(bool live) {
 // Dresses the player for a book or for a track. Cheap and idempotent, like
 // apply_live_mode(): called from every now-playing refresh and from the poll,
 // and does nothing at all unless the answer changed.
-static void apply_audiobook_mode(bool book, bool podcast) {
+static void apply_audiobook_mode(bool book, bool podcast, bool subsonic) {
+	if (fav_btn_obj) {
+		lv_obj_set_hidden(fav_btn_obj, book || subsonic);
+	}
+	if (layout_alt_now && alt_fav_circle) {
+		lv_obj_set_hidden(alt_fav_circle, subsonic);
+	}
+
 	// Whether this book is marked up decides what the chapter button does, not
 	// whether it is there. A folder book's files are its chapters.
 	bool chapters = book && (audiobook_chapter_count() > 0 || audiobook_part_count() > 1);
@@ -561,13 +569,6 @@ static void apply_audiobook_mode(bool book, bool podcast) {
 	// star makes everywhere, "find this again without searching". Repeat still
 	// goes: a queue of episodes is not an album, and looping the last twenty
 	// instalments is nothing anybody asks for.
-	if (fav_btn_obj) {
-		if (book) {
-			lv_obj_set_hidden(fav_btn_obj, true);
-		} else {
-			lv_obj_set_hidden(fav_btn_obj, false);
-		}
-	}
 	if (repeat_btn_obj) {
 		if (book || podcast) {
 			lv_obj_set_hidden(repeat_btn_obj, true);
@@ -1228,7 +1229,7 @@ static bool playing_local_file(const device_state_t *state) {
 		return false;
 	}
 	const char *f = state->current_file;
-	return !qobuzcache_owns(f) && !tidalcache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
+	return !qobuzcache_owns(f) && !tidalcache_owns(f) && !subsonic_play_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
 		   !dlna_owns_playback();
 }
 
@@ -3556,7 +3557,8 @@ static void refresh_now_playing(void) {
 	// and the first one forgotten leaves the player dressed as a podcast over
 	// a song.
 	apply_audiobook_mode(!state.live && audiobook_is_playing(),
-						 !state.live && podcastcache_is_episode(state.current_file));
+						 !state.live && podcastcache_is_episode(state.current_file),
+						 !state.live && subsonic_play_owns(state.current_file));
 
 	if (state.live) {
 		// The station on top, what it says is on air underneath -- the same
@@ -3846,7 +3848,7 @@ static void fav_btn_event_cb(lv_event_t *e) {
 
 	device_state_t state;
 	device_state_get(&state);
-	if (!state.current_file[0]) {
+	if (!state.current_file[0] || subsonic_play_owns(state.current_file)) {
 		return;
 	}
 
@@ -3910,6 +3912,11 @@ static void update_format_label(const device_state_t *state) {
 		} else {
 			lv_label_set_text(format_label, "");
 		}
+		return;
+	}
+
+	if (subsonic_play_owns(state->current_file) && subsonic_play_waiting()) {
+		lv_label_set_text(format_label, tr("loading"));
 		return;
 	}
 
@@ -4207,7 +4214,8 @@ static void update_progress(void) {
 	// by which the track can change, and the first one forgotten leaves the
 	// player dressed as a podcast over a song.
 	apply_audiobook_mode(!state.live && audiobook_is_playing(),
-						 !state.live && podcastcache_is_episode(state.current_file));
+						 !state.live && podcastcache_is_episode(state.current_file),
+						 !state.live && subsonic_play_owns(state.current_file));
 	update_format_label(&state); // the rate/bits settle shortly after the start
 
 	// The status LED follows playback promptly from here (the battery poll

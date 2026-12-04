@@ -126,6 +126,10 @@ void device_state_add_prepare_cb(device_state_prepare_cb cb);
 // Jump to entry `index` of the current queue.
 bool device_state_play_queue_index(int index);
 
+// Completes a preparation only if the requested queue entry is still selected.
+void device_state_resume_prepared(const char *path, double position);
+unsigned device_state_play_serial(void);
+
 // Call when the current track has finished on its own (see
 // device_state_take_completion). Advances the folder queue according to the
 // active playback mode and starts the next track; returns true if playback

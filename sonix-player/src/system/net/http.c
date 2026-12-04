@@ -615,24 +615,10 @@ static void host_header_value(const url_t *u, char *out, size_t size) {
 	}
 }
 
-// One request/response, no redirect handling. `location` is filled when the
-// status is a redirect.
-static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *out_len, size_t limit,
-					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
-					 size_t err_size) {
+static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req) {
 	const char *method = req->method && req->method[0] ? req->method : "GET";
 	const char *extra_headers = req->extra_headers;
-	bool want_error_body = req->want_error_body;
-
-	size_t body_len = 0;
-	if (req->body) {
-		body_len = req->body_len ? req->body_len : strlen(req->body);
-	}
-
-	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
-		return false;
-	}
+	size_t body_len = req->body ? (req->body_len ? req->body_len : strlen(req->body)) : 0;
 
 	// HTTP/1.0: a 1.0 request may not be answered with a chunked body, so the
 	// common case stays simple. Chunked is handled below anyway, because
@@ -671,15 +657,31 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// request would put bytes from past the end of the stack on the wire. It
 	// fits with room today; this check keeps it fitting when someone adds a
 	// longer header.
-	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(&conn, request, (size_t)n)) {
-		conn_close(&conn);
+	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(conn, request, (size_t)n)) {
 		return false;
 	}
 
 	// The body goes out as a separate write rather than concatenated into
 	// `request`: a long body would overflow that buffer silently, and snprintf
 	// would truncate a request that has already declared its length.
-	if (body_len > 0 && !conn_write_all(&conn, req->body, body_len)) {
+	if (body_len > 0 && ((req->before_body && !req->before_body(req->before_body_user)) ||
+						 !conn_write_all(conn, req->body, body_len))) {
+		return false;
+	}
+
+	return true;
+}
+
+// One request/response, no redirect handling. `location` is filled when the
+// status is a redirect.
+static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *out_len, size_t limit,
+					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
+					 size_t err_size) {
+	conn_t conn;
+	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+		return false;
+	}
+	if (!send_request(&conn, u, req)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -701,8 +703,8 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// Any 2xx is fine for callers that allow a missing body: a DELETE's
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
-	if (!ok_status && !(want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, u->path, status);
+	if (!ok_status && !(req->want_error_body && status >= 400 && status < 500)) {
+		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->direct_https ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (!last_error[0]) {
@@ -734,7 +736,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				// Less than promised: the response is broken, not short.
 				// Delivering it anyway means half a JPEG or, worse, an audio
 				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, u->path);
+				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->direct_https ? "" : u->path);
 				conn_close(&conn);
 				free(body.data);
 				return false;
@@ -757,7 +759,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, req->direct_https ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -794,6 +796,21 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 	}
 
 	clear_last_error();
+
+	if (req->direct_https) {
+		url_t u;
+		if (!url_parse(url, &u) || !u.secure) {
+			return false;
+		}
+		int status = 0;
+		char location[1], err[192];
+		bool ok = get_once(&u, req, out, out_len, limit, timeout_secs, &status, location, sizeof(location),
+						   err, sizeof(err));
+		if (status_out) {
+			*status_out = status;
+		}
+		return ok;
+	}
 
 	char current[2600];
 	snprintf(current, sizeof(current), "%s", url);
@@ -983,6 +1000,48 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 		}
 	}
 	return false;
+}
+
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+						   int *status_out) {
+	memset(st, 0, sizeof(*st));
+	st->fd = -1;
+	*status_out = 0;
+	clear_last_error();
+
+	url_t u;
+	conn_t conn;
+	char err[192];
+	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+		return false;
+	}
+	const http_req_t req = {.method = "POST", .body = form};
+	if (!send_request(&conn, &u, &req)) {
+		conn_close(&conn);
+		return false;
+	}
+	char headers[HTTP_HEADER_BUFFER];
+	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len);
+	char length[32], encoding[64];
+	char *end;
+	if (*status_out != 200 || header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) ||
+		(header_value(headers, "Content-Encoding", encoding, sizeof(encoding)) &&
+		 strcasecmp(encoding, "identity") != 0) ||
+		!header_value(headers, "Content-Length", length, sizeof(length))) {
+		conn_close(&conn);
+		return false;
+	}
+	errno = 0;
+	long bytes = strtol(length, &end, 10);
+	if (errno || *end || bytes <= 0 || bytes < st->lead_len) {
+		conn_close(&conn);
+		return false;
+	}
+	header_value(headers, "Content-Type", st->content_type, sizeof(st->content_type));
+	st->fd = conn.fd;
+	st->tls = conn.tls;
+	st->content_length = bytes;
+	return true;
 }
 
 // Reads exactly `len` raw bytes (lead buffer first, then the socket).

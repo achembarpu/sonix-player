@@ -1,5 +1,7 @@
 #include "device_state.h"
 
+#include <stdatomic.h>
+
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/readahead.h"
@@ -20,6 +22,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonicplay.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -143,7 +146,7 @@ static bool remember_enabled(void) { return config_get_int("player", "remember_t
 // position, and a streaming cache file will not exist at the next boot.
 static bool remember_worth_saving(const device_state_t *state) {
 	return !state->live && state->current_file[0] && !qobuzcache_owns(state->current_file) &&
-		   !tidalcache_owns(state->current_file);
+		   !tidalcache_owns(state->current_file) && !subsonic_play_owns(state->current_file);
 }
 
 void device_state_remember_restored(const char *path, double position) {
@@ -274,6 +277,12 @@ void device_state_get(device_state_t *out) {
 		// The loaded track is still known here; report it, stopped. Pressing
 		// play then restarts it, which is what the button already does from a
 		// stopped state.
+		if (out->status == AUDIO_STATUS_STOPPED && subsonic_play_owns(current_metadata_file) &&
+			strcmp(out->current_file, current_metadata_file) != 0) {
+			snprintf(out->current_file, sizeof(out->current_file), "%s", current_metadata_file);
+			out->progress_current_secs = out->progress_total_secs = 0;
+			out->stream_sample_rate = out->stream_channels = 0;
+		}
 		if (!out->current_file[0] && current_metadata_file[0]) {
 			snprintf(out->current_file, sizeof(out->current_file), "%s", current_metadata_file);
 		}
@@ -398,9 +407,8 @@ static void queue_persist(void) {
 		}
 		// A streaming queue is not saved: the files are transient (the caches
 		// empty themselves) and the next boot would restore a queue of paths
-		// that no longer exist, mixed in with the user's own tracks. Both
-		// services, for the same reason.
-		if (qobuzcache_owns(path) || tidalcache_owns(path)) {
+		// that no longer exist, mixed in with the user's own tracks.
+		if (qobuzcache_owns(path) || tidalcache_owns(path) || subsonic_play_owns(path)) {
 			from_stream = true;
 			break;
 		}
@@ -506,11 +514,19 @@ static void history_leave_for(const char *next, double position) {
 	}
 }
 
+static atomic_uint play_serial;
+
+unsigned device_state_play_serial(void) { return atomic_load_explicit(&play_serial, memory_order_relaxed); }
+
 // `restored`: put back by a reboot, paused, and not played again until play is
 // pressed.
 static void note_started(bool restored) {
+	if (!restored) {
+		atomic_fetch_add_explicit(&play_serial, 1, memory_order_relaxed);
+	}
 	snprintf(started_file, sizeof(started_file), "%s", current_metadata_file);
-	bool kept_out = audiobook_is_playing() || podcastcache_is_episode(current_metadata_file) || dlna_owns_path(current_metadata_file);
+	bool kept_out = audiobook_is_playing() || podcastcache_is_episode(current_metadata_file) || dlna_owns_path(current_metadata_file) ||
+					   subsonic_play_owns(current_metadata_file);
 	playhistory_started(current_metadata_file, current_metadata.title, metadata_shown_artist(&current_metadata), kept_out, restored);
 }
 
@@ -564,6 +580,10 @@ static void load_and_play_at(const char *filepath, double position) {
 	replaygain_load(&current_metadata);
 	apply_track_speed();
 
+	if (!subsonic_play_prepare(current_metadata_file, position)) {
+		return;
+	}
+
 	// The file may not be there yet: with Qobuz and Tidal the queue holds the
 	// whole album and playback can reach a track before its download does. The
 	// registered callback takes over and restarts this once the file is ready;
@@ -594,6 +614,14 @@ static void load_and_play_at(const char *filepath, double position) {
 }
 
 static void load_and_play(const char *filepath) { load_and_play_at(filepath, -1.0); }
+
+void device_state_resume_prepared(const char *path, double position) {
+	char selected[512];
+	if (strcmp(path, current_metadata_file) == 0 &&
+		playlist_current_path(selected, sizeof(selected)) && strcmp(path, selected) == 0) {
+		load_and_play_at(path, position);
+	}
+}
 
 // The same without starting: the track comes up paused at its beginning, and
 // play starts it. The queue is left as it is.
@@ -1369,7 +1397,8 @@ void device_state_read_ahead(double position, double total) {
 	}
 
 	char next[512];
-	if (!playlist_peek_auto(next, sizeof(next)) || strcmp(next, current_metadata_file) == 0) {
+	if (!playlist_peek_auto(next, sizeof(next)) || strcmp(next, current_metadata_file) == 0 ||
+		subsonic_play_owns(next)) {
 		return; // nothing next, or this track again, which is already read
 	}
 	// Asked once per track: the poll comes round twice a second.
@@ -1495,6 +1524,11 @@ audio_status_t device_state_toggle_play_pause(void) {
 		// whatever track was loaded before.
 		radio_resume();
 		return AUDIO_STATUS_PLAYING;
+	}
+
+	if (subsonic_play_waiting()) {
+		audio_stop();
+		return AUDIO_STATUS_STOPPED;
 	}
 
 	switch (audio_get_status()) {
@@ -1626,6 +1660,9 @@ void device_state_scrub_commit(void) {
 }
 
 void device_state_seek(double seconds) {
+	if (subsonic_play_waiting()) {
+		return;
+	}
 	// A seek from anywhere else -- the slider, the queue -- ends a scrub that
 	// was still open, or the interface would go on drawing a thumb that no
 	// longer means anything.

@@ -3,6 +3,7 @@
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/decode/sndfile.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
@@ -2660,6 +2661,7 @@ static void play_wav_file(const char *filepath) {
 	}
 	if (parsed != WAV_OK) {
 		fprintf(stderr, "Audio: Failed to parse WAV metadata: %s\n", filepath);
+		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
 		audio_command = AUDIO_CMD_STOP;
 		playback_status = AUDIO_STATUS_STOPPED;
@@ -3204,6 +3206,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	if (!dec) {
 		fprintf(stderr, "Audio: Failed to open decoder for: %s\n", filepath);
+		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
 		audio_command = AUDIO_CMD_STOP;
 		playback_status = AUDIO_STATUS_STOPPED;
@@ -3785,7 +3788,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// not downloaded yet -- is truncated in turn.
 			uint64_t declared = decoder_total_pcm_frames(dec);
 			uint64_t reached = (uint64_t)(bytes_played / frame_bytes);
-			bool cut_short = declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared;
+			bool cut_short = subsonic_play_failed(filepath) ||
+							 (declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared);
 
 			pthread_mutex_lock(&audio_mutex);
 			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
@@ -4116,6 +4120,7 @@ int audio_init(void) {
 }
 
 int audio_play(const char *filepath) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: play requested '%s'\n", log_ms(), filepath);
 
 	// NO route write here: this runs on the UI thread while the previous
@@ -4162,6 +4167,7 @@ int audio_play(const char *filepath) {
 // mutex: otherwise the playback thread could open the file and push its first
 // second out of the speakers before the seek reached it.
 int audio_play_at(const char *filepath, double start_secs) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: play requested '%s' from %.1f s\n", log_ms(), filepath, start_secs);
 
 	pthread_mutex_lock(&audio_mutex);
@@ -4187,6 +4193,7 @@ int audio_play_at(const char *filepath, double start_secs) {
 }
 
 int audio_play_paused(const char *filepath, double start_secs) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: restore requested '%s' at %.1f s (paused)\n", log_ms(), filepath, start_secs);
 
 	pthread_mutex_lock(&audio_mutex);
@@ -4384,6 +4391,7 @@ void audio_resume(void) {
 }
 
 void audio_stop(void) {
+	subsonic_play_cancel_except(NULL);
 	printf("stopping\n");
 	pthread_mutex_lock(&audio_mutex);
 	audio_command = AUDIO_CMD_STOP;

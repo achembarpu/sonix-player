@@ -109,6 +109,14 @@ typedef struct {
 	// never NULL, so the caller always frees the same way.
 	bool allow_empty_body;
 
+	// Sensitive form requests must use HTTPS and never follow a redirect.
+	bool direct_https;
+
+	// Optional durable handoff immediately before sending a nonempty body.
+	// Returning false closes the connection without transmitting the body.
+	bool (*before_body)(void *user);
+	void *before_body_user;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.
@@ -169,6 +177,11 @@ typedef struct {
 // https://, the host does not resolve, the connection or the TLS handshake
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
+
+// For authenticated file transfers. Direct HTTPS POST, identity encoding,
+// and a positive Content-Length are required. No ICY or redirects.
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+						   int *status_out);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

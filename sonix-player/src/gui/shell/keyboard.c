@@ -1115,7 +1115,7 @@ static void kb_preview_cb(lv_event_t *e) {
 	}
 	keyboard_t *kb = ref->kb;
 
-	if (lv_event_get_code(e) != LV_EVENT_PRESSED) {
+	if (lv_event_get_code(e) != LV_EVENT_PRESSED || kb_is_password(kb)) {
 		kb_preview_hide(kb);
 		return;
 	}

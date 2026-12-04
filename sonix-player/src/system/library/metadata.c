@@ -1,5 +1,7 @@
 #include "metadata.h"
 
+#include "src/system/streaming/subsonicplay.h"
+
 #include "src/system/library/cue.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/mp4.h"
@@ -2545,6 +2547,7 @@ void metadata_read(const char *filepath, song_metadata_t *out) {
 	}
 
 	read_sidecar_tags(filepath, out);
+	subsonic_play_metadata(filepath, out);
 	clean_fields(out);
 }
 
