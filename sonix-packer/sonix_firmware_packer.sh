@@ -46,6 +46,7 @@
 #   ./sonix_firmware_packer.sh --strip-elf-symbols PATH
 #                                                    strip unused MIPS ELF symbols with GNU strip
 #   ./sonix_firmware_packer.sh --compress-fonts       losslessly pack bundled fonts
+#   ./sonix_firmware_packer.sh --r1-xz-kernel PATH    experimental R1-only XZ image
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
@@ -55,6 +56,7 @@ set -euo pipefail
 # --- options ---
 STRIP_ELF=
 COMPRESS_FONTS=0
+R1_XZ_KERNEL=
 STRIP_DEBUG_TOOLS=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -64,6 +66,14 @@ while [ $# -gt 0 ]; do
 			exit 1
 		fi
 		STRIP_ELF="$2"
+		shift
+		;;
+	--r1-xz-kernel)
+		if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+			echo "--r1-xz-kernel needs the path to the experimental R1 xImage." >&2
+			exit 1
+		fi
+		R1_XZ_KERNEL="$2"
 		shift
 		;;
 	--compress-fonts) COMPRESS_FONTS=1 ;;
@@ -408,6 +418,12 @@ if [ -n "$MISSING" ]; then
 fi
 
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
+if [ -n "$R1_XZ_KERNEL" ]; then
+	[ -f "$SCRIPT_DIR/r1_original.upt" ] && [ -d "$SCRIPT_DIR/assets/R1" ] ||
+		die "--r1-xz-kernel needs the R1 stock image and overlay."
+	[ -n "$PACKER_PYTHON" ] || die "--r1-xz-kernel needs Python 3."
+	"$PACKER_PYTHON" "$SCRIPT_DIR/verify_r1_xz_kernel.py" "$R1_XZ_KERNEL"
+fi
 if [ "$COMPRESS_FONTS" -eq 1 ]; then
 	[ -n "$PACKER_PYTHON" ] || die "--compress-fonts needs Python 3."
 	"$PACKER_PYTHON" -c 'import zopfli.zlib' 2>/dev/null ||
@@ -424,6 +440,7 @@ ASSETS_DIR="$SCRIPT_DIR/assets"
 BUILDABLE=""
 for entry in "${MODELS[@]}"; do
 	IFS='|' read -r m_dir m_src m_out m_name <<< "$entry"
+	[ -z "$R1_XZ_KERNEL" ] || [ "$m_dir" = R1 ] || continue
 	if [ ! -d "$ASSETS_DIR/$m_dir" ]; then
 		warn "assets/$m_dir is missing: $m_name will be skipped."
 		continue
@@ -589,8 +606,8 @@ trim_r1_aic_alternatives() {
 		say "    AIC firmware kept for this stock image"
 		return
 	fi
-	if [ ! -f "$KERNEL_DIR/xImage-R1" ] ||
-		[ "$(get_md5 "$KERNEL_DIR/xImage-R1")" != b48580b0fb42504b2871414a54d0c068 ]; then
+	if [ ! -f "$KERNEL_NEW" ] ||
+		[ "$(get_md5 "$KERNEL_NEW")" != b48580b0fb42504b2871414a54d0c068 ]; then
 		say "    AIC firmware kept for this kernel"
 		return
 	fi
@@ -664,6 +681,11 @@ compact_gb_catalogs() {
 build_one() {
 	local MODEL_DIR="$1" MODEL_NAME="$2"
 	local SOURCE_UPT="$SCRIPT_DIR/$3" OUTPUT_UPT="$SCRIPT_DIR/$4"
+	local KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
+	if [ -n "$R1_XZ_KERNEL" ]; then
+		KERNEL_NEW="$R1_XZ_KERNEL"
+		OUTPUT_UPT="$SCRIPT_DIR/r1-xz-experimental.upt"
+	fi
 
 	say "${YELLOW}###############################################${NC}"
 	say "${YELLOW}###   $MODEL_NAME${NC}"
@@ -1070,10 +1092,13 @@ build_one() {
 	fi
 
 	ROOTFS_NEW="$OTA_DIR/rootfs.squashfs"
-	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
-	mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	if [ -n "$R1_XZ_KERNEL" ]; then
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp xz -b 256K -all-root > /dev/null
+	else
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	fi
 
 	ORIGINAL_SUM="$(get_md5 "$ROOTFS_NEW")"
 	SIZE="$(get_size "$ROOTFS_NEW")"
@@ -1090,7 +1115,7 @@ build_one() {
 		X_MD5="$(get_md5 "$KERNEL_NEW")"
 		[ "$X_SIZE" -le "$KERNEL_MAX" ] ||
 			die "kernel/xImage-$MODEL_DIR is $X_SIZE bytes, $((X_SIZE - KERNEL_MAX)) more than the $KERNEL_MAX-byte kernel partition."
-		say "    xImage: kernel/xImage-$MODEL_DIR, $X_SIZE bytes, md5 $X_MD5 (max: $KERNEL_MAX bytes)"
+		say "    xImage: $KERNEL_NEW, $X_SIZE bytes, md5 $X_MD5 (max: $KERNEL_MAX bytes)"
 	else
 		# The stock kernel stays, so its two lines are carried over exactly as
 		# they were: recomputing them from a file this script never writes

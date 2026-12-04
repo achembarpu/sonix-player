@@ -425,6 +425,8 @@ RF test image for test mode. [AIC driver's firmware tables](https://github.com/f
   support. The player inflates 64 KiB pages as needed, with a shared four-page
   cache. The charging screen and Wi-Fi transfer page also read the original
   font bytes. Ordinary OTF and TTF files still work with the same player.
+- `--r1-xz-kernel PATH` builds the [experimental R1 XZ image](docs/r1-squashfs-xz.md)
+  using an explicitly supplied kernel. It writes `r1-xz-experimental.upt`.
 
 It runs through without asking anything, once for each model:
 
