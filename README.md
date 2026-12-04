@@ -418,11 +418,13 @@ RF test image for test mode. [AIC driver's firmware tables](https://github.com/f
   records from the staged executables and shared libraries. Pass GNU `strip`
   from the same cross-toolchain used to build Sonix, for example
   `--strip-elf-symbols ../sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-strip`.
-- `--compress-fonts` packs the bundled fonts losslessly and needs Python 3
-  when building the image. Rebuild `sonix_player` before using it. The player
-  inflates 64 KiB pages as needed, with a shared four-page cache. The charging
-  screen and Wi-Fi transfer page also read the original font bytes. Ordinary
-  OTF and TTF files still work with the same player.
+- `--compress-fonts` packs the bundled fonts losslessly. It needs Python 3
+  with `zopfli` in the build environment. For example, run
+  `uv run --with zopfli==0.4.3 ./sonix_firmware_packer.sh --compress-fonts`
+  from `sonix-packer/`. Rebuild `sonix_player` if it predates packed font
+  support. The player inflates 64 KiB pages as needed, with a shared four-page
+  cache. The charging screen and Wi-Fi transfer page also read the original
+  font bytes. Ordinary OTF and TTF files still work with the same player.
 
 It runs through without asking anything, once for each model:
 
