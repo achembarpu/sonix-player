@@ -158,10 +158,7 @@ STOCK_UI_DIRS=(usr/resource/litegui usr/resource/layout usr/resource/str usr/res
 #                                PCRE's C++ wrapper, needs libstdc++ and goes
 #                                with it)
 #
-# The debugging tools (strace, btmon, the bt-* and dbus-* tools...), obexd
-# and ntpd, and the R1's AIC8800 Wi-Fi files are unused too, but are kept on
-# purpose -- and so is libical, which obexd links. --strip-debug-tools takes
-# out the debugging tools (STOCK_DEBUG_TOOLS, below).
+# Optional tool cleanup is handled separately by --strip-debug-tools.
 STOCK_UNUSED=(
 	etc/logo1.jpeg etc/logo2.jpeg
 	usr/share/zoneinfo
@@ -577,6 +574,39 @@ remove_stock_paths() {
 	say "    $count removed, $freed KiB"
 }
 
+# The stock R1 2.0 BSP tables choose the plain U02 and H/U02 Wi-Fi
+# images in work mode and lmacfw_rf in test mode. The IPC and SDIO BT
+# images are compile-time alternatives. The R1 loads Bluetooth patches
+# through the BSP and attaches the controller over UART.
+trim_r1_aic_alternatives() {
+	local source="$1" module expected fw=lib/firmware/aic8800d40_sdio_fw
+	if [ "$(get_md5 "$source")" != c9577de224859fc76272ca340ed6eb82 ]; then
+		say "    AIC firmware kept for this stock image"
+		return
+	fi
+	if [ ! -f "$KERNEL_DIR/xImage-R1" ] ||
+		[ "$(get_md5 "$KERNEL_DIR/xImage-R1")" != b48580b0fb42504b2871414a54d0c068 ]; then
+		say "    AIC firmware kept for this kernel"
+		return
+	fi
+
+	# Check the staged modules as an overlay may replace a stock driver.
+	while read -r expected module; do
+		if [ ! -f "$SQUASH_DIR/module_driver/$module" ] ||
+			[ "$(get_md5 "$SQUASH_DIR/module_driver/$module")" != "$expected" ]; then
+			say "    AIC firmware kept because $module differs from audited R1 stock 2.0"
+			return
+		fi
+	done <<-'EOF'
+	0b9bd5ec8dda3b20b467672a72fce084 aic8800_bsp.ko
+	c94c5ca55a2b316669681c14006c0b0e aic8800_btlpm.ko
+	65faddc3059cb8bced798e47a8e15532 aic8800_fdrv.ko
+	EOF
+
+	remove_stock_paths "$fw/fmacfw_8800d80_h_u02_ipc.bin" "$fw/fmacfw_8800d80_u02_ipc.bin" \
+		"$fw/fmacfwbt_8800d80_h_u02.bin" "$fw/fmacfwbt_8800d80_u02.bin"
+}
+
 # Strip only MIPS ELF executables and shared objects in the staged filesystem.
 # Drop the MIPS .pdr debugger records as well. Keep the freshly built player
 # and launcher intact. Kernel modules need their relocatable symbols.
@@ -961,6 +991,8 @@ build_one() {
 	if [ "$MODEL_DIR" = R1 ] && [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
 		step "[$MODEL_NAME] removing extra R1 diagnostic tools and libraries"
 		remove_stock_paths "${R1_EXTRA_DEBUG_TOOLS[@]}"
+		step "[$MODEL_NAME] checking for unused AIC firmware variants"
+		trim_r1_aic_alternatives "$SOURCE_UPT"
 	fi
 	say ""
 

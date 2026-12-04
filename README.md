@@ -409,7 +409,11 @@ line tools, the flash and UBI maintenance tools and the libraries only they
 link): about 4.5 MB on each model, at the cost of those tools over adb. The
 list, and what is kept and why, is `STOCK_DEBUG_TOOLS` in the script. Off by
 default. On the R1 it also removes unused Bluetooth diagnostic programs and
-stock libraries listed in `R1_EXTRA_DEBUG_TOOLS`.
+stock libraries listed in `R1_EXTRA_DEBUG_TOOLS`. With the audited stock R1
+2.0 image, Sonix kernel and AIC modules, it removes four alternate firmware
+files for IP camera and SDIO Bluetooth builds. The R1 uses the U02 and H/U02
+work-mode images, separate Bluetooth patches for its UART controller, and the
+RF test image for test mode. [AIC driver's firmware tables](https://github.com/friendlyarm/aic8800/blob/17b18a83234641f792113ebe5ccbdfef9799d702/aic8800_bsp/aic_bsp_main.c#L149-L199)
 - `--strip-elf-symbols PATH` removes unused symbols and MIPS `.pdr` debug
   records from the staged executables and shared libraries. Pass GNU `strip`
   from the same cross-toolchain used to build Sonix, for example
