@@ -8,6 +8,7 @@
 #include <stdarg.h>
 
 #include <errno.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <resolv.h>
@@ -191,7 +192,7 @@ static void dns_follow_resolv_conf(void) {
 // A socket with both directions bounded by `timeout_secs`. The receive timeout
 // is what keeps a station that goes quiet from holding the radio thread: the
 // read comes back EAGAIN and the caller can give up.
-static int connect_to(const char *host, int port, int timeout_secs) {
+static int connect_to(const char *host, int port, int timeout_secs, http_watch_fd_fn watch, void *context) {
 	char service[16];
 	snprintf(service, sizeof(service), "%d", port);
 
@@ -222,8 +223,16 @@ static int connect_to(const char *host, int port, int timeout_secs) {
 		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+		if (watch && !watch(fd, context)) {
+			close(fd);
+			fd = -1;
+			break;
+		}
 		if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
 			break;
+		}
+		if (watch) {
+			watch(-1, context);
 		}
 		close(fd);
 		fd = -1;
@@ -249,6 +258,8 @@ static int connect_to(const char *host, int port, int timeout_secs) {
 typedef struct {
 	int fd;
 	tls_conn_t *tls; // NULL on a plain http:// connection
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
 } conn_t;
 
 static int conn_read(conn_t *c, void *buf, size_t len) {
@@ -283,6 +294,9 @@ static void conn_close(conn_t *c) {
 		c->tls = NULL;
 	}
 	if (c->fd >= 0) {
+		if (c->watch_fd) {
+			c->watch_fd(-1, c->watch_context);
+		}
 		close(c->fd);
 		c->fd = -1;
 	}
@@ -292,20 +306,24 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
-	c->fd = -1;
-	c->tls = NULL;
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size,
+					  http_watch_fd_fn watch, void *context) {
+	*c = (conn_t){.fd = -1, .watch_fd = watch, .watch_context = context};
 	if (err && err_size) {
 		err[0] = 0;
 	}
 
-	c->fd = connect_to(u->host, u->port, timeout_secs);
+	c->fd = connect_to(u->host, u->port, timeout_secs, watch, context);
 	if (c->fd < 0) {
 		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
 				http_last_error() ? http_last_error() : "?");
 		return false;
 	}
 
+	if (watch && !watch(c->fd, context)) {
+		conn_close(c);
+		return false;
+	}
 	if (!u->secure) {
 		return true;
 	}
@@ -316,8 +334,7 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, si
 		if (err && err[0]) {
 			set_last_error("%s", err);
 		}
-		close(c->fd);
-		c->fd = -1;
+		conn_close(c);
 		return false;
 	}
 	return true;
@@ -367,22 +384,22 @@ static int read_headers(conn_t *c, char *headers, size_t headers_size, char *bod
 		memcpy(body, headers + header_len, extra);
 		*body_len = (int)extra;
 		headers[header_len] = '\0';
-		break;
-	}
 
-	// "HTTP/1.1 200 OK", or shoutcast's own "ICY 200 OK".
-	const char *space = strchr(headers, ' ');
-	if (!space) {
-		return -1;
+		// "HTTP/1.1 200 OK", or shoutcast's own "ICY 200 OK".
+		const char *space = strchr(headers, ' ');
+		return space ? atoi(space + 1) : -1;
 	}
-	return atoi(space + 1);
+	return -1;
 }
 
 // Copies the value of `name` (case-insensitive, without the trailing CR) out
 // of a header block. Returns false when the header is not there.
-static bool header_value(const char *headers, const char *name, char *out, size_t out_size) {
+// Framing headers for direct HTTPS must fit and occur only once. Other
+// callers retain the first-value and truncation behavior.
+static int find_header(const char *headers, const char *name, char *out, size_t out_size, bool strict) {
 	size_t name_len = strlen(name);
 	const char *line = headers;
+	int found = 0;
 
 	while (line && *line) {
 		if (strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
@@ -391,19 +408,33 @@ static bool header_value(const char *headers, const char *name, char *out, size_
 				v++;
 			}
 			size_t len = strcspn(v, "\r\n");
-			if (len >= out_size) {
+			if (strict) {
+				if (found || len >= out_size) {
+					return -1;
+				}
+				while (len && (v[len - 1] == ' ' || v[len - 1] == '\t')) {
+					len--;
+				}
+			} else if (len >= out_size) {
 				len = out_size - 1;
 			}
 			memcpy(out, v, len);
 			out[len] = '\0';
-			return true;
+			found = 1;
+			if (!strict) {
+				break;
+			}
 		}
 		line = strchr(line, '\n');
 		if (line) {
 			line++;
 		}
 	}
-	return false;
+	return found;
+}
+
+static bool header_value(const char *headers, const char *name, char *out, size_t out_size) {
+	return find_header(headers, name, out, out_size, false) == 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +450,7 @@ typedef struct {
 } body_t;
 
 static bool body_reserve(body_t *b, size_t extra) {
-	if (b->used + extra + 1 <= b->cap) {
+	if (extra <= b->cap - b->used) {
 		return true;
 	}
 	if (b->cap >= b->limit) {
@@ -427,12 +458,11 @@ static bool body_reserve(body_t *b, size_t extra) {
 	}
 
 	size_t want = b->cap ? b->cap : 16 * 1024;
-	while (want < b->used + extra + 1) {
-		want *= 2;
-		if (want >= b->limit) {
-			want = b->limit;
-			break;
-		}
+	if (want > b->limit) {
+		want = b->limit;
+	}
+	while (want < b->used + extra && want < b->limit) {
+		want = want > b->limit / 2 ? b->limit : want * 2;
 	}
 
 	char *grown = realloc(b->data, want + 1);
@@ -459,15 +489,15 @@ static bool body_append(body_t *b, const char *data, size_t len) {
 
 // Reads the rest of the body when the server framed it by closing the
 // connection (HTTP/1.0, or Connection: close with no length).
-static void read_until_close(conn_t *c, body_t *b) {
+static bool read_until_close(conn_t *c, body_t *b, bool strict) {
 	char buf[8192];
 	for (;;) {
 		int got = conn_read(c, buf, sizeof(buf));
 		if (got <= 0) {
-			return;
+			return got == 0;
 		}
-		if (!body_append(b, buf, (size_t)got)) {
-			return;
+		if ((strict && (size_t)got > b->limit - b->used) || !body_append(b, buf, (size_t)got)) {
+			return false;
 		}
 	}
 }
@@ -478,7 +508,7 @@ static void read_until_close(conn_t *c, body_t *b) {
 // matters: a Tidal segment cut in half by a Wi-Fi hiccup and accepted as good
 // becomes a gap mid-track, inside a file then marked complete and never
 // re-downloaded.
-static bool read_length(conn_t *c, body_t *b, size_t content_length) {
+static bool read_length(conn_t *c, body_t *b, size_t content_length, bool strict) {
 	char buf[8192];
 	while (b->used < content_length) {
 		size_t want = content_length - b->used;
@@ -496,7 +526,7 @@ static bool read_length(conn_t *c, body_t *b, size_t content_length) {
 			// limit is still usable because the URL it wants is at the top.
 			// Only the case above is a failure: the server stopped short of
 			// what it promised.
-			return true;
+			return !strict;
 		}
 	}
 	return true;
@@ -538,7 +568,7 @@ static bool source_read_exact(source_t *src, char *out, size_t len) {
 }
 
 // Reads one CRLF-terminated line (without the terminator) into `out`.
-static bool source_read_line(source_t *src, char *out, size_t out_size) {
+static bool source_read_line(source_t *src, char *out, size_t out_size, bool strict) {
 	size_t n = 0;
 	for (;;) {
 		char c;
@@ -546,7 +576,10 @@ static bool source_read_line(source_t *src, char *out, size_t out_size) {
 			return false;
 		}
 		if (c == '\n') {
-			while (n > 0 && (out[n - 1] == '\r')) {
+			if (strict && (!n || out[n - 1] != '\r')) {
+				return false;
+			}
+			while (n > 0 && out[n - 1] == '\r') {
 				n--;
 			}
 			out[n] = '\0';
@@ -554,6 +587,8 @@ static bool source_read_line(source_t *src, char *out, size_t out_size) {
 		}
 		if (n + 1 < out_size) {
 			out[n++] = c;
+		} else if (strict) {
+			return false;
 		}
 	}
 }
@@ -564,11 +599,11 @@ static bool source_read_line(source_t *src, char *out, size_t out_size) {
 // The API's own answers are not chunked, but a proxy in front of one of the
 // mirrors may chunk a long reply -- and a long reply is exactly what a list of
 // stations is.
-static void read_chunked(source_t *src, body_t *b) {
+static bool read_chunked(source_t *src, body_t *b, bool strict) {
 	char line[64];
 	for (;;) {
-		if (!source_read_line(src, line, sizeof(line))) {
-			return;
+		if (!source_read_line(src, line, sizeof(line), strict)) {
+			return false;
 		}
 
 		// The length may carry chunk extensions after a ';'.
@@ -576,29 +611,106 @@ static void read_chunked(source_t *src, body_t *b) {
 		if (semi) {
 			*semi = '\0';
 		}
-		long len = strtol(line, NULL, 16);
+		errno = 0;
+		char *end;
+		long len = strtol(line, &end, 16);
+		if (strict && (errno || end == line || *end || len < 0 ||
+					   strspn(line, "0123456789abcdefABCDEF") != strlen(line))) {
+			return false;
+		}
 		if (len <= 0) {
-			return; // the last chunk (trailers, if any, are of no interest)
+			if (!strict) {
+				return true;
+			}
+			// A zero chunk and the end of its trailer section delimit a
+			// complete response, even if the buffered JSON parsed earlier.
+			char trailer[512];
+			size_t total = 0;
+			while (source_read_line(src, trailer, sizeof(trailer), true)) {
+				if (!trailer[0]) {
+					return true;
+				}
+				total += strlen(trailer) + 2;
+				if (total >= HTTP_HEADER_BUFFER) {
+					break;
+				}
+			}
+			return false;
 		}
 
 		char buf[8192];
 		size_t left = (size_t)len;
+		if (strict && left > b->limit - b->used) {
+			return false;
+		}
 		while (left > 0) {
 			size_t want = left > sizeof(buf) ? sizeof(buf) : left;
-			if (!source_read_exact(src, buf, want)) {
-				return;
-			}
-			if (!body_append(b, buf, want)) {
-				return;
+			if (!source_read_exact(src, buf, want) || !body_append(b, buf, want)) {
+				return false;
 			}
 			left -= want;
 		}
 
 		char crlf[2];
-		if (!source_read_exact(src, crlf, 2)) {
-			return;
+		if (!source_read_exact(src, crlf, 2) ||
+			(strict && (crlf[0] != '\r' || crlf[1] != '\n'))) {
+			return false;
 		}
 	}
+}
+
+// Use a bounded decimal length with optional HTTP whitespace. strtoul also
+// accepts signs and partial numbers, so it cannot validate this header.
+static bool parse_length(const char *text, size_t limit, size_t *length) {
+	size_t value = 0;
+	const char *end = text;
+	while (*end >= '0' && *end <= '9') {
+		unsigned digit = (unsigned)(*end++ - '0');
+		if (digit > limit || value > (limit - digit) / 10) {
+			return false;
+		}
+		value = value * 10 + digit;
+	}
+	if (end == text || end[strspn(end, " \t")] != '\0') {
+		return false;
+	}
+	*length = value;
+	return true;
+}
+
+static bool response_framing(const char *headers, size_t limit, bool *chunked, bool *sized, size_t *length) {
+	char transfer[64], encoding[64], length_text[32];
+	int transfer_header = find_header(headers, "Transfer-Encoding", transfer, sizeof(transfer), true);
+	int encoding_header = find_header(headers, "Content-Encoding", encoding, sizeof(encoding), true);
+	int length_header = find_header(headers, "Content-Length", length_text, sizeof(length_text), true);
+	if (transfer_header < 0 || encoding_header < 0 || length_header < 0 ||
+		(encoding_header && strcasecmp(encoding, "identity") != 0)) {
+		return false;
+	}
+	*chunked = transfer_header > 0;
+	*sized = length_header > 0;
+	if (*chunked) {
+		return !*sized && strcasecmp(transfer, "chunked") == 0;
+	}
+	return !*sized || parse_length(length_text, limit, length);
+}
+
+static bool read_strict_response(conn_t *conn, const char *headers, const char *lead,
+								 size_t lead_len, body_t *body) {
+	bool chunked, sized;
+	size_t length = 0;
+	if (!response_framing(headers, body->limit, &chunked, &sized, &length)) {
+		return false;
+	}
+	if (chunked) {
+		source_t src = {.conn = conn, .lead = lead, .lead_len = lead_len};
+		return read_chunked(&src, body, true);
+	}
+	if ((sized && lead_len > length) || lead_len > body->limit ||
+		(lead_len && !body_append(body, lead, lead_len))) {
+		return false;
+	}
+	return sized ? read_length(conn, body, length, true) : read_until_close(conn, body, true);
 }
 
 // The Host header must carry the port when it is not the scheme's default
@@ -678,7 +790,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
 					 size_t err_size) {
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open(&conn, u, timeout_secs, err, err_size, req->watch_fd, req->watch_context)) {
 		return false;
 	}
 	if (!send_request(&conn, u, req)) {
@@ -707,7 +819,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->direct_https ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
-		if (!last_error[0]) {
+		if (status >= 100 && !last_error[0]) {
 			set_last_error(tr("http_server_answered"), status);
 		}
 		conn_close(&conn);
@@ -716,33 +828,41 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 
 	body_t body = {.limit = limit};
 
-	char encoding[64];
-	bool chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) &&
-				   strcasestr(encoding, "chunked") != NULL;
-
-	if (chunked) {
-		source_t src = {.conn = &conn, .lead = lead, .lead_len = (size_t)lead_len, .lead_pos = 0};
-		read_chunked(&src, &body);
-	} else {
-		if (lead_len > 0 && !body_append(&body, lead, (size_t)lead_len)) {
+	if (req->direct_https) {
+		if (!read_strict_response(&conn, headers, lead, (size_t)lead_len, &body)) {
 			conn_close(&conn);
 			free(body.data);
 			return false;
 		}
+	} else {
+		char encoding[64];
+		bool chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) &&
+					   strcasestr(encoding, "chunked") != NULL;
 
-		char length_text[32];
-		if (header_value(headers, "Content-Length", length_text, sizeof(length_text))) {
-			if (!read_length(&conn, &body, (size_t)strtoul(length_text, NULL, 10))) {
-				// Less than promised: the response is broken, not short.
-				// Delivering it anyway means half a JPEG or, worse, an audio
-				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->direct_https ? "" : u->path);
+		if (chunked) {
+			source_t src = {.conn = &conn, .lead = lead, .lead_len = (size_t)lead_len, .lead_pos = 0};
+			read_chunked(&src, &body, false);
+		} else {
+			if (lead_len > 0 && !body_append(&body, lead, (size_t)lead_len)) {
 				conn_close(&conn);
 				free(body.data);
 				return false;
 			}
-		} else {
-			read_until_close(&conn, &body);
+
+			char length_text[32];
+			if (header_value(headers, "Content-Length", length_text, sizeof(length_text))) {
+				if (!read_length(&conn, &body, (size_t)strtoul(length_text, NULL, 10), false)) {
+					// Less than promised: the response is broken, not short.
+					// Delivering it anyway means half a JPEG or, worse, an audio
+					// segment with a hole in it, accepted as good and cached.
+					fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->direct_https ? "" : u->path);
+					conn_close(&conn);
+					free(body.data);
+					return false;
+				}
+			} else {
+				read_until_close(&conn, &body, false);
+			}
 		}
 	}
 
@@ -893,7 +1013,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err), NULL, NULL)) {
 		return false;
 	}
 
@@ -1003,7 +1123,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
-						   int *status_out) {
+						   int *status_out, http_watch_fd_fn watch, void *context) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
 	*status_out = 0;
@@ -1012,7 +1132,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	url_t u;
 	conn_t conn;
 	char err[192];
-	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, err, sizeof(err), watch, context)) {
 		return false;
 	}
 	const http_req_t req = {.method = "POST", .body = form};
@@ -1022,24 +1142,18 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	}
 	char headers[HTTP_HEADER_BUFFER];
 	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len);
-	char length[32], encoding[64];
-	char *end;
-	if (*status_out != 200 || header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) ||
-		(header_value(headers, "Content-Encoding", encoding, sizeof(encoding)) &&
-		 strcasecmp(encoding, "identity") != 0) ||
-		!header_value(headers, "Content-Length", length, sizeof(length))) {
-		conn_close(&conn);
-		return false;
-	}
-	errno = 0;
-	long bytes = strtol(length, &end, 10);
-	if (errno || *end || bytes <= 0 || bytes < st->lead_len) {
+	size_t bytes = 0;
+	bool chunked, sized;
+	if (*status_out != 200 || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
+		!sized || !bytes || bytes < (size_t)st->lead_len) {
 		conn_close(&conn);
 		return false;
 	}
 	header_value(headers, "Content-Type", st->content_type, sizeof(st->content_type));
 	st->fd = conn.fd;
 	st->tls = conn.tls;
+	st->watch_fd = watch;
+	st->watch_context = context;
 	st->content_length = bytes;
 	return true;
 }
@@ -1200,6 +1314,9 @@ void http_stream_close(http_stream_t *st) {
 		st->tls = NULL;
 	}
 	if (st->fd >= 0) {
+		if (st->watch_fd) {
+			st->watch_fd(-1, st->watch_context);
+		}
 		close(st->fd);
 		st->fd = -1;
 	}

@@ -64,6 +64,8 @@ class Fixture(BaseHTTPRequestHandler):
             return
         item = {"id": SONG, "title": "Café", "artist": "Fixture artist", "suffix": "flac", "duration": 120}
         if self.path.endswith("/ping.view"):
+            if self.path.startswith("/slow-headers/"):
+                assert self.server.waiting_for_headers.wait(timeout=10)
             self.json()
         elif self.path.endswith("/getAlbumList2.view"):
             assert form["offset"] == "30" and form["size"] == "30" and form["type"] == "alphabeticalByArtist"
@@ -80,6 +82,10 @@ class Fixture(BaseHTTPRequestHandler):
             assert form["format"] == "raw"
             if form["id"] == "flow-song:slow":
                 self.server.release_slow.clear()
+                if self.path.startswith("/slow-headers/"):
+                    self.server.waiting_for_headers.set()
+                    assert self.server.release_slow.wait(timeout=10)
+                    return
                 self.send(b"a" * 600_000, "audio/flac", length=1_000_000)
                 assert self.server.release_slow.wait(timeout=10)
             elif form["id"] == "shared-song:short":
@@ -98,6 +104,22 @@ class Fixture(BaseHTTPRequestHandler):
             if item_retry and self.server.submissions == [SONG]:
                 self.json(status="failed", error={"code": 50})
                 return
+            ok = b'{"subsonic-response":{"status":"ok"}}'
+            if self.path.startswith("/short-length/"):
+                # Put the headers and body in one TLS write so the entire body
+                # is already buffered even though Content-Length promises less.
+                self.wfile.write(b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n" + ok)
+                return
+            if self.path.startswith(("/unfinished-chunked/", "/chunked/")):
+                wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                wire += f"{len(ok):x}\r\n".encode() + ok + b"\r\n"
+                if self.path.startswith("/chunked/"):
+                    wire += b"0\r\n\r\n"
+                self.wfile.write(wire)
+                return
+            if self.path.startswith("/fake-ok/"):
+                self.send(b'{"subsonic-response":{"status":"ok\\u0000failed"}}')
+                return
             if self.path.startswith("/ambiguous/"):
                 return  # The server may have inserted the event before the reply was lost.
             if self.path.startswith("/retry/") and len(self.server.submissions) == 1:
@@ -115,6 +137,7 @@ def serve(cert, key, port=0):
     server.salts = set()
     server.submissions = []
     server.release_slow = threading.Event()
+    server.waiting_for_headers = threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -151,14 +174,24 @@ def main():
              REPO / "scripts/tests/subsonic_contract.c", *(f"src/system/{p}.c" for p in sources),
              "-pthread", "-ldl", "-o", exe], cwd=PLAYER, check=True,
         )
+        playcount = work / "playcount"
+        subprocess.run(
+            [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+             "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
+             "-Dclock_gettime=fixture_clock_gettime", "-Dtime=fixture_time",
+             REPO / "scripts/tests/subsonic_playcount.c", "src/system/library/playcount.c",
+             "-pthread", "-o", playcount], cwd=PLAYER, check=True,
+        )
+        subprocess.run([playcount], check=True, timeout=4)
+        print("PASS Subsonic history counts playback progress and leaves direct ListenBrainz to other tracks")
         right_cert, right_key = cert(work, "localhost")
         wrong_cert, wrong_key = cert(work, "wrong.invalid")
         settings = work / "device_config.ini"
         card = work / "card"
         card.mkdir()
 
-        def run(mode, url, ca=right_cert, user=USER):
-            result = subprocess.run([exe, mode, url, ca, settings, card, user],
+        def run(mode, url, ca=right_cert, user=USER, card_path=card):
+            result = subprocess.run([exe, mode, url, ca, settings, card_path, user],
                                     capture_output=True, timeout=16, check=False)
             logs = result.stdout + result.stderr
             assert PASSWORD.encode() not in logs and b"&t=" not in logs and b"&s=" not in logs, logs
@@ -167,9 +200,25 @@ def main():
 
         with serve(right_cert, right_key) as (server, url):
             run("browse", url)
+            run("cancel-before-headers", url + "/slow-headers")
             run("auth-fail", url, user="other")
             run("redirect", url + "/redirect")
             run("tls-fail", url, ca=wrong_cert)
+            other = work / "outside-card"
+            other_cache = other / "subsonic-stream"
+            other_cache.mkdir(parents=True)
+            outside_file = other_cache / "00000001-000.flac"
+            outside_file.write_bytes(b"keep")
+            for component in (".local", "subsonic-stream"):
+                fake = work / f"card-{component}"
+                fake.mkdir()
+                if component == ".local":
+                    (fake / ".local").symlink_to(other, target_is_directory=True)
+                else:
+                    (fake / ".local").mkdir()
+                    (fake / ".local/subsonic-stream").symlink_to(other_cache, target_is_directory=True)
+                run("bad-cache", url, card_path=fake)
+                assert outside_file.read_bytes() == b"keep"
         with serve(wrong_cert, wrong_key) as (_, url):
             run("tls-fail", url, ca=wrong_cert)
         print("PASS TLS trust and hostname checks, form auth, redirects, library and playlists, raw transfer and cancellation")
@@ -178,12 +227,12 @@ def main():
             offline.bind(("127.0.0.1", 0))
             port = offline.getsockname()[1]
             run("queue", f"https://localhost:{port}")
+        outbox = Path(str(settings) + ".subsonic-listens")
         with serve(right_cert, right_key, port) as (server, url):
             run("drain", url)
             assert server.submissions == [SONG]
             run("drain", url)
             assert server.submissions == [SONG]
-        outbox = Path(str(settings) + ".subsonic-listens")
         assert outbox.stat().st_mode & 0o777 == 0o600
         assert PASSWORD.encode() not in outbox.read_bytes()
         outbox.unlink()
@@ -202,6 +251,25 @@ def main():
             run("uncertain", url + "/ambiguous")
             run("uncertain-restart", url + "/ambiguous")
             assert server.submissions == [SONG]
+        for prefix in ("short-length", "unfinished-chunked", "fake-ok"):
+            outbox.unlink()
+            with serve(right_cert, right_key) as (server, url):
+                run("uncertain", f"{url}/{prefix}")
+                run("uncertain-restart", f"{url}/{prefix}")
+                assert server.submissions == [SONG]
+
+        outbox.unlink()
+        with serve(right_cert, right_key) as (server, url):
+            run("send", url + "/chunked")
+            assert server.submissions == [SONG]
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            url = f"https://localhost:{offline.getsockname()[1]}"
+            run("queue", url)
+            stale = Path(str(outbox) + ".tmp")
+            stale.write_bytes(b"discard")
+            run("reset", url)
+            assert not outbox.exists() and not stale.exists()
         print("PASS durable offline delivery, server and per-listen retries, and no replay after an ambiguous reply")
 
 

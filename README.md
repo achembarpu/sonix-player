@@ -206,8 +206,9 @@ Choose an album or playlist and tap a track to start the queue at that track.
 Playback needs a writable microSD card for the current track's temporary audio.
 FLAC and MP3 can start while buffering. Other supported formats open once the
 file is in hand. A track interrupted by a Wi-Fi drop can be restarted with
-Play. Sonix browses albums in pages and shows up to 512 items per playlist or
-album. The server must support form POST and original audio with a content
+Play. Resuming at a saved position after a card interruption waits until the
+whole track is buffered so the decoder can seek there. Sonix browses albums
+in pages and shows up to 512 items per playlist or album. The server must support form POST and original audio with a content
 length. This version was checked against Aurral v3.1.0.
 
 A track at least 30 seconds long qualifies for Aurral history after half its
@@ -218,7 +219,8 @@ other listens can still be submitted. Aurral v3.1.0 has no idempotent scrobble
 operation. If the response was lost after the server may have received a
 submission, Sonix shows the listen as unconfirmed and does not resend it.
 Subsonic listens go through Aurral for ListenBrainz if configured. Sonix's own
-ListenBrainz sign-in continues to handle other playback.
+ListenBrainz sign-in continues to handle other playback. Factory reset clears
+the Subsonic history queue from the player.
 
 ## Building for the device
 

@@ -1,6 +1,7 @@
 #include "subsonic.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,19 +143,39 @@ static void api_error(subsonic_error_t *error) {
 	}
 }
 
-static bool response_failed(const json_doc_t *doc, int root, subsonic_error_t *error) {
-	char status[16];
-	json_obj_str(doc, root, "status", status, sizeof(status));
-	if (strcmp(status, "failed") != 0) {
+static bool response_status_is(const json_doc_t *doc, int root, const char *status) {
+	int value = json_get(doc, root, "status");
+	if (value < 0 || doc->toks[value].type != JSON_STRING) {
 		return false;
 	}
-	error->code = (int)json_obj_long(doc, json_get(doc, root, "error"), "code", 0);
-	api_error(error);
+	const json_tok_t *token = &doc->toks[value];
+	size_t length = (size_t)(token->end - token->start);
+	return length == strlen(status) && memcmp(doc->text + token->start, status, length) == 0;
+}
+
+static bool response_failed(const json_doc_t *doc, int root, subsonic_error_t *error) {
+	if (!response_status_is(doc, root, "failed")) {
+		return false;
+	}
+	int value = json_get(doc, json_get(doc, root, "error"), "code");
+	if (value >= 0 && doc->toks[value].type == JSON_NUMBER) {
+		const json_tok_t *token = &doc->toks[value];
+		const char *digits = doc->text + token->start;
+		if (strspn(digits, "0123456789") == (size_t)(token->end - token->start)) {
+			long long code = json_llong(doc, value, -1);
+			if (code >= 0 && code <= INT_MAX) {
+				error->code = (int)code;
+				api_error(error);
+				return true;
+			}
+		}
+	}
+	error_text(error, tr("subsonic_bad_response"));
 	return true;
 }
 
 static int request(const subsonic_profile_t *profile, const char *method, const char *params,
-				   bool (*before_body)(void *), void *user, json_doc_t *doc, char **body, subsonic_error_t *error) {
+				   http_req_t options, json_doc_t *doc, char **body, subsonic_error_t *error) {
 	*error = (subsonic_error_t){.code = -1};
 	char url[sizeof(profile->server) + 48], form[2200];
 	if (!form_auth(profile, form, sizeof(form), error)) {
@@ -170,20 +191,23 @@ static int request(const subsonic_profile_t *profile, const char *method, const 
 		strcpy(form + used, params);
 	}
 	snprintf(url, sizeof(url), "%s/rest/%s.view", profile->server, method);
-	http_req_t req = {
-		.method = "POST", .body = form, .direct_https = true, .before_body = before_body, .before_body_user = user};
+	options.method = "POST";
+	options.body = form;
+	options.direct_https = true;
 	size_t len = 0;
-	bool ok = http_request(url, &req, body, &len, RESPONSE_LIMIT, TIMEOUT_SECS, &error->status);
+	bool ok = http_request(url, &options, body, &len, RESPONSE_LIMIT, TIMEOUT_SECS, &error->status);
 	subsonic_clear(form, sizeof(form));
 	if (!ok) {
-		transport_error(error);
+		if (error->status == 200) {
+			error_text(error, tr("subsonic_bad_response"));
+		} else {
+			transport_error(error);
+		}
 		return -1;
 	}
-	if (len < RESPONSE_LIMIT && strlen(*body) == len && json_parse(*body, doc)) {
+	if (strlen(*body) == len && json_parse(*body, doc)) {
 		int root = json_get(doc, json_root(doc), "subsonic-response");
-		char status[16];
-		json_obj_str(doc, root, "status", status, sizeof(status));
-		if (strcmp(status, "ok") == 0) {
+		if (response_status_is(doc, root, "ok")) {
 			return root;
 		}
 		if (response_failed(doc, root, error)) {
@@ -195,17 +219,19 @@ static int request(const subsonic_profile_t *profile, const char *method, const 
 }
 
 static bool simple_request(const subsonic_profile_t *profile, const char *method, const char *params,
-						   bool (*before_body)(void *), void *user, subsonic_error_t *error) {
+						   http_req_t options, subsonic_error_t *error) {
 	json_doc_t doc = {0};
 	char *body = NULL;
-	int root = request(profile, method, params, before_body, user, &doc, &body, error);
+	int root = request(profile, method, params, options, &doc, &body, error);
 	json_free(&doc);
 	free(body);
 	return root >= 0;
 }
 
-bool subsonic_ping(const subsonic_profile_t *profile, subsonic_error_t *error) {
-	return simple_request(profile, "ping", NULL, NULL, NULL, error);
+bool subsonic_ping(const subsonic_profile_t *profile, subsonic_error_t *error,
+				   http_watch_fd_fn watch, void *context) {
+	http_req_t options = {.watch_fd = watch, .watch_context = context};
+	return simple_request(profile, "ping", NULL, options, error);
 }
 
 bool subsonic_scrobble(const subsonic_profile_t *profile, const char *id, long long started_ms,
@@ -213,7 +239,8 @@ bool subsonic_scrobble(const subsonic_profile_t *profile, const char *id, long l
 	char encoded[SUBSONIC_ID_SIZE * 3 + 4], params[sizeof(encoded) + 64];
 	http_url_encode(id, encoded, sizeof(encoded));
 	snprintf(params, sizeof(params), "&id=%s&time=%lld&submission=true", encoded, started_ms);
-	return simple_request(profile, "scrobble", params, before_body, user, error);
+	http_req_t options = {.before_body = before_body, .before_body_user = user};
+	return simple_request(profile, "scrobble", params, options, error);
 }
 
 static bool parse_list(const json_doc_t *doc, int root, const char *container, const char *field, int cap, bool tracks,
@@ -269,7 +296,7 @@ static bool parse_list(const json_doc_t *doc, int root, const char *container, c
 }
 
 bool subsonic_list(const subsonic_profile_t *profile, subsonic_list_kind_t kind, const char *id, int offset,
-				   subsonic_list_t *list, subsonic_error_t *error) {
+				   subsonic_list_t *list, subsonic_error_t *error, http_watch_fd_fn watch, void *context) {
 	static const struct {
 		const char *method, *container, *field;
 	} endpoints[] = {
@@ -288,7 +315,8 @@ bool subsonic_list(const subsonic_profile_t *profile, subsonic_list_kind_t kind,
 	}
 	json_doc_t doc = {0};
 	char *body = NULL;
-	int root = request(profile, endpoints[kind].method, params, NULL, NULL, &doc, &body, error);
+	http_req_t options = {.watch_fd = watch, .watch_context = context};
+	int root = request(profile, endpoints[kind].method, params, options, &doc, &body, error);
 	bool ok = false;
 	if (root >= 0) {
 		bool album_page = kind == SUBSONIC_ALBUMS;
@@ -346,7 +374,7 @@ static void stream_error_body(http_stream_t *stream, subsonic_error_t *error) {
 }
 
 bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
-					 subsonic_error_t *error) {
+					 subsonic_error_t *error, http_watch_fd_fn watch, void *context) {
 	*error = (subsonic_error_t){.code = -1};
 	char url[sizeof(profile->server) + 48], form[2200];
 	char encoded[SUBSONIC_ID_SIZE * 3 + 4];
@@ -357,7 +385,7 @@ bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_str
 	size_t used = strlen(form);
 	snprintf(form + used, sizeof(form) - used, "&id=%s&format=raw", encoded);
 	snprintf(url, sizeof(url), "%s/rest/stream.view", profile->server);
-	bool ok = http_stream_post_file(stream, url, form, TIMEOUT_SECS, &error->status);
+	bool ok = http_stream_post_file(stream, url, form, TIMEOUT_SECS, &error->status, watch, context);
 	subsonic_clear(form, sizeof(form));
 	if (!ok) {
 		if (error->status == 404) {

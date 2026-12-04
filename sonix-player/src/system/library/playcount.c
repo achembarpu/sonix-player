@@ -44,6 +44,7 @@ static struct {
 	char file[512];
 	unsigned generation;
 	unsigned serial;
+	unsigned seek_serial;
 	bool subsonic;
 	char subsonic_id[SUBSONIC_ID_SIZE];
 	char subsonic_account[65];
@@ -89,10 +90,11 @@ static void end_play(void) {
 	play.was_playing = false;
 }
 
-static void start_play(const char *file, double position, bool skip, double t, unsigned serial) {
+static void start_play(const char *file, double position, bool skip, double t, unsigned serial, unsigned seek_serial) {
 	snprintf(play.file, sizeof(play.file), "%s", file);
 	play.generation++;
 	play.serial = serial;
+	play.seek_serial = seek_serial;
 	play.subsonic = subsonic_play_owns(file);
 	play.subsonic_id[0] = '\0';
 	play.subsonic_duration = 0;
@@ -132,7 +134,8 @@ static void tick_cb(lv_timer_t *timer) {
 	audio_get_current_file(file, sizeof(file));
 	bool playing = audio_get_status() == AUDIO_STATUS_PLAYING;
 	double position = 0.0, duration = 0.0;
-	audio_get_progress(&position, &duration);
+	unsigned seek_serial;
+	audio_get_listening_progress(&position, &duration, &seek_serial);
 	bool skip = radio_is_active() || audiobook_is_playing() || podcastcache_is_episode(file);
 
 	double t = boot_seconds();
@@ -142,21 +145,26 @@ static void tick_cb(lv_timer_t *timer) {
 						 position < AGAIN_NEAR_START_SECS && position + AGAIN_BACK_SECS < play.last_position);
 
 	if (playing && file[0] && (!same || again)) {
-		start_play(file, position, skip, t, serial);
+		start_play(file, position, skip, t, serial, seek_serial);
 	} else if (!same) {
 		end_play();
 	} else {
 		if (playing && play.was_playing) {
 			double step = t - play.last_tick;
-			// A growing file can be marked playing while it waits on Wi-Fi.
-			// Count only plausible progress on either side of this tick.
+			// A growing file can be marked playing while it waits on Wi-Fi,
+			// and the slider moves ahead of the decoder following a seek.
+			// Count only plausible progress on ticks without a seek.
 			double advance = position - play.last_position;
-			if (step > 0 && step < STEP_MAX_SECS &&
-				(!play.subsonic || (advance > 0 && advance < step + 1.0))) {
-				play.listened += step;
+			if (step > 0 && step < STEP_MAX_SECS) {
+				if (!play.subsonic) {
+					play.listened += step;
+				} else if (seek_serial == play.seek_serial && advance > 0 && advance < step + 1.0) {
+					play.listened += advance < step ? advance : step;
+				}
 			}
 		}
 		play.was_playing = playing;
+		play.seek_serial = seek_serial;
 		play.last_tick = t;
 		play.last_position = position;
 	}
