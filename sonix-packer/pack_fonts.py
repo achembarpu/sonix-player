@@ -5,7 +5,10 @@ import shutil
 import struct
 import sys
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+
+from zopfli import zlib as zopfli_zlib
 
 
 # Matches packed_font.c. Little-endian original size, then one absolute file
@@ -23,8 +26,8 @@ def pack_font(path):
     pages = []
     for pos in range(0, len(original), PAGE_SIZE):
         page = original[pos : pos + PAGE_SIZE]
-        compressed = zlib.compress(page, 9)
-        pages.append(compressed if len(compressed) < len(page) else page)
+        zopfli = zopfli_zlib.compress(page, numiterations=3)
+        pages.append(min((page, zlib.compress(page, 9), zopfli), key=len))
 
     offsets = [len(MAGIC) + 4 + 4 * (len(pages) + 1)]
     for page in pages:
@@ -44,15 +47,13 @@ def pack_font(path):
 
 
 def main(fonts):
-    count = saved = 0
-    for path in sorted(fonts.rglob("*")):
-        if path.suffix.lower() not in (".otf", ".ttf") or path.is_symlink() or not path.is_file():
-            continue
-        gain = pack_font(path)
-        if gain:
-            count += 1
-            saved += gain
-    print(f"    packed {count} fonts, saving {saved:,} bytes before SquashFS")
+    paths = [
+        path for path in sorted(fonts.rglob("*"))
+        if path.suffix.lower() in (".otf", ".ttf") and not path.is_symlink() and path.is_file()
+    ]
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        gains = list(pool.map(pack_font, paths))
+    print(f"    packed {sum(gain > 0 for gain in gains)} fonts, saving {sum(gains):,} bytes before SquashFS")
 
 
 if __name__ == "__main__":

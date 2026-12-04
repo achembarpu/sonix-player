@@ -407,6 +407,8 @@ fi
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
 if [ "$COMPRESS_FONTS" -eq 1 ]; then
 	command -v python3 >/dev/null 2>&1 || die "--compress-fonts needs Python 3."
+	python3 -c 'import zopfli.zlib' 2>/dev/null ||
+		die "--compress-fonts needs the Python zopfli package. See README.md."
 	LC_ALL=C grep -aFq 'SONIXFONT1' "$PLAYER_BIN" ||
 		die "Rebuild sonix_player with packed font support before using --compress-fonts."
 fi
