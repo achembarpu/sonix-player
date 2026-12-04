@@ -178,6 +178,20 @@ int main(int argc, char **argv) {
 
 	if (strcmp(mode, "browse") == 0) {
 		browse(&profile);
+	} else if (strcmp(mode, "invalid-id") == 0) {
+		subsonic_list_t list;
+		assert(!subsonic_list(&profile, SUBSONIC_ALBUM_TRACKS, "album:name%3A1", 0, &list, &error, NULL, NULL));
+		assert(!list.items && strcmp(error.text, "subsonic_bad_response") == 0);
+	} else if (strcmp(mode, "generic-mime") == 0) {
+		http_stream_t stream;
+		assert(subsonic_stream(&profile, SONG, &stream, &error, NULL, NULL));
+		http_stream_close(&stream);
+	} else if (strcmp(mode, "drip") == 0) {
+		char ping[256];
+		snprintf(ping, sizeof(ping), "%s/rest/ping.view", url);
+		http_req_t request = {.method = "POST", .body = "c=Sonix&v=1.16.1&f=json&u=fixture%2Blistener", .direct_https = true};
+		char *body = NULL;
+		assert(!http_request(ping, &request, &body, NULL, 64, 1, NULL));
 	} else if (strcmp(mode, "cancel-before-headers") == 0) {
 		cancel_before_headers(&profile);
 	} else if (strcmp(mode, "auth-fail") == 0) {

@@ -6,6 +6,8 @@
 #include "src/system/core/lang.h"
 
 #include <stdarg.h>
+#include <stdint.h>
+#include <time.h>
 
 #include <errno.h>
 #include <limits.h>
@@ -260,9 +262,38 @@ typedef struct {
 	tls_conn_t *tls; // NULL on a plain http:// connection
 	http_watch_fd_fn watch_fd;
 	void *watch_context;
+	int64_t response_deadline_us;
+	int64_t idle_timeout_us;
 } conn_t;
 
+static int64_t monotonic_us(void) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+}
+
+static bool recv_timeout(int fd, int64_t usecs) {
+	struct timeval limit = {.tv_sec = usecs / 1000000, .tv_usec = usecs % 1000000};
+	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0;
+}
+
+static void bound_response(conn_t *c, int timeout_secs) {
+	// Keep the normal timeout for an idle socket while bounding a peer
+	// that keeps the request alive by sending one fragment at a time.
+	c->idle_timeout_us = (int64_t)timeout_secs * 1000000;
+	if (c->idle_timeout_us > 0) {
+		c->response_deadline_us = monotonic_us() + c->idle_timeout_us * 2;
+	}
+}
+
 static int conn_read(conn_t *c, void *buf, size_t len) {
+	if (c->response_deadline_us) {
+		int64_t remaining = c->response_deadline_us - monotonic_us();
+		if (remaining <= 0 ||
+			(remaining < c->idle_timeout_us && !recv_timeout(c->fd, remaining))) {
+			return -1;
+		}
+	}
 	if (c->tls) {
 		return tls_read(c->tls, buf, (int)len);
 	}
@@ -350,7 +381,7 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, si
 //
 // Returns the status code, or -1.
 static int read_headers(conn_t *c, char *headers, size_t headers_size, char *body, size_t body_size,
-						int *body_len) {
+						int *body_len, bool strict) {
 	size_t used = 0;
 	*body_len = 0;
 
@@ -387,6 +418,14 @@ static int read_headers(conn_t *c, char *headers, size_t headers_size, char *bod
 
 		// "HTTP/1.1 200 OK", or shoutcast's own "ICY 200 OK".
 		const char *space = strchr(headers, ' ');
+		if (strict) {
+			bool version = strncmp(headers, "HTTP/1.0 ", 9) == 0 || strncmp(headers, "HTTP/1.1 ", 9) == 0;
+			const char *code = headers + 9;
+			if (!version || strspn(code, "0123456789") != 3 ||
+				(code[3] != ' ' && code[3] != '\r' && code[3] != '\n')) {
+				return -1;
+			}
+		}
 		return space ? atoi(space + 1) : -1;
 	}
 	return -1;
@@ -584,6 +623,9 @@ static bool source_read_line(source_t *src, char *out, size_t out_size, bool str
 			}
 			out[n] = '\0';
 			return true;
+		}
+		if (strict && (!c || (n && out[n - 1] == '\r'))) {
+			return false;
 		}
 		if (n + 1 < out_size) {
 			out[n++] = c;
@@ -801,7 +843,10 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	char headers[HTTP_HEADER_BUFFER];
 	char lead[HTTP_HEADER_BUFFER];
 	int lead_len = 0;
-	int status = read_headers(&conn, headers, sizeof(headers), lead, sizeof(lead), &lead_len);
+	if (req->direct_https) {
+		bound_response(&conn, timeout_secs);
+	}
+	int status = read_headers(&conn, headers, sizeof(headers), lead, sizeof(lead), &lead_len, req->direct_https);
 	*status_out = status;
 
 	if (status >= 300 && status < 400) {
@@ -1043,7 +1088,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	}
 
 	char headers[HTTP_HEADER_BUFFER];
-	int status = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len);
+	int status = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, false);
 	*status_out = status;
 
 	if (status >= 300 && status < 400) {
@@ -1141,11 +1186,12 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 		return false;
 	}
 	char headers[HTTP_HEADER_BUFFER];
-	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len);
+	bound_response(&conn, timeout_secs);
+	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, true);
 	size_t bytes = 0;
 	bool chunked, sized;
 	if (*status_out != 200 || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
-		!sized || !bytes || bytes < (size_t)st->lead_len) {
+		!sized || !bytes || bytes < (size_t)st->lead_len || !recv_timeout(conn.fd, conn.idle_timeout_us)) {
 		conn_close(&conn);
 		return false;
 	}

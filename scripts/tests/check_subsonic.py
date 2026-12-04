@@ -46,6 +46,15 @@ class Fixture(BaseHTTPRequestHandler):
         assert self.headers["Content-Type"] == "application/x-www-form-urlencoded"
         assert "?" not in self.path and "p" not in form
         assert form["v"] == "1.16.1" and form["c"] == "Sonix" and form["f"] == "json"
+        if self.path.startswith("/drip/"):
+            parts = (b"HTTP/1.0 ", b"200 OK\r\n", b"Content-", b"Length: 2", b"\r\n", b"\r", b"\n", b"{}")
+            try:
+                for part in parts:
+                    self.wfile.write(part)
+                    threading.Event().wait(timeout=0.4)
+            except (OSError, ssl.SSLError):
+                pass
+            return
         salt = form["s"]
         assert len(salt) == 32 and int(salt, 16)
         with self.server.state_lock:
@@ -72,7 +81,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.json(albumList2={"album": [{"id": "album:name%3A1", "name": "Café"}]})
         elif self.path.endswith("/getAlbum.view"):
             assert form["id"] == "album:name%3A1"
-            self.json(album={"song": [item]})
+            if self.path.startswith("/invalid-id/"):
+                self.json(album={"song": [dict(item, id=SONG + chr(0) + "other")]})
+            else:
+                self.json(album={"song": [item]})
         elif self.path.endswith("/getPlaylists.view"):
             self.json(playlists={"playlist": [{"id": "shared:one%3Atwo", "name": "Fixture playlist"}]})
         elif self.path.endswith("/getPlaylist.view"):
@@ -93,7 +105,8 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 assert form["id"] == SONG
                 self.server.release_slow.set()
-                self.send(b"music", "audio/flac")
+                mime = "application/octet-stream; charset=binary" if self.path.startswith("/generic-mime/") else "audio/flac"
+                self.send(b"music", mime)
         elif self.path.endswith("/scrobble.view"):
             song = form["id"]
             item_retry = self.path.startswith("/item-retry/")
@@ -116,6 +129,13 @@ class Fixture(BaseHTTPRequestHandler):
                 if self.path.startswith("/chunked/"):
                     wire += b"0\r\n\r\n"
                 self.wfile.write(wire)
+                return
+            if self.path.startswith("/invalid-trailer/"):
+                wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                self.wfile.write(wire + f"{len(ok):x}\r\n".encode() + ok + b"\r\n0\r\n\x00not-a-trailer\r\n")
+                return
+            if self.path.startswith("/invalid-status/"):
+                self.wfile.write(b"HTTP/1.0 200invalid\r\nContent-Length: " + str(len(ok)).encode() + b"\r\n\r\n" + ok)
                 return
             if self.path.startswith("/fake-ok/"):
                 self.send(b'{"subsonic-response":{"status":"ok\\u0000failed"}}')
@@ -200,6 +220,9 @@ def main():
 
         with serve(right_cert, right_key) as (server, url):
             run("browse", url)
+            run("invalid-id", url + "/invalid-id")
+            run("generic-mime", url + "/generic-mime")
+            run("drip", url + "/drip")
             run("cancel-before-headers", url + "/slow-headers")
             run("auth-fail", url, user="other")
             run("redirect", url + "/redirect")
@@ -251,7 +274,7 @@ def main():
             run("uncertain", url + "/ambiguous")
             run("uncertain-restart", url + "/ambiguous")
             assert server.submissions == [SONG]
-        for prefix in ("short-length", "unfinished-chunked", "fake-ok"):
+        for prefix in ("short-length", "unfinished-chunked", "fake-ok", "invalid-trailer", "invalid-status"):
             outbox.unlink()
             with serve(right_cert, right_key) as (server, url):
                 run("uncertain", f"{url}/{prefix}")

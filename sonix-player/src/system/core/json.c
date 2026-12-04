@@ -430,7 +430,7 @@ static int hex4(const char *s) {
 	return value;
 }
 
-bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
+static bool copy_string(const json_doc_t *doc, int tok, char *out, size_t size, bool exact) {
 	if (!out || size == 0) {
 		return false;
 	}
@@ -443,12 +443,19 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 	int len = doc->toks[tok].end - doc->toks[tok].start;
 	size_t w = 0;
 
-	for (int i = 0; i < len && w + 1 < size; i++) {
+	int i = 0;
+	for (; i < len && w + 1 < size; i++) {
 		if (src[i] != '\\') {
+			if (exact && (unsigned char)src[i] < 0x20) {
+				goto invalid;
+			}
 			out[w++] = src[i];
 			continue;
 		}
 		if (i + 1 >= len) {
+			if (exact) {
+				goto invalid;
+			}
 			break;
 		}
 		char esc = src[++i];
@@ -479,11 +486,17 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 			break;
 		case 'u': {
 			if (i + 4 >= len) {
+				if (exact) {
+					goto invalid;
+				}
 				i = len;
 				break;
 			}
 			int cp = hex4(src + i + 1);
 			if (cp < 0) {
+				if (exact) {
+					goto invalid;
+				}
 				i = len;
 				break;
 			}
@@ -498,17 +511,39 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 					i += 6;
 				}
 			}
-			w += utf8_put(out + w, size - 1 - w, (unsigned int)cp);
+			size_t written = utf8_put(out + w, size - 1 - w, (unsigned int)cp);
+			if (exact && (!cp || !written || (cp >= 0xD800 && cp <= 0xDFFF))) {
+				goto invalid;
+			}
+			w += written;
 			break;
 		}
 		default:
+			if (exact) {
+				goto invalid;
+			}
 			out[w++] = esc; // unknown escape: keep the character as it is
 			break;
 		}
 	}
 
+	if (exact && i < len) {
+		goto invalid;
+	}
 	out[w] = '\0';
 	return true;
+
+invalid:
+	out[0] = '\0';
+	return false;
+}
+
+bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
+	return copy_string(doc, tok, out, size, false);
+}
+
+bool json_str_exact(const json_doc_t *doc, int tok, char *out, size_t size) {
+	return copy_string(doc, tok, out, size, true);
 }
 
 long json_long(const json_doc_t *doc, int tok, long fallback) {

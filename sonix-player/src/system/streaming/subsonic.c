@@ -276,8 +276,7 @@ static bool parse_list(const json_doc_t *doc, int root, const char *container, c
 		}
 		subsonic_item_t *item = &list->items[list->count];
 		int id = json_get(doc, obj, "id");
-		if (id < 0 || (size_t)(doc->toks[id].end - doc->toks[id].start) >= sizeof(item->id) ||
-			!json_str(doc, id, item->id, sizeof(item->id)) || !item->id[0]) {
+		if (!json_str_exact(doc, id, item->id, sizeof(item->id)) || !item->id[0]) {
 			continue;
 		}
 		json_obj_str(doc, obj, tracks ? "title" : "name", item->title, sizeof(item->title));
@@ -350,10 +349,18 @@ const char *subsonic_extension(const subsonic_item_t *item) {
 	return NULL;
 }
 
+static bool mime_is(const char *header, const char *type) {
+	size_t length = strcspn(header, ";");
+	while (length && (header[length - 1] == ' ' || header[length - 1] == '\t')) {
+		length--;
+	}
+	return length == strlen(type) && strncasecmp(header, type, length) == 0;
+}
+
 static void stream_error_body(http_stream_t *stream, subsonic_error_t *error) {
 	error_text(error, tr("subsonic_bad_audio"));
 	char body[2048];
-	if (strncasecmp(stream->content_type, "application/json", 16) != 0 ||
+	if (!mime_is(stream->content_type, "application/json") ||
 		stream->content_length >= (long)sizeof(body)) {
 		return;
 	}
@@ -398,8 +405,8 @@ bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_str
 		return false;
 	}
 	if (strncasecmp(stream->content_type, "audio/", 6) != 0 &&
-		strncasecmp(stream->content_type, "application/ogg", 15) != 0 &&
-		strcasecmp(stream->content_type, "application/octet-stream") != 0) {
+		!mime_is(stream->content_type, "application/ogg") &&
+		!mime_is(stream->content_type, "application/octet-stream")) {
 		stream_error_body(stream, error);
 		http_stream_close(stream);
 		return false;
