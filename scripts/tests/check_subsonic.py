@@ -7,7 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import selectors
 import socket
+from socketserver import BaseRequestHandler, ThreadingUnixStreamServer
 import ssl
 import subprocess
 import tempfile
@@ -128,6 +130,47 @@ def serve(cert, key, port=0):
         thread.join()
 
 
+@contextmanager
+def tailnet_bridge(path, hostname, backend_port, *, route=True):
+    class Tunnel(BaseRequestHandler):
+        def handle(self):
+            with self.request.makefile("rb", buffering=0) as request:
+                assert request.readline() == b"POST /localapi/v0/dial HTTP/1.1\r\n"
+                headers = {}
+                while line := request.readline().strip():
+                    key, value = line.split(b":", 1)
+                    headers[key] = value.strip()
+            assert headers[b"Dial-Host"] == hostname.encode()
+            assert int(headers[b"Dial-Port"]) == backend_port
+            if not route:
+                self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return
+            with socket.create_connection(("127.0.0.1", backend_port), timeout=5) as origin:
+                self.request.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: ts-dial\r\n\r\n")
+                with selectors.DefaultSelector() as selector:
+                    selector.register(self.request, selectors.EVENT_READ, origin)
+                    selector.register(origin, selectors.EVENT_READ, self.request)
+                    while events := selector.select(timeout=10):
+                        for key, _ in events:
+                            try:
+                                data = key.fileobj.recv(65536)
+                                if not data:
+                                    return
+                                key.data.sendall(data)
+                            except (BrokenPipeError, ConnectionResetError):
+                                return
+
+    with ThreadingUnixStreamServer(str(path), Tunnel) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join()
+    path.unlink()
+
+
 def cert(work, name):
     key, cert_file = work / f"{name}.key", work / f"{name}.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -140,14 +183,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sonix-subsonic-") as directory:
         work = Path(directory)
         exe = work / "contract"
+        control = work / "tailscale.sock"
         sources = [
-            "core/config", "core/json", "core/md5", "core/sha256", "net/http", "net/tls",
+            "core/config", "core/json", "core/md5", "core/sha256", "net/http", "net/tls", "net/tailscale",
             "streaming/subsonic", "streaming/subsonicsession", "streaming/subsonicplay",
             "streaming/streamturn", "decode/growfile",
         ]
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-             "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
+             f'-DTAILSCALE_SOCKET="{control}"', "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
              REPO / "scripts/tests/subsonic_contract.c", *(f"src/system/{p}.c" for p in sources),
              "-pthread", "-ldl", "-o", exe], cwd=PLAYER, check=True,
         )
@@ -157,8 +201,8 @@ def main():
         card = work / "card"
         card.mkdir()
 
-        def run(mode, url, ca=right_cert, user=USER):
-            result = subprocess.run([exe, mode, url, ca, settings, card, user],
+        def run(mode, url, ca=right_cert, user=USER, tailnet=False):
+            result = subprocess.run([exe, mode, url, ca, settings, card, user, str(int(tailnet))],
                                     capture_output=True, timeout=16, check=False)
             logs = result.stdout + result.stderr
             assert PASSWORD.encode() not in logs and b"&t=" not in logs and b"&s=" not in logs, logs
@@ -173,6 +217,29 @@ def main():
         with serve(wrong_cert, wrong_key) as (_, url):
             run("tls-fail", url, ca=wrong_cert)
         print("PASS TLS trust and hostname checks, form auth, redirects, library and playlists, raw transfer and cancellation")
+
+        hostname = "fixture.sonix-test.ts.net"
+        service_cert, service_key = cert(work, hostname)
+        with serve(service_cert, service_key) as (server, _):
+            port = server.server_port
+            url = f"https://{hostname}:{port}"
+            run("tailnet-offline", url, ca=service_cert, tailnet=True)
+            with tailnet_bridge(control, hostname, port, route=False):
+                run("tailnet-unrouted", url, ca=service_cert, tailnet=True)
+            run("queue", url, ca=service_cert, tailnet=True)
+            with tailnet_bridge(control, hostname, port):
+                run("browse", url, ca=service_cert, tailnet=True)
+                run("redirect", url + "/redirect", ca=service_cert, tailnet=True)
+                run("tls-fail", url, ca=wrong_cert, tailnet=True)
+                run("drain", url, ca=service_cert, tailnet=True)
+                run("drain", url, ca=service_cert, tailnet=True)
+                assert server.submissions == [SONG]
+        with serve(wrong_cert, wrong_key) as (server, _):
+            port = server.server_port
+            with tailnet_bridge(control, hostname, port):
+                run("tls-fail", f"https://{hostname}:{port}", ca=wrong_cert, tailnet=True)
+        print("PASS tailnet-only routing, TLS, redirects, stream cancellation and single listen after reconnect")
+        Path(str(settings) + ".subsonic-listens").unlink(missing_ok=True)
 
         with socket.socket() as offline:
             offline.bind(("127.0.0.1", 0))

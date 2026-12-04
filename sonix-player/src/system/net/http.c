@@ -3,6 +3,7 @@
 #include "http.h"
 
 #include "src/system/net/tls.h"
+#include "src/system/net/tailscale.h"
 #include "src/system/core/lang.h"
 
 #include <stdarg.h>
@@ -292,14 +293,23 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size) {
 	c->fd = -1;
 	c->tls = NULL;
 	if (err && err_size) {
 		err[0] = 0;
 	}
 
-	c->fd = connect_to(u->host, u->port, timeout_secs);
+	if (tailnet) {
+		const char *error;
+		c->fd = tailscale_dial(u->host, u->port, timeout_secs, &error);
+		if (c->fd < 0) {
+			set_last_error("%s", tr(error));
+			return false;
+		}
+	} else {
+		c->fd = connect_to(u->host, u->port, timeout_secs);
+	}
 	if (c->fd < 0) {
 		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
 				http_last_error() ? http_last_error() : "?");
@@ -678,7 +688,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
 					 size_t err_size) {
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open(&conn, u, timeout_secs, req->tailnet, err, err_size)) {
 		return false;
 	}
 	if (!send_request(&conn, u, req)) {
@@ -893,7 +903,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, timeout_secs, false, err, sizeof(err))) {
 		return false;
 	}
 
@@ -1002,7 +1012,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	return false;
 }
 
-bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs, bool tailnet,
 						   int *status_out) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
@@ -1012,7 +1022,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	url_t u;
 	conn_t conn;
 	char err[192];
-	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailnet, err, sizeof(err))) {
 		return false;
 	}
 	const http_req_t req = {.method = "POST", .body = form};

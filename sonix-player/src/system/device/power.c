@@ -35,6 +35,7 @@
 #include "src/system/remote/airplay.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/tailscale.h"
 #include "src/system/net/wifitransfer.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
@@ -1028,6 +1029,7 @@ void power_shutdown(void) {
 	// The time goes into the RTC before anything else, exactly as the stock
 	// player does on its way out: whatever the clock has learned since it was
 	// last set is otherwise lost the moment the power goes.
+	tailscale_shutdown();
 	clock_shutdown();
 
 	// The radio database is on the card: close it so its journal is tidied

@@ -350,6 +350,46 @@ checks it, writes the build stamp into the `build_version` key, and stops if
 either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
 
+### Optional Tailscale for Subsonic on the HiBy R1
+
+Build the player as above and build the pinned userspace daemon with Go 1.27.4.
+From the repository root, copy the target player and launcher next to the firmware
+packer, as for a regular R1 image. The HiBy R1 2.0 stock image needs the packer's
+existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
+
+```sh
+scripts/tailscale/build-r1.sh
+sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools
+```
+
+In Sonix, open **Subsonic → Tailscale**, turn on **Use Tailscale for Subsonic**,
+wait for Wi-Fi, and choose **Sign in**. Scan the QR code on a phone and authorize
+the player. If the tailnet requires device approval, wait for that approval.
+Then open **Subsonic → Connection**, enter the service's complete HTTPS
+address and your Subsonic credentials, and connect. Use the same address each
+time to retain the association with pending listens. Reconnect in the
+Subsonic connection page after changing the Tailscale switch to use the
+new setting for that session.
+
+While enabled, new Subsonic sessions for `.ts.net` addresses use Tailscale.
+The daemon consults the tailnet's names and routes. Sonix still verifies the
+HTTPS certificate and hostname and rejects redirects on authenticated
+requests. The device keeps normal Wi-Fi DNS and routing. The daemon runs in
+userspace when Wi-Fi has an address and accepts Sonix requests on a private
+Unix socket. This build has no TUN, application proxy listener, exit-node or
+subnet-routing configuration, or Tailscale service hosting.
+
+Turn off the switch to stop the daemon and preserve its identity for the next
+connection. **Remove local Tailscale identity** stops the daemon and removes
+the saved identity from internal storage. Revoke the device separately in
+the tailnet admin console if it should lose access there. To remove Tailscale
+from the firmware image entirely, build again without `--tailscale`, using
+the same R1 base and normal rollback procedure. The stock debugging tools
+can be retained in that image if it fits.
+
+See the [R1 test and verification notes](docs/tailscale-r1.md) for what to check
+on the device before relying on this connection.
+
 ### Streaming keys
 
 Tidal, Qobuz, and Podcast Index need application keys, and they are

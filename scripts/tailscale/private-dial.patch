@@ -1,0 +1,42 @@
+--- a/ipn/localapi/localapi.go
++++ b/ipn/localapi/localapi.go
+@@ -139 +139 @@
+-	if buildfeatures.HasOutboundProxy || buildfeatures.HasSSH {
++	if buildfeatures.HasNetstack {
+@@ -1343,15 +1342,0 @@
+-	// Check whether the resolved address is a Tailscale route.
+-	// If not, tell the client to dial it directly so the connection
+-	// comes from the calling user's UID rather than our root-owned daemon.
+-	ipp, viaTailscale, err := h.b.Dialer().UserDialPlan(r.Context(), network, addr)
+-	if err != nil {
+-		http.Error(w, "resolve failure: "+err.Error(), http.StatusBadGateway)
+-		return
+-	}
+-	if !viaTailscale {
+-		w.Header().Set("Dial-Self", "true")
+-		w.Header().Set("Dial-Addr", ipp.String())
+-		w.WriteHeader(http.StatusOK)
+-		return
+-	}
+-
+@@ -1364,3 +1349 @@
+-	// Dial via Tailscale with the original hostname so UserDial can
+-	// resolve all addresses and race across families (happy eyeballs).
+-	outConn, err := h.b.Dialer().UserDial(r.Context(), network, addr)
++	outConn, err := h.b.Dialer().DialNetstack(r.Context(), network, addr)
+--- a/net/tsdial/tsdial.go
++++ b/net/tsdial/tsdial.go
+@@ -436,0 +437,13 @@
++// DialNetstack resolves names from the control plane and dials only over
++// netstack. A missing DNS record or route never falls back to the OS.
++func (d *Dialer) DialNetstack(ctx context.Context, network, addr string) (net.Conn, error) {
++	ipp, err := d.resolveAddr(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	if d.UseNetstackForIP == nil || !d.UseNetstackForIP(ipp.Addr()) || d.NetstackDialTCP == nil {
++		return nil, errors.New("no Tailscale route")
++	}
++	return d.NetstackDialTCP(ctx, ipp)
++}
++

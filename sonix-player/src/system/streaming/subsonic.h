@@ -15,6 +15,7 @@ typedef struct {
 	char user[128];
 	char password[256];
 	char account[65];
+	bool tailnet;
 } subsonic_profile_t;
 
 typedef struct {

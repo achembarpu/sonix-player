@@ -9,6 +9,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/net/wifi.h"
 #include "src/system/streaming/subsonic.h"
 #include "src/system/streaming/subsonicplay.h"
 #include "src/system/streaming/subsonicsession.h"
@@ -25,6 +26,7 @@ static char notice[192];
 static int resumed;
 
 const char *tr(const char *text) { return text; }
+void wifi_get_status(wifi_status_t *out) { *out = (wifi_status_t){0}; }
 const char *storage_sd_root(void) { return card_root; }
 bool storage_sd_ready(void) { return true; }
 bool storage_sd_writable(void) { return true; }
@@ -146,7 +148,7 @@ static void wait_for_outbox(int expected_pending, int expected_unconfirmed) {
 }
 
 int main(int argc, char **argv) {
-	assert(argc == 7);
+	assert(argc == 8);
 	const char *mode = argv[1], *url = argv[2], *ca = argv[3], *settings = argv[4], *user = argv[6];
 	card_root = argv[5];
 	signal(SIGPIPE, SIG_IGN);
@@ -157,6 +159,7 @@ int main(int argc, char **argv) {
 	assert(!subsonic_profile_create(&profile, "https://u@localhost", USER, PASSWORD));
 	assert(!subsonic_profile_create(&profile, "https://localhost/a?b=c", USER, PASSWORD));
 	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
+	profile.tailnet = strcmp(argv[7], "1") == 0;
 	subsonic_error_t error;
 
 	if (strcmp(mode, "browse") == 0) {
@@ -170,6 +173,12 @@ int main(int argc, char **argv) {
 		http_stream_t stream;
 		assert(!subsonic_stream(&profile, SONG, &stream, &error));
 		assert(error.status == 307);
+	} else if (strcmp(mode, "tailnet-offline") == 0 || strcmp(mode, "tailnet-unrouted") == 0) {
+		const char *message = strcmp(mode, "tailnet-offline") == 0 ? "tailscale_unavailable" :
+																 "tailscale_service_unreachable";
+		assert(!subsonic_ping(&profile, &error) && strcmp(error.text, message) == 0);
+		http_stream_t stream;
+		assert(!subsonic_stream(&profile, SONG, &stream, &error) && strcmp(error.text, message) == 0);
 	} else if (strcmp(mode, "tls-fail") == 0) {
 		assert(!subsonic_ping(&profile, &error));
 		assert(strncmp(error.text, "tls_cert_", 9) == 0);

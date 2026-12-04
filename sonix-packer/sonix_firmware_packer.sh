@@ -46,14 +46,17 @@
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
+#   ./sonix_firmware_packer.sh --tailscale          include the R1 userspace daemon
 
 set -euo pipefail
 
 # --- options ---
 STRIP_DEBUG_TOOLS=0
+INCLUDE_TAILSCALE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
+	--tailscale) INCLUDE_TAILSCALE=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -83,6 +86,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
+if [ "$INCLUDE_TAILSCALE" -eq 1 ] && { [ ! -x "$SCRIPT_DIR/tailscaled" ] || [ ! -f "$SCRIPT_DIR/tailscaled.LICENSE" ]; }; then
+	die "Build the R1 Tailscale daemon with scripts/tailscale/build-r1.sh first."
+fi
 
 # Kernels to install, one per model folder name: kernel/xImage-R3PII and so on.
 # Not under assets/, which is copied into the rootfs.
@@ -941,7 +947,15 @@ build_one() {
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
-	mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+		install -m 755 "$SCRIPT_DIR/tailscaled" "$SQUASH_DIR/usr/bin/tailscaled"
+		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
+		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
+		# The larger LZO block fits the daemon without changing the kernel.
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
+	else
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	fi
 
 	ORIGINAL_SUM="$(get_md5 "$ROOTFS_NEW")"
 	SIZE="$(get_size "$ROOTFS_NEW")"
