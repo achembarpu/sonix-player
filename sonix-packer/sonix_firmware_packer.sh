@@ -43,6 +43,8 @@
 # No questions asked: run it and it does the lot.
 #
 #   ./sonix_firmware_packer.sh                       the images
+#   ./sonix_firmware_packer.sh --strip-elf-symbols PATH
+#                                                    strip unused MIPS ELF symbols with GNU strip
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
@@ -50,9 +52,18 @@
 set -euo pipefail
 
 # --- options ---
+STRIP_ELF=
 STRIP_DEBUG_TOOLS=0
 while [ $# -gt 0 ]; do
 	case "$1" in
+	--strip-elf-symbols)
+		if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+			echo "--strip-elf-symbols requires the path to GNU MIPS strip." >&2
+			exit 1
+		fi
+		STRIP_ELF="$2"
+		shift
+		;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
@@ -352,6 +363,15 @@ write_chunks() {
 # ==========================================================================
 step "Checking what is needed"
 
+if [ -n "$STRIP_ELF" ]; then
+	STRIP_ELF="$(command -v "$STRIP_ELF")" && [ -f "$STRIP_ELF" ] && [ -x "$STRIP_ELF" ] ||
+		die "Cannot run the requested GNU MIPS strip."
+	case "$STRIP_ELF" in
+		/*) ;;
+		*) STRIP_ELF="$PWD/$STRIP_ELF" ;;
+	esac
+fi
+
 # A string and not an array: bash 3.2, which is the one macOS ships, treats
 # ${#array[@]} on an empty array as an unbound variable under `set -u`.
 MISSING=""
@@ -539,6 +559,49 @@ remove_stock_paths() {
 	say "    $count removed, $freed KiB"
 }
 
+# Strip only MIPS ELF executables and shared objects in the staged filesystem.
+# Keep the freshly built player and launcher intact. Kernel modules are
+# relocatable ELF files, and their symbols are needed by the kernel loader.
+strip_rootfs_elf() {
+	local path header count=0
+	while IFS= read -r -d '' path; do
+		case "$path" in
+			"$SQUASH_DIR/usr/bin/sonix_player"|"$SQUASH_DIR/usr/bin/sonix_launch") continue ;;
+		esac
+		header="$(od -An -tx1 -N20 "$path" | tr -d '[:space:]')"
+		case "$header" in
+			7f454c460101????????????????????02000800|7f454c460101????????????????????03000800)
+				"$STRIP_ELF" --strip-unneeded --preserve-dates -- "$path" ||
+					die "Could not strip ${path#"$SQUASH_DIR/"}. Use GNU strip from the MIPS toolchain."
+				count=$((count + 1))
+				;;
+		esac
+	done < <(find "$SQUASH_DIR" -type f -print0)
+	say "    processed $count MIPS ELF files"
+}
+
+# The bundled Gearboy lookup reads game names and CRCs in catalog order.
+# Keep the full upstream catalogs in assets and compact only the staged copies.
+compact_gb_catalogs() {
+	local name catalog
+	for name in GB-Database.dat GBC-Database.dat; do
+		catalog="usr/resource/sonix/components/$name"
+		[ -f "$ASSETS_DIR/$MODEL_DIR/$catalog" ] || continue
+		catalog="$SQUASH_DIR/$catalog"
+		LC_ALL=C awk '
+			/^game \($/ { in_game = 1 }
+			/^\)$/ { in_game = 0 }
+			in_game && /^[[:blank:]]*rom[[:blank:]]+\(/ && match($0, / crc [[:xdigit:]]+/) {
+				print "\trom (" substr($0, RSTART, RLENGTH) " )"
+				next
+			}
+			in_game && /^[[:blank:]]*(region|serial|releaseday|releasemonth|releaseyear) / && !/ crc / { next }
+			{ print }
+		' "$catalog" > "$catalog.packer.tmp"
+		mv "$catalog.packer.tmp" "$catalog"
+	done
+}
+
 # ==========================================================================
 # One image, start to finish
 # ==========================================================================
@@ -697,6 +760,7 @@ build_one() {
 	# overwrites the files that clash, carries the hidden ones, and behaves the
 	# same way on macOS and on Linux -- none of which is true of `cp -a` on both.
 	( cd "$ASSETS_DIR/$MODEL_DIR" && tar cf - . ) | ( cd "$SQUASH_DIR" && tar xf - )
+	compact_gb_catalogs
 
 	MODEL_N="$(cd "$ASSETS_DIR/$MODEL_DIR" && find . -type f | wc -l | tr -d ' ')"
 	say "    $MODEL_DIR/: $MODEL_N files"
@@ -937,6 +1001,11 @@ build_one() {
 	# Nothing this script writes belongs in the image.
 	find "$SQUASH_DIR" -name '*.packer.tmp' -type f -delete 2>/dev/null || true
 
+	if [ -n "$STRIP_ELF" ]; then
+		step "[$MODEL_NAME] stripping unused ELF symbols"
+		strip_rootfs_elf
+	fi
+
 	ROOTFS_NEW="$OTA_DIR/rootfs.squashfs"
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
@@ -948,6 +1017,7 @@ build_one() {
 	say "    rootfs.squashfs: $SIZE bytes, md5 $ORIGINAL_SUM (max $ROOTFS_MAX)"
 	[ "$SIZE" -le "$ROOTFS_MAX" ] ||
 		die "rootfs.squashfs is $SIZE bytes, $((SIZE - ROOTFS_MAX)) more than the $ROOTFS_MAX-byte rootfs partition."
+	say "    rootfs partition headroom is $((ROOTFS_MAX - SIZE)) bytes"
 
 	step "[$MODEL_NAME] updating ota_update.in"
 	if [ -f "$KERNEL_NEW" ]; then

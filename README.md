@@ -409,6 +409,10 @@ line tools, the flash and UBI maintenance tools and the libraries only they
 link): about 4.5 MB on each model, at the cost of those tools over adb. The
 list, and what is kept and why, is `STOCK_DEBUG_TOOLS` in the script. Off by
 default.
+- `--strip-elf-symbols PATH` removes unused symbols from the staged MIPS
+  executables and shared libraries. Pass the GNU `strip` from the same
+  cross-toolchain used to build Sonix, for example
+  `--strip-elf-symbols ../sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-strip`.
 
 It runs through without asking anything, once for each model:
 
@@ -419,7 +423,8 @@ It runs through without asking anything, once for each model:
 5. for the R3 Pro II, copies the HBC3000's FPGA configuration out of the stock
    `sa_sound_hbc3000.ko` into `lib/firmware/hbc3000.fw`, where the open module
    loads it from (it is HiBy's, so it is not in the assets); then copies
-   `assets/<model>/` over the rootfs and installs
+   `assets/<model>/` over the rootfs, compacts the bundled Game Boy catalogs
+   to the records needed for ROM title lookup, and installs
    `usr/bin/sonix_launch` and has the launcher script exec it (skipped with a warning
    if it is not there). Before the copy, a library in `assets/<model>/usr/lib`
    takes the place of the stock one: the stock versioned file it replaces goes
