@@ -83,7 +83,10 @@ YELLOW='\033[1;33m'
 NC='\033[0m'
 
 # Homebrew, for macOS.
+# Keep the caller's Python environment when locating optional build packages.
+PACKER_PYTHON="$(type -P python3 || true)"
 export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+: "${PACKER_PYTHON:=$(type -P python3 || true)}"
 
 say()  { echo -e "$@"; }
 step() { echo -e "${BLUE}==>${NC} $*"; }
@@ -406,8 +409,8 @@ fi
 
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
 if [ "$COMPRESS_FONTS" -eq 1 ]; then
-	command -v python3 >/dev/null 2>&1 || die "--compress-fonts needs Python 3."
-	python3 -c 'import zopfli.zlib' 2>/dev/null ||
+	[ -n "$PACKER_PYTHON" ] || die "--compress-fonts needs Python 3."
+	"$PACKER_PYTHON" -c 'import zopfli.zlib' 2>/dev/null ||
 		die "--compress-fonts needs the Python zopfli package. See README.md."
 	LC_ALL=C grep -aFq 'SONIXFONT1' "$PLAYER_BIN" ||
 		die "Rebuild sonix_player with packed font support before using --compress-fonts."
@@ -1063,7 +1066,7 @@ build_one() {
 	fi
 	if [ "$COMPRESS_FONTS" -eq 1 ]; then
 		step "[$MODEL_NAME] compressing bundled fonts"
-		python3 "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts"
+		"$PACKER_PYTHON" "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts"
 	fi
 
 	ROOTFS_NEW="$OTA_DIR/rootfs.squashfs"
