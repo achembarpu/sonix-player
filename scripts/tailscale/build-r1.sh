@@ -4,7 +4,7 @@ set -eu
 
 version=1.106.4
 source_sha=6bfa4ff98d97323bce5d6628b02263f6aa01ca9e956bcea1483ac8f68165a66b
-export GOTOOLCHAIN=local
+export GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly
 if [ "$(go env GOVERSION)" != go1.27.4 ]; then
     echo "Install Go 1.27.4 before building the R1 daemon." >&2
     exit 1
@@ -19,7 +19,7 @@ printf '%s  %s\n' "$source_sha" "$work/source.tgz" | shasum -c -
 tar -xzf "$work/source.tgz" -C "$work"
 cd "$work/tailscale-$version"
 patch -p1 < "$script_dir/private-dial.patch"
-tags=$(go run ./cmd/featuretags --min --add=netstack,nattraversal)
+tags=$(go run ./cmd/featuretags --min --add=netstack,nattraversal,tailnetlock)
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -buildvcs=false \
     -tags="$tags" -ldflags="-s -w -X tailscale.com/version.shortStamp=$version -X tailscale.com/version.longStamp=$version" \
     -o "$work/tailscaled" ./cmd/tailscaled

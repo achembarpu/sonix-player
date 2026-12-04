@@ -356,6 +356,8 @@ Build the player as above and build the pinned userspace daemon with Go 1.27.4.
 From the repository root, copy the target player and launcher next to the firmware
 packer, as for a regular R1 image. The HiBy R1 2.0 stock image needs the packer's
 existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
+The Tailscale image uses 1 MiB LZO blocks and has 32 KiB of partition headroom
+with the verified stock image.
 
 ```sh
 scripts/tailscale/build-r1.sh
@@ -367,9 +369,9 @@ wait for Wi-Fi, and choose **Sign in**. Scan the QR code on a phone and authoriz
 the player. If the tailnet requires device approval, wait for that approval.
 Then open **Subsonic → Connection**, enter the service's complete HTTPS
 address and your Subsonic credentials, and connect. Use the same address each
-time to retain the association with pending listens. Reconnect in the
-Subsonic connection page after changing the Tailscale switch to use the
-new setting for that session.
+time to retain the association with pending listens. Changing the switch
+disconnects an active `.ts.net` Subsonic session. Reconnect in the Subsonic
+connection page to use the new setting.
 
 While enabled, new Subsonic sessions for `.ts.net` addresses use Tailscale.
 The daemon consults the tailnet's names and routes. Sonix still verifies the
@@ -381,8 +383,10 @@ subnet-routing configuration, or Tailscale service hosting.
 
 Turn off the switch to stop the daemon and preserve its identity for the next
 connection. **Remove local Tailscale identity** stops the daemon and removes
-the saved identity from internal storage. Revoke the device separately in
-the tailnet admin console if it should lose access there. To remove Tailscale
+the saved identity, interrupted state writes, and Tailnet Lock trust data from
+internal storage. If power is lost during removal, Sonix completes it at next
+boot. Revoke the device separately in the tailnet admin console if it should
+lose access there. To remove Tailscale
 from the firmware image entirely, build again without `--tailscale`, using
 the same R1 base and normal rollback procedure. The stock debugging tools
 can be retained in that image if it fits.

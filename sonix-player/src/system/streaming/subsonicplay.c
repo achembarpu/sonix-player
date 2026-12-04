@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,7 +47,7 @@ static bool waiting;
 static bool busy;
 static unsigned generation;
 static job_t next_job;
-static http_stream_t *active_stream;
+static int active_fd = -1;
 static char requested_path[512], ready_path[512], failed_path[512];
 
 static subsonic_item_t *tracks;
@@ -104,11 +105,11 @@ static void cancel_locked(void) {
 	queued = waiting = false;
 	subsonic_clear(&next_job, sizeof(next_job));
 	requested_path[0] = '\0';
-	if (active_stream) {
+	if (active_fd >= 0) {
 		if (ready_path[0]) {
 			memcpy(failed_path, ready_path, sizeof(failed_path));
 		}
-		http_stream_wake(active_stream);
+		shutdown(active_fd, SHUT_RDWR);
 	}
 	if (ready_path[0]) {
 		unlink(ready_path);
@@ -289,18 +290,23 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd) {
 	return error;
 }
 
+static bool watch_socket(int fd, void *context) {
+	const job_t *job = context;
+	pthread_mutex_lock(&lock);
+	bool current = job->generation == generation;
+	if (fd < 0 || current) {
+		active_fd = fd;
+	}
+	pthread_mutex_unlock(&lock);
+	return current;
+}
+
 static void download(job_t *job) {
 	streamturn_acquire();
 	http_stream_t stream;
 	subsonic_error_t response;
 	const char *error = NULL;
-	if (current(job) && subsonic_stream(&job->profile, job->id, &stream, &response)) {
-		pthread_mutex_lock(&lock);
-		if (job->generation == generation) {
-			active_stream = &stream;
-		}
-		pthread_mutex_unlock(&lock);
-
+	if (current(job) && subsonic_stream(&job->profile, job->id, &stream, &response, watch_socket, job)) {
 		if (current(job)) {
 			if (stream.content_length > FILE_LIMIT) {
 				error = tr("subsonic_track_large");
@@ -309,9 +315,6 @@ static void download(job_t *job) {
 				error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd);
 			}
 		}
-		pthread_mutex_lock(&lock);
-		active_stream = NULL;
-		pthread_mutex_unlock(&lock);
 		http_stream_close(&stream);
 	} else if (current(job)) {
 		error = response.text;

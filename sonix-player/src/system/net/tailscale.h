@@ -12,6 +12,8 @@ typedef enum {
 	TAILSCALE_APPROVAL,
 	TAILSCALE_CONNECTED,
 	TAILSCALE_FAILED,
+	TAILSCALE_FORGETTING,
+	TAILSCALE_FORGET_FAILED,
 } tailscale_state_t;
 
 typedef struct {
@@ -21,6 +23,7 @@ typedef struct {
 
 void tailscale_init(void);
 bool tailscale_available(void);
+bool tailscale_settings_visible(void);
 bool tailscale_enabled(void);
 bool tailscale_set_enabled(bool enabled);
 void tailscale_sign_in(void);
@@ -30,6 +33,6 @@ void tailscale_shutdown(void);
 
 // Returns a private, tailnet-only tunnel to the host. The caller still owns
 // origin TLS, including SNI and hostname verification.
-int tailscale_dial(const char *host, int port, int timeout, const char **error);
+int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context);
 
 #endif

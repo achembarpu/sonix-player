@@ -250,6 +250,8 @@ static int connect_to(const char *host, int port, int timeout_secs) {
 typedef struct {
 	int fd;
 	tls_conn_t *tls; // NULL on a plain http:// connection
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
 } conn_t;
 
 static int conn_read(conn_t *c, void *buf, size_t len) {
@@ -284,6 +286,9 @@ static void conn_close(conn_t *c) {
 		c->tls = NULL;
 	}
 	if (c->fd >= 0) {
+		if (c->watch_fd) {
+			c->watch_fd(-1, c->watch_context);
+		}
 		close(c->fd);
 		c->fd = -1;
 	}
@@ -293,22 +298,27 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size) {
-	c->fd = -1;
-	c->tls = NULL;
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
+					  http_watch_fd_fn watch, void *context) {
+	*c = (conn_t){.fd = -1, .watch_fd = watch, .watch_context = context};
 	if (err && err_size) {
 		err[0] = 0;
 	}
 
 	if (tailnet) {
 		const char *error;
-		c->fd = tailscale_dial(u->host, u->port, timeout_secs, &error);
+		c->fd = tailscale_dial(u->host, u->port, timeout_secs, &error, watch, context);
 		if (c->fd < 0) {
 			set_last_error("%s", tr(error));
 			return false;
 		}
 	} else {
 		c->fd = connect_to(u->host, u->port, timeout_secs);
+		if (c->fd >= 0 && watch && !watch(c->fd, context)) {
+			close(c->fd);
+			c->fd = -1;
+			return false;
+		}
 	}
 	if (c->fd < 0) {
 		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
@@ -326,8 +336,7 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet,
 		if (err && err[0]) {
 			set_last_error("%s", err);
 		}
-		close(c->fd);
-		c->fd = -1;
+		conn_close(c);
 		return false;
 	}
 	return true;
@@ -688,7 +697,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
 					 size_t err_size) {
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, req->tailnet, err, err_size)) {
+	if (!conn_open(&conn, u, timeout_secs, req->tailnet, err, err_size, NULL, NULL)) {
 		return false;
 	}
 	if (!send_request(&conn, u, req)) {
@@ -714,7 +723,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(req->want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->direct_https ? "" : u->path, status);
+		fprintf(stderr, "http: %s%s -> status %d\n", u->host, (req->direct_https || req->tailnet) ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (!last_error[0]) {
@@ -746,7 +755,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				// Less than promised: the response is broken, not short.
 				// Delivering it anyway means half a JPEG or, worse, an audio
 				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->direct_https ? "" : u->path);
+				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, (req->direct_https || req->tailnet) ? "" : u->path);
 				conn_close(&conn);
 				free(body.data);
 				return false;
@@ -769,7 +778,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, req->direct_https ? "" : u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, (req->direct_https || req->tailnet) ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -807,7 +816,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 
 	clear_last_error();
 
-	if (req->direct_https) {
+	if (req->direct_https || req->tailnet) {
 		url_t u;
 		if (!url_parse(url, &u) || !u.secure) {
 			return false;
@@ -903,7 +912,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, false, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, timeout_secs, false, err, sizeof(err), NULL, NULL)) {
 		return false;
 	}
 
@@ -1013,7 +1022,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs, bool tailnet,
-						   int *status_out) {
+						   int *status_out, http_watch_fd_fn watch, void *context) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
 	*status_out = 0;
@@ -1022,7 +1031,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	url_t u;
 	conn_t conn;
 	char err[192];
-	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailnet, err, sizeof(err))) {
+	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailnet, err, sizeof(err), watch, context)) {
 		return false;
 	}
 	const http_req_t req = {.method = "POST", .body = form};
@@ -1050,6 +1059,8 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	header_value(headers, "Content-Type", st->content_type, sizeof(st->content_type));
 	st->fd = conn.fd;
 	st->tls = conn.tls;
+	st->watch_fd = watch;
+	st->watch_context = context;
 	st->content_length = bytes;
 	return true;
 }
@@ -1210,6 +1221,9 @@ void http_stream_close(http_stream_t *st) {
 		st->tls = NULL;
 	}
 	if (st->fd >= 0) {
+		if (st->watch_fd) {
+			st->watch_fd(-1, st->watch_context);
+		}
 		close(st->fd);
 		st->fd = -1;
 	}

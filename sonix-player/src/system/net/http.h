@@ -131,9 +131,16 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 // the Location past the fourth kilobyte and close to a kilobyte long.
 #define HTTP_HEADER_BUFFER 8192
 
+// Lets a transfer publish a borrowed descriptor for shutdown on cancellation.
+// A negative fd clears the registration before close. A false result on
+// publication means the caller has already canceled the request.
+typedef bool (*http_watch_fd_fn)(int fd, void *context);
+
 // A stream whose body is read a piece at a time.
 typedef struct {
 	int fd;
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
 
 	// The TLS session riding on that fd, or NULL for a plain http:// stream.
 	// Opaque here on purpose: http.h is included in places that have no
@@ -182,7 +189,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 // For authenticated file transfers. Direct HTTPS POST, identity encoding,
 // and a positive Content-Length are required. No ICY or redirects.
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs, bool tailnet,
-						   int *status_out);
+						   int *status_out, http_watch_fd_fn watch, void *context);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

@@ -86,8 +86,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
-if [ "$INCLUDE_TAILSCALE" -eq 1 ] && { [ ! -x "$SCRIPT_DIR/tailscaled" ] || [ ! -f "$SCRIPT_DIR/tailscaled.LICENSE" ]; }; then
-	die "Build the R1 Tailscale daemon with scripts/tailscale/build-r1.sh first."
+if [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+	[ -f "$SCRIPT_DIR/r1_original.upt" ] && [ -d "$SCRIPT_DIR/assets/R1" ] ||
+		die "--tailscale requires the R1 stock image and overlay."
+	DAEMON_BIN="$SCRIPT_DIR/tailscaled"
+	if [ ! -x "$DAEMON_BIN" ] || [ ! -f "$SCRIPT_DIR/tailscaled.LICENSE" ]; then
+		die "Build the R1 Tailscale daemon with scripts/tailscale/build-r1.sh first."
+	fi
+	elf=$(od -An -tx1 -N20 "$DAEMON_BIN" | tr -d '[:space:]')
+	case "$elf" in
+		7f454c460101*0800) ;;
+		*) die "Tailscale requires a 32-bit little-endian MIPS daemon." ;;
+	esac
+	if ! grep -aqF 'sonix-status' "$DAEMON_BIN" || ! grep -aqF 'sonix-dial' "$DAEMON_BIN"; then
+		die "Rebuild the daemon with scripts/tailscale/build-r1.sh for this player."
+	fi
 fi
 
 # Kernels to install, one per model folder name: kernel/xImage-R3PII and so on.
@@ -948,11 +961,11 @@ build_one() {
 
 	step "[$MODEL_NAME] building the filesystem"
 	if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
-		install -m 755 "$SCRIPT_DIR/tailscaled" "$SQUASH_DIR/usr/bin/tailscaled"
+		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
 		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
 		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
 		# The larger LZO block fits the daemon without changing the kernel.
-		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 1M -Xcompression-level 9 -all-root > /dev/null
 	else
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
 	fi

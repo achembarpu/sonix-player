@@ -363,6 +363,8 @@ static void tailscale_tick(lv_timer_t *timer) {
 		[TAILSCALE_APPROVAL] = "tailscale_wait_approval",
 		[TAILSCALE_CONNECTED] = "tailscale_connected",
 		[TAILSCALE_FAILED] = "tailscale_failed",
+		[TAILSCALE_FORGETTING] = "tailscale_forgetting",
+		[TAILSCALE_FORGET_FAILED] = "tailscale_forget_failed",
 	};
 	tailscale_status_t current;
 	tailscale_get_status(&current);
@@ -394,12 +396,34 @@ static void tailscale_page_unloaded(lv_event_t *event) {
 	lv_obj_set_hidden(tailscale_qr, true);
 }
 
+static bool tailnet_address(const char *server) {
+	const char *host = server + sizeof("https://") - 1; // profile URL is already validated
+	size_t length = strcspn(host, ":/");
+	return length > 7 && strncasecmp(host + length - 7, ".ts.net", 7) == 0;
+}
+
+static void refresh_session_transport(void) {
+	subsonic_profile_t profile;
+	bool disconnect_session = subsonic_session_get(&profile) && tailnet_address(profile.server) &&
+							  profile.tailnet != tailscale_enabled();
+	subsonic_clear(&profile, sizeof(profile));
+	if (disconnect_session) {
+		disconnect(NULL);
+	}
+}
+
 static void tailscale_toggle(lv_event_t *event) {
 	bool on = lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED);
+	tailscale_status_t current;
+	tailscale_get_status(&current);
 	if (!tailscale_set_enabled(on)) {
-		tailscale_tick(NULL);
-		confirm_notice("Tailscale", "tailscale_failed");
+		const char *error = current.state == TAILSCALE_FORGET_FAILED ? "tailscale_forget_failed" : "tailscale_failed";
+		confirm_notice("Tailscale", error);
+	} else {
+		refresh_session_transport();
 	}
+	subsonic_clear(&current, sizeof(current));
+	tailscale_tick(NULL);
 }
 
 static void tailscale_login_clicked(lv_event_t *event) {
@@ -410,8 +434,10 @@ static void tailscale_login_clicked(lv_event_t *event) {
 static void tailscale_forget_confirmed(void *user) {
 	(void)user;
 	if (!tailscale_forget()) {
-		confirm_notice("Tailscale", "tailscale_failed");
+		confirm_notice("Tailscale", "tailscale_forget_failed");
 	}
+	refresh_session_transport();
+	tailscale_tick(NULL);
 }
 
 static void tailscale_forget_clicked(lv_event_t *event) {
@@ -458,7 +484,7 @@ static void load_home(lv_event_t *event) {
 	}
 	subsonic_clear(&profile, sizeof(profile));
 	settingsrow_add(home_rows, "subsonic_connection", NULL, open_connection, NULL);
-	if (tailscale_available()) {
+	if (tailscale_page) {
 		settingsrow_add(home_rows, "Tailscale", NULL, open_tailscale, NULL);
 	}
 	if (connected) {
@@ -482,10 +508,7 @@ static void authenticate(lv_event_t *event) {
 		lv_label_set_text(connection_status, tr("subsonic_credentials"));
 		return;
 	}
-	const char *host = request->profile.server + 8;
-	size_t host_length = strcspn(host, ":/");
-	request->profile.tailnet = tailscale_enabled() && host_length > 7 &&
-							   strncasecmp(host + host_length - 7, ".ts.net", 7) == 0;
+	request->profile.tailnet = tailscale_enabled() && tailnet_address(request->profile.server);
 	lv_textarea_set_text(fields[2], "");
 	request->generation = ++connection_generation;
 	connecting = submit(request);
@@ -568,7 +591,7 @@ void subsonicpage_init(gui_config_t *cfg) {
 		switcher_attach_back_gesture(page->screen);
 	}
 	build_connection(cfg);
-	if (tailscale_available()) {
+	if (tailscale_settings_visible()) {
 		build_tailscale(cfg);
 	}
 	result_timer = lv_timer_create(result_tick, 100, NULL);

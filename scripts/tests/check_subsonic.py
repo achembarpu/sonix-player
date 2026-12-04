@@ -119,6 +119,8 @@ def serve(cert, key, port=0):
     server.release_slow = threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    server.sni = []
+    context.set_servername_callback(lambda _, name, __: server.sni.append(name))
     server.socket = context.wrap_socket(server.socket, server_side=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
@@ -131,17 +133,27 @@ def serve(cert, key, port=0):
 
 
 @contextmanager
-def tailnet_bridge(path, hostname, backend_port, *, route=True):
+def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None):
+    gate = threading.Lock()
+
     class Tunnel(BaseRequestHandler):
         def handle(self):
             with self.request.makefile("rb", buffering=0) as request:
-                assert request.readline() == b"POST /localapi/v0/dial HTTP/1.1\r\n"
+                assert request.readline() == b"POST /localapi/v0/sonix-dial HTTP/1.1\r\n"
                 headers = {}
                 while line := request.readline().strip():
                     key, value = line.split(b":", 1)
                     headers[key] = value.strip()
             assert headers[b"Dial-Host"] == hostname.encode()
             assert int(headers[b"Dial-Port"]) == backend_port
+            with gate:
+                stall = stall_first is not None and not stall_first.exists()
+                if stall:
+                    stall_first.touch()
+            if stall:
+                self.request.settimeout(4)
+                assert self.request.recv(1) == b""
+                return
             if not route:
                 self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
@@ -191,7 +203,8 @@ def main():
         ]
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-             f'-DTAILSCALE_SOCKET="{control}"', "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
+             f'-DTAILSCALE_SOCKET="{control}"', f'-DTAILSCALE_STATE_DIR="{work / "state"}"',
+             f'-DTAILSCALE_DAEMON="{work / "missing-daemon"}"', "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
              REPO / "scripts/tests/subsonic_contract.c", *(f"src/system/{p}.c" for p in sources),
              "-pthread", "-ldl", "-o", exe], cwd=PLAYER, check=True,
         )
@@ -226,6 +239,8 @@ def main():
             run("tailnet-offline", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port, route=False):
                 run("tailnet-unrouted", url, ca=service_cert, tailnet=True)
+            with tailnet_bridge(control, hostname, port, stall_first=Path(f"{settings}.stalled")):
+                run("cancel-dial", url, ca=service_cert, tailnet=True)
             run("queue", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port):
                 run("browse", url, ca=service_cert, tailnet=True)
@@ -234,11 +249,12 @@ def main():
                 run("drain", url, ca=service_cert, tailnet=True)
                 run("drain", url, ca=service_cert, tailnet=True)
                 assert server.submissions == [SONG]
+                assert server.sni and set(server.sni) == {hostname}
         with serve(wrong_cert, wrong_key) as (server, _):
             port = server.server_port
             with tailnet_bridge(control, hostname, port):
                 run("tls-fail", f"https://{hostname}:{port}", ca=wrong_cert, tailnet=True)
-        print("PASS tailnet-only routing, TLS, redirects, stream cancellation and single listen after reconnect")
+        print("PASS tailnet-only routing, TLS and SNI, redirects, dial and stream cancellation, single listen after reconnect")
         Path(str(settings) + ".subsonic-listens").unlink(missing_ok=True)
 
         with socket.socket() as offline:

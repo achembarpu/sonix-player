@@ -7,7 +7,7 @@ contained a 42,188,717-byte daemon and a 35,028,847-byte CLI. Its static ELF
 uses MIPS32 O32 and software floating point. The Sonix build pins the release
 source archive's SHA-256, uses Go 1.27.4 and targets
 `CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat`. The resulting
-daemon is 17,170,623 bytes. Its static linkage avoids glibc dependencies.
+daemon is 18,022,591 bytes and retains Tailnet Lock verification. Its static linkage avoids glibc dependencies.
 The [Tailscale Services client requirements](https://tailscale.com/docs/features/tailscale-services#step-4-access-tailscale-services-from-other-devices)
 allow Service routes in this version with general route acceptance off.
 
@@ -37,9 +37,11 @@ Review the daemon source pin and dial change in
 in [`tailscale.c`](../sonix-player/src/system/net/tailscale.c), and the
 connection selection in [`http.c`](../sonix-player/src/system/net/http.c) and
 [`subsonicpage.c`](../sonix-player/src/gui/streaming/subsonicpage.c). The
-state directory is `/usr/data/sonix-tailscale` with mode 0700,
-and the control socket is beneath the owner-only
-`/run/sonix-tailscale` directory. The enrollment URL is shown as a QR code
+state directory is `/usr/data/sonix-tailscale` with mode 0700. The control
+socket has mode 0600 beneath the owner-only `/run/sonix-tailscale` directory.
+The worker uses a compact enrollment status endpoint and starts the daemon
+without inherited player sockets. An unreadable or corrupt state store
+blocks daemon startup. The enrollment URL is shown as a QR code
 and kept in memory. The daemon uses the image's certificate bundle and
 has remote logging disabled. Sonix discards the daemon's standard output
 and error streams.
@@ -68,7 +70,8 @@ and error streams.
    range of playback controls, resume, and shutdown. Toggle Tailscale
    off and confirm its process exits. Turn it back on and confirm the
    saved identity reconnects. Remove the local identity, reboot, and
-   confirm enrollment is required again.
+   confirm enrollment is required again. For a test tailnet with Tailnet Lock,
+   check the signed-device enrollment flow and access to a signed Service host.
 5. On the R1, time power-on to usable UI with the option off and on, then
    time Wi-Fi association to successful access to the named Service.
    During idle, playback, reconnect, and suspend/resume, record
@@ -89,24 +92,28 @@ tailnet or device.
 | --- | --- |
 | `scripts/tailscale/build-r1.sh` | Reproducible, stripped Tailscale v1.106.4 binary with the pinned Go toolchain. |
 | `readelf -hAl sonix-packer/tailscaled` | ELF32 little-endian MIPS32 O32, software floating point, no interpreter. |
-| `python3 scripts/check_languages.py` | 1,290 keys in both firmware overlays. The new messages use English text in the other language packs. |
+| `python3 scripts/check_languages.py` | 1,292 keys in both firmware overlays. The new messages use English text in the other language packs. |
 | `docker exec -w /src/sonix-player sonix-subsonic-verify make host -j8` | Linux simulator built. |
-| `docker exec sonix-subsonic-verify python3 /src/scripts/tests/check_subsonic.py` | Direct and private transport passed. Includes unavailable daemon, unrouteable Service, certificate trust/name, redirects, file cancellation, reconnect and one submitted listen. |
+| `docker exec sonix-subsonic-verify python3 /src/scripts/tests/check_tailscale.py` | Passed listener isolation, sign-in retry, Wi-Fi restart, disable, identity removal, interrupted removal, shutdown and firmware rollback. |
+| `docker exec sonix-subsonic-verify python3 /src/scripts/tests/check_subsonic.py` | Direct and private transport passed. Includes unavailable daemon, missing route, TLS trust and hostname checks, SNI, redirects, cancellation before the tunnel opens and during a stream, reconnect and one submitted listen. |
 | `docker exec -w /work/sonix-r1 sonix-subsonic-verify make target -j8` and `make check-abi` in the same directory | Built the MIPS32r2 player and launcher. The player has no dependency on glibc symbols later than 2.22. |
-| `sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools` in a temporary packer copy with HiBy R1 stock 2.0, MD5 `c9577de224859fc76272ca340ed6eb82` | Generated the R1 image. The SquashFS uses 256 KiB LZO blocks and takes 47,054,848 of 47,185,920 partition bytes. |
-| `qemu-mipsel -cpu 24Kc ./sonix-tailscaled --version` and a disposable two-node control-plane fixture | Reached a synthetic named Service over HTTPS using the actual MIPS daemon and rejected a missing name. The missing name was rejected by the private dial endpoint. |
+| `sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools` in a temporary packer copy with HiBy R1 stock 2.0, MD5 `c9577de224859fc76272ca340ed6eb82` | Generated the R1 image. The SquashFS uses 1 MiB LZO blocks and takes 47,153,152 of 47,185,920 partition bytes. The packer also rejected a missing stock image, an old daemon protocol and a non-MIPS daemon. |
+| `qemu-mipsel -cpu 24Kc ./sonix-tailscaled --version` and a disposable two-node control-plane fixture | Reached a synthetic named Service over HTTPS and rejected a missing name. The compact status was 39 bytes with a 14,887-byte full status, the socket was mode 0600, and a corrupt persistent state prevented startup. |
+| Upstream `go test ./tka` and `ipnlocal-review.test -test.run '^TestTKA'` in Linux | Passed. A preliminary macOS run of `TestTKAForceDisable` was unable to initialize its fake network engine because the operation was denied. |
 | `pnpm exec vp test run --project integration .tests/subsonic/sonix-tailnet.tmp.int.test.ts -t 'records one Sonix outbox listen' --testTimeout 90000` in the isolated Aurral v3.1.0 archive | The Sonix outbox used the MIPS daemon and fixture Service to reach Aurral. The database had one row with the original timestamp after two drain attempts. The temporary test was removed. |
 
 Separately, a 56 MiB Malta VM running Linux 4.9.58 booted the reduced
 Tailscale build in userspace mode without network hardware. Before login
-it used 15,580 KiB resident (14,464 KiB file-backed and 1,116 KiB anonymous).
+it used 15,968 KiB resident (14,844 KiB file-backed and 1,124 KiB anonymous).
 Those figures cover daemon startup on a different board and kernel.
-Measure real boot time, RAM pressure during playback, and battery drain on
-the R1 before using the optional image regularly.
+This test covers the daemon and does not include the reviewed image's 1 MiB
+SquashFS blocks. Measure real boot time, RAM pressure during playback, and
+battery drain on the R1 before using the optional image regularly.
 
 The verified R1 image's SHA-256 is
-`3ade90b8e2adfd86018275e948917464ecb2fa09a5b54f04a272a16cc0d065c2` and its
-OTA build stamp is `041220261435`. The SquashFS MD5 matched its OTA manifest,
+`3191afc03c2163f4ff623fdc5365a5e6d70b8c80e5c3a6d5a8ec36ff25c479c6` and its
+OTA build stamp is `041220261655`. The SquashFS MD5 matched its OTA manifest,
 and the hashes of the extracted daemon and player matched the build outputs.
-The image includes the existing R1 kernel from the Sonix checkout. It
-requires hardware validation on the intended R1 revision.
+The image uses the existing R1 kernel. The rootfs has 32 KiB left, so
+recheck its size on every build. The image still needs hardware validation on
+the intended R1 revision.

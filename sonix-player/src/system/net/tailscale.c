@@ -1,15 +1,18 @@
 #include "tailscale.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -20,20 +23,49 @@
 #include "src/system/core/json.h"
 #include "src/system/net/wifi.h"
 
-#ifndef TAILSCALE_SOCKET
-#define TAILSCALE_SOCKET "/run/sonix-tailscale/control.sock"
+#ifndef TAILSCALE_RUN_DIR
+#define TAILSCALE_RUN_DIR "/run/sonix-tailscale"
 #endif
-#define STATE_DIR "/usr/data/sonix-tailscale"
-#define RUN_DIR "/run/sonix-tailscale"
-#define STATE_FILE STATE_DIR "/tailscaled.state"
-#define DAEMON "/usr/bin/tailscaled"
+#ifndef TAILSCALE_STATE_DIR
+#define TAILSCALE_STATE_DIR "/usr/data/sonix-tailscale"
+#endif
+#ifndef TAILSCALE_DAEMON
+#define TAILSCALE_DAEMON "/usr/bin/tailscaled"
+#endif
+#ifndef TAILSCALE_SOCKET
+#define TAILSCALE_SOCKET TAILSCALE_RUN_DIR "/control.sock"
+#endif
+#define STATE_NAME "tailscaled.state"
+#define FORGET_NAME "forget-pending"
+#define STATE_FILE TAILSCALE_STATE_DIR "/" STATE_NAME
+#define FORGET_FILE TAILSCALE_STATE_DIR "/" FORGET_NAME
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
-static bool enabled, login, forget, shutting_down, worker_started;
+static pthread_once_t init_cond = PTHREAD_ONCE_INIT;
+static pthread_cond_t changed;
+static bool condition_ready, enabled, login, forget_pending, forget_requested, shutting_down, worker_started;
+static unsigned revision;
 static tailscale_status_t status;
 
-static int local_request(const char *request, int timeout, int *code) {
+static void init_condition(void) {
+	pthread_condattr_t attr;
+	if (pthread_condattr_init(&attr) == 0) {
+		condition_ready = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 && pthread_cond_init(&changed, &attr) == 0;
+		pthread_condattr_destroy(&attr);
+	}
+}
+
+static bool is_dial_upgrade(const char *headers) {
+	static const char upgrade[] = "\r\nUpgrade: ts-dial\r\n";
+	for (const char *line = strstr(headers, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
+		if (strncasecmp(line, upgrade, sizeof(upgrade) - 1) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static int local_request(const char *request, int timeout, int *code, bool (*watch)(int, void *), void *context) {
 	*code = 0;
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
@@ -45,6 +77,11 @@ static int local_request(const char *request, int timeout, int *code) {
 		close(fd);
 		return -1;
 	}
+	if (watch && !watch(fd, context)) {
+		close(fd);
+		return -1;
+	}
+
 	size_t left = strlen(request);
 	while (left) {
 		ssize_t n = send(fd, request, left, MSG_NOSIGNAL);
@@ -52,8 +89,7 @@ static int local_request(const char *request, int timeout, int *code) {
 			continue;
 		}
 		if (n <= 0) {
-			close(fd);
-			return -1;
+			goto failed;
 		}
 		request += n;
 		left -= (size_t)n;
@@ -73,24 +109,40 @@ static int local_request(const char *request, int timeout, int *code) {
 		if (count >= 4 && !memcmp(headers + count - 4, "\r\n\r\n", 4)) {
 			headers[count] = 0;
 			if (sscanf(headers, "HTTP/1.%*1[01] %d", code) == 1) {
-				return fd;
+				if (*code != 101 || is_dial_upgrade(headers)) {
+					return fd;
+				}
+				*code = 0;
 			}
 			break;
 		}
+	}
+failed:
+	if (watch) {
+		watch(-1, context);
 	}
 	close(fd);
 	return -1;
 }
 
-int tailscale_dial(const char *host, int port, int timeout, const char **error) {
+int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
 	size_t length = strlen(host);
 	if (length <= 7 || strcasecmp(host + length - 7, ".ts.net") || strspn(host, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") != length) {
 		*error = "tailscale_hostname";
 		return -1;
 	}
+	pthread_mutex_lock(&lock);
+	bool allowed = enabled && !forget_pending && !shutting_down;
+	unsigned started_at = revision;
+	pthread_mutex_unlock(&lock);
+	if (!allowed) {
+		*error = "tailscale_unavailable";
+		return -1;
+	}
+
 	char request[512];
 	int n = snprintf(request, sizeof(request),
-					 "POST /localapi/v0/dial HTTP/1.1\r\nHost: local-tailscaled.sock\r\n"
+					 "POST /localapi/v0/sonix-dial HTTP/1.1\r\nHost: local-tailscaled.sock\r\n"
 					 "Connection: upgrade\r\nUpgrade: ts-dial\r\nContent-Length: 0\r\n"
 					 "Dial-Host: %s\r\nDial-Port: %d\r\n\r\n",
 					 host, port);
@@ -99,12 +151,21 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error) 
 		return -1;
 	}
 	int code;
-	int fd = local_request(request, timeout, &code);
-	if (fd >= 0 && code == 101) {
+	int fd = local_request(request, timeout, &code, watch, context);
+	pthread_mutex_lock(&lock);
+	bool unchanged = revision == started_at && !shutting_down;
+	pthread_mutex_unlock(&lock);
+	if (fd >= 0 && code == 101 && unchanged) {
 		return fd;
 	}
 	if (fd >= 0) {
+		if (watch) {
+			watch(-1, context);
+		}
 		close(fd);
+	}
+	if (!unchanged) {
+		code = 0;
 	}
 	*error = code ? "tailscale_service_unreachable" : "tailscale_unavailable";
 	return -1;
@@ -114,7 +175,7 @@ bool tailscale_available(void) {
 #ifdef HOST_BUILD
 	return false;
 #else
-	return access(DAEMON, X_OK) == 0;
+	return access(TAILSCALE_DAEMON, X_OK) == 0;
 #endif
 }
 
@@ -126,16 +187,57 @@ static bool private_directory(const char *path) {
 	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
+// This runs after fork in a multithreaded process. Use the kernel directory
+// iterator directly so no libc allocation or directory lock is inherited.
+static bool close_inherited_fds(void) {
+	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dir < 0) {
+		return false;
+	}
+	struct linux_dirent64 {
+		uint64_t inode;
+		int64_t offset;
+		unsigned short length;
+		unsigned char type;
+		char name[];
+	};
+	_Alignas(struct linux_dirent64) char buffer[1024];
+	long count;
+	do {
+		count = syscall(SYS_getdents64, dir, buffer, sizeof(buffer));
+		if (count < 0 && errno == EINTR) {
+			continue;
+		}
+		for (long i = 0; i < count;) {
+			const struct linux_dirent64 *entry = (const void *)(buffer + i);
+			int fd = 0;
+			const char *digit = entry->name;
+			for (; *digit >= '0' && *digit <= '9'; digit++) {
+				fd = fd * 10 + (*digit - '0');
+			}
+			if (!*digit && fd > STDERR_FILENO && fd != dir) {
+				close(fd);
+			}
+			i += entry->length;
+		}
+	} while (count > 0 || (count < 0 && errno == EINTR));
+	close(dir);
+	return count == 0;
+}
+
 static pid_t start_daemon(void) {
-	if (!private_directory(STATE_DIR) || !private_directory(RUN_DIR)) {
+	if (!private_directory(TAILSCALE_STATE_DIR) || !private_directory(TAILSCALE_RUN_DIR)) {
 		return -1;
 	}
 	struct stat st;
-	if (lstat(STATE_FILE, &st) == 0 && (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0)) {
+	if (lstat(STATE_FILE, &st) == 0) {
+		if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+			return -1;
+		}
+	} else if (errno != ENOENT) {
 		return -1;
 	}
-	unlink(TAILSCALE_SOCKET);
-	const char *args[] = {DAEMON, "--tun=userspace-networking", "--statedir=" STATE_DIR, "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support", NULL};
+	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR, "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support", NULL};
 	const char *env[] = {"PATH=/usr/bin:/bin", "GOMAXPROCS=1", "GOMEMLIMIT=12MiB", "SSL_CERT_FILE=/etc/ssl/cert.pem", NULL};
 	pid_t parent = getpid();
 	pid_t pid = fork();
@@ -155,8 +257,11 @@ static pid_t start_daemon(void) {
 		if (null > STDERR_FILENO) {
 			close(null);
 		}
+		if (!close_inherited_fds()) {
+			_exit(127);
+		}
 		umask(077);
-		execve(DAEMON, (char *const *)args, (char *const *)env);
+		execve(TAILSCALE_DAEMON, (char *const *)args, (char *const *)env);
 		_exit(127);
 	}
 	return pid;
@@ -169,7 +274,7 @@ static bool post(const char *path, const char *body) {
 			 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
 			 path, strlen(body), body);
 	int code;
-	int fd = local_request(request, 2, &code);
+	int fd = local_request(request, 2, &code, NULL, NULL);
 	if (fd >= 0) {
 		close(fd);
 	}
@@ -178,13 +283,13 @@ static bool post(const char *path, const char *body) {
 
 static bool read_status(tailscale_status_t *out) {
 	int code;
-	int fd = local_request("GET /localapi/v0/status?peers=false HTTP/1.0\r\n"
+	int fd = local_request("GET /localapi/v0/sonix-status HTTP/1.0\r\n"
 						   "Host: local-tailscaled.sock\r\n\r\n",
-						   1, &code);
+						   1, &code, NULL, NULL);
 	if (fd < 0) {
 		return false;
 	}
-	char body[8192];
+	char body[1024];
 	size_t used = 0;
 	bool complete = false;
 	while (code == 200 && used < sizeof(body) - 1) {
@@ -206,20 +311,24 @@ static bool read_status(tailscale_status_t *out) {
 	}
 	char backend[32];
 	int root = json_root(&doc);
-	json_obj_str(&doc, root, "BackendState", backend, sizeof(backend));
+	bool valid = json_obj_str(&doc, root, "BackendState", backend, sizeof(backend));
 	if (!strcmp(backend, "Running")) {
 		out->state = TAILSCALE_CONNECTED;
 	} else if (!strcmp(backend, "NeedsMachineAuth")) {
 		out->state = TAILSCALE_APPROVAL;
 	} else if (!strcmp(backend, "NeedsLogin") || !strcmp(backend, "Stopped")) {
 		out->state = TAILSCALE_SIGN_IN;
-		json_obj_str(&doc, root, "AuthURL", out->auth_url, sizeof(out->auth_url));
-		if (strncmp(out->auth_url, "https://login.tailscale.com/", sizeof("https://login.tailscale.com/") - 1) != 0) {
+	}
+	if (out->state == TAILSCALE_SIGN_IN || out->state == TAILSCALE_STARTING) {
+		int auth = json_get(&doc, root, "AuthURL");
+		if (auth >= 0 && doc.toks[auth].end - doc.toks[auth].start < (int)sizeof(out->auth_url) && json_obj_str(&doc, root, "AuthURL", out->auth_url, sizeof(out->auth_url)) && strncmp(out->auth_url, "https://login.tailscale.com/", sizeof("https://login.tailscale.com/") - 1) == 0) {
+			out->state = TAILSCALE_SIGN_IN;
+		} else {
 			out->auth_url[0] = 0;
 		}
 	}
 	json_free(&doc);
-	return true;
+	return valid;
 }
 
 static void stop_daemon(pid_t pid) {
@@ -227,7 +336,8 @@ static void stop_daemon(pid_t pid) {
 	const struct timespec delay = {.tv_nsec = 100000000};
 	for (int i = 0; i < 10; i++) {
 		pid_t result = waitpid(pid, NULL, WNOHANG);
-		if (result > 0 || (result < 0 && errno == ECHILD)) {
+		if (result == pid || (result < 0 && errno == ECHILD)) {
+			unlink(TAILSCALE_SOCKET);
 			return;
 		}
 		nanosleep(&delay, NULL);
@@ -235,49 +345,137 @@ static void stop_daemon(pid_t pid) {
 	kill(pid, SIGKILL);
 	while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
 	}
+	unlink(TAILSCALE_SOCKET);
+}
+
+// Keep the request on internal storage until the identity and any interrupted
+// atomic writes are gone. A power cut after confirmation must not resurrect it.
+static bool mark_forget(void) {
+	if (!private_directory(TAILSCALE_STATE_DIR)) {
+		return false;
+	}
+	int dir = open(TAILSCALE_STATE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (dir < 0) {
+		return false;
+	}
+	int marker = openat(dir, FORGET_NAME, O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	bool ok = marker >= 0 && fsync(marker) == 0 && fsync(dir) == 0;
+	if (marker >= 0) {
+		close(marker);
+	}
+	close(dir);
+	return ok;
+}
+
+// Tailscale keeps Tailnet Lock trust data in its own profile directory.
+static bool remove_profile_dir(int parent, const char *name) {
+	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		return errno == ENOENT;
+	}
+	DIR *dir = fdopendir(fd);
+	if (!dir) {
+		close(fd);
+		return false;
+	}
+	bool ok = true;
+	for (;;) {
+		errno = 0;
+		const struct dirent *entry = readdir(dir);
+		if (!entry) {
+			ok = errno == 0;
+			break;
+		}
+		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
+			continue;
+		}
+		if (unlinkat(fd, entry->d_name, 0) != 0 && !remove_profile_dir(fd, entry->d_name)) {
+			ok = false;
+			break;
+		}
+	}
+	closedir(dir);
+	return ok && unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+
+static bool forget_identity(void) {
+	if (!private_directory(TAILSCALE_STATE_DIR)) {
+		return false;
+	}
+	int fd = open(TAILSCALE_STATE_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		return false;
+	}
+	DIR *dir = fdopendir(fd);
+	if (!dir) {
+		close(fd);
+		return false;
+	}
+	bool ok = remove_profile_dir(fd, "tka-profiles");
+	while (ok) {
+		errno = 0;
+		const struct dirent *entry = readdir(dir);
+		if (!entry) {
+			ok = errno == 0;
+			break;
+		}
+		if (!strcmp(entry->d_name, STATE_NAME) || !strncmp(entry->d_name, STATE_NAME ".tmp", sizeof(STATE_NAME ".tmp") - 1)) {
+			ok = unlinkat(fd, entry->d_name, 0) == 0;
+		}
+	}
+	ok = ok && fsync(fd) == 0 && unlinkat(fd, FORGET_NAME, 0) == 0 && fsync(fd) == 0;
+	closedir(dir);
+	return ok;
+}
+
+static bool current_revision(unsigned started_at) {
+	pthread_mutex_lock(&lock);
+	bool current = revision == started_at && !shutting_down;
+	pthread_mutex_unlock(&lock);
+	return current;
 }
 
 static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
-	unsigned retry = 0, starting = 0, enrollment_wait = 0;
-	bool enrollment_failed = false, forget_failed = false;
+	unsigned retry = 0, starting = 0;
+	time_t login_deadline = 0;
+	bool login_failed = false;
 	pthread_mutex_lock(&lock);
 	for (;;) {
-		bool run = enabled && !shutting_down;
-		bool remove_identity = forget;
+		bool run = enabled && !forget_pending && !shutting_down;
+		bool remove_identity = forget_requested;
 		bool sign_in = login;
-		login = false;
-		forget = false;
+		unsigned started_at = revision;
+		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
 
-		wifi_status_t wifi;
-		wifi_get_status(&wifi);
-		bool wanted = run && wifi.state == WIFI_STATE_CONNECTED && wifi.ip[0] && !remove_identity;
+		// A supplicant poll can briefly report SCANNING while the interface
+		// is still carrying audio. Use the same kernel check as LAN services.
+		bool wanted = run && wifi_get_enabled() && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (pid > 0 && !wanted) {
 			stop_daemon(pid);
-			unlink(TAILSCALE_SOCKET);
 			pid = -1;
 		}
-		if (remove_identity) {
-			forget_failed = !private_directory(STATE_DIR) || (unlink(STATE_FILE) && errno != ENOENT);
-		}
+		bool removed = remove_identity && forget_identity();
 		if (!wanted) {
 			retry = 0;
-			enrollment_wait = 0;
-			enrollment_failed = false;
-			if (forget_failed) {
-				next.state = TAILSCALE_FAILED;
+			login_deadline = 0;
+			login_failed = false;
+		} else if (pid > 0) {
+			pid_t child = waitpid(pid, NULL, WNOHANG);
+			if (child == pid || (child < 0 && errno == ECHILD)) {
+				pid = -1;
+				retry = 5;
+				login_deadline = 0;
+				login_failed = false;
 			}
-		} else if (pid > 0 && waitpid(pid, NULL, WNOHANG) != 0) {
-			pid = -1;
-			retry = 5;
 		}
+
 		if (wanted) {
 			next.state = TAILSCALE_STARTING;
-			forget_failed = false;
-			if (pid < 0 && retry == 0) {
+			if (pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
 				starting = 0;
 				if (pid < 0) {
@@ -289,49 +487,67 @@ static void *daemon_worker(void *unused) {
 				next.state = TAILSCALE_FAILED;
 			} else if (pid > 0 && read_status(&next)) {
 				starting = 0;
-				if (sign_in) {
-					bool started = post("start", "{\"UpdatePrefs\":{\"WantRunning\":true,\"ShieldsUp\":true}}") && post("login-interactive", "");
-					enrollment_wait = started ? 30 : 0;
-					enrollment_failed = !started;
+				struct timespec now;
+				clock_gettime(CLOCK_MONOTONIC, &now);
+				if (sign_in && current_revision(started_at)) {
+					bool started = post("start", "{\"UpdatePrefs\":{\"WantRunning\":true,\"ShieldsUp\":true}}") && current_revision(started_at) && post("login-interactive", "");
+					login_deadline = started ? now.tv_sec + 30 : 0;
+					login_failed = !started;
 				}
 				if (next.state == TAILSCALE_CONNECTED || next.state == TAILSCALE_APPROVAL || next.auth_url[0]) {
-					enrollment_wait = 0;
-					enrollment_failed = false;
-				} else if (enrollment_wait > 0) {
-					enrollment_failed = --enrollment_wait == 0;
-					if (!enrollment_failed) {
+					login_deadline = 0;
+					login_failed = false;
+				} else if (login_deadline) {
+					login_failed = now.tv_sec >= login_deadline;
+					if (login_failed) {
+						login_deadline = 0;
+					} else {
 						next.state = TAILSCALE_STARTING;
 					}
 				}
-				if (enrollment_failed) {
+				if (login_failed) {
 					next.state = TAILSCALE_SIGN_IN_FAILED;
 				}
-			} else if (++starting >= 8) {
+			} else if (pid > 0 && ++starting >= 8) {
 				stop_daemon(pid);
 				pid = -1;
 				retry = 5;
 				next.state = TAILSCALE_FAILED;
 			}
 		}
+
 		pthread_mutex_lock(&lock);
-		if (run == enabled && !shutting_down) {
+		if (remove_identity && !forget_requested) {
+			forget_pending = !removed;
+			status = (tailscale_status_t){.state = removed ? TAILSCALE_OFF : TAILSCALE_FORGET_FAILED};
+		} else if (revision == started_at && !forget_pending && !shutting_down) {
 			status = next;
 		}
-		if (shutting_down && pid < 0) {
+		if (shutting_down && pid < 0 && !forget_requested) {
 			break;
 		}
-		if (run == enabled && !login && !forget && !shutting_down) {
-			struct timespec deadline;
-			clock_gettime(CLOCK_REALTIME, &deadline);
-			deadline.tv_sec++;
-			pthread_cond_timedwait(&changed, &lock, &deadline);
+		if (revision == started_at && !login && !forget_requested && !shutting_down) {
+			if (!enabled && pid < 0) {
+				pthread_cond_wait(&changed, &lock);
+			} else {
+				struct timespec deadline;
+				clock_gettime(CLOCK_MONOTONIC, &deadline);
+				deadline.tv_sec++;
+				pthread_cond_timedwait(&changed, &lock, &deadline);
+			}
 		}
 	}
+	worker_started = false;
+	pthread_cond_broadcast(&changed);
 	pthread_mutex_unlock(&lock);
 	return NULL;
 }
 
 static bool start_worker(void) {
+	pthread_once(&init_cond, init_condition);
+	if (!condition_ready || shutting_down) {
+		return false;
+	}
 	if (!worker_started) {
 		pthread_t thread;
 		worker_started = pthread_create(&thread, NULL, daemon_worker, NULL) == 0;
@@ -345,8 +561,14 @@ static bool start_worker(void) {
 void tailscale_init(void) {
 	pthread_mutex_lock(&lock);
 	enabled = config_get_bool("subsonic", "tailscale", false);
-	if (enabled && (!tailscale_available() || !start_worker())) {
-		status.state = TAILSCALE_FAILED;
+	if (access(FORGET_FILE, F_OK) == 0) {
+		config_set_bool("subsonic", "tailscale", false);
+		config_save();
+		enabled = false;
+		forget_pending = forget_requested = true;
+		status.state = start_worker() ? TAILSCALE_FORGETTING : TAILSCALE_FORGET_FAILED;
+	} else if (enabled) {
+		status.state = tailscale_available() && start_worker() ? TAILSCALE_STARTING : TAILSCALE_FAILED;
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -358,18 +580,31 @@ bool tailscale_enabled(void) {
 	return value;
 }
 
+bool tailscale_settings_visible(void) {
+#ifdef HOST_BUILD
+	return false;
+#else
+	return tailscale_available() || tailscale_enabled() || access(TAILSCALE_STATE_DIR, F_OK) == 0;
+#endif
+}
+
 bool tailscale_set_enabled(bool value) {
 	pthread_mutex_lock(&lock);
-	bool old = enabled;
-	config_set_bool("subsonic", "tailscale", value);
-	bool ok = (!value || (tailscale_available() && start_worker())) && config_save();
-	if (ok) {
-		enabled = value;
-		login = false;
-		status = (tailscale_status_t){.state = value ? TAILSCALE_STARTING : TAILSCALE_OFF};
-		pthread_cond_signal(&changed);
-	} else {
-		config_set_bool("subsonic", "tailscale", old);
+	bool ok = !shutting_down && (!value || (!forget_pending && tailscale_available() && start_worker()));
+	if (ok && value != enabled) {
+		config_set_bool("subsonic", "tailscale", value);
+		ok = config_save();
+		if (ok) {
+			enabled = value;
+			login = false;
+			revision++;
+			status = (tailscale_status_t){.state = value ? TAILSCALE_STARTING : TAILSCALE_OFF};
+			if (worker_started) {
+				pthread_cond_signal(&changed);
+			}
+		} else {
+			config_set_bool("subsonic", "tailscale", enabled);
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	return ok;
@@ -377,8 +612,10 @@ bool tailscale_set_enabled(bool value) {
 
 void tailscale_sign_in(void) {
 	pthread_mutex_lock(&lock);
-	login = enabled && (status.state == TAILSCALE_SIGN_IN || status.state == TAILSCALE_SIGN_IN_FAILED);
-	pthread_cond_signal(&changed);
+	if (worker_started && enabled && (status.state == TAILSCALE_SIGN_IN || status.state == TAILSCALE_SIGN_IN_FAILED)) {
+		login = true;
+		pthread_cond_signal(&changed);
+	}
 	pthread_mutex_unlock(&lock);
 }
 
@@ -387,9 +624,17 @@ bool tailscale_forget(void) {
 		return false;
 	}
 	pthread_mutex_lock(&lock);
-	bool queued = start_worker();
-	forget = queued;
-	pthread_cond_signal(&changed);
+	if (status.state == TAILSCALE_FORGETTING) {
+		pthread_mutex_unlock(&lock);
+		return true;
+	}
+	bool queued = start_worker() && mark_forget();
+	if (queued) {
+		forget_pending = forget_requested = true;
+		revision++;
+		status = (tailscale_status_t){.state = TAILSCALE_FORGETTING};
+		pthread_cond_signal(&changed);
+	}
 	pthread_mutex_unlock(&lock);
 	return queued;
 }
@@ -403,6 +648,13 @@ void tailscale_get_status(tailscale_status_t *out) {
 void tailscale_shutdown(void) {
 	pthread_mutex_lock(&lock);
 	shutting_down = true;
-	pthread_cond_signal(&changed);
+	if (worker_started) {
+		pthread_cond_signal(&changed);
+		struct timespec deadline;
+		clock_gettime(CLOCK_MONOTONIC, &deadline);
+		deadline.tv_sec += 4;
+		while (worker_started && pthread_cond_timedwait(&changed, &lock, &deadline) == 0) {
+		}
+	}
 	pthread_mutex_unlock(&lock);
 }

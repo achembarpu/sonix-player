@@ -9,6 +9,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/net/tailscale.h"
 #include "src/system/net/wifi.h"
 #include "src/system/streaming/subsonic.h"
 #include "src/system/streaming/subsonicplay.h"
@@ -26,7 +27,8 @@ static char notice[192];
 static int resumed;
 
 const char *tr(const char *text) { return text; }
-void wifi_get_status(wifi_status_t *out) { *out = (wifi_status_t){0}; }
+bool wifi_get_enabled(void) { return false; }
+bool wifi_interface_address(char *out, size_t size) { (void)out; (void)size; return false; }
 const char *storage_sd_root(void) { return card_root; }
 bool storage_sd_ready(void) { return true; }
 bool storage_sd_writable(void) { return true; }
@@ -102,7 +104,7 @@ static void browse(const subsonic_profile_t *profile) {
 	assert(strcmp(subsonic_extension(&list.items[1]), "flac") == 0);
 
 	http_stream_t stream;
-	assert(subsonic_stream(profile, SONG, &stream, &error));
+	assert(subsonic_stream(profile, SONG, &stream, &error, NULL, NULL));
 	char audio[5];
 	assert(stream.content_length == sizeof(audio));
 	assert(http_stream_read(&stream, audio, sizeof(audio)) == sizeof(audio));
@@ -133,6 +135,33 @@ static void browse(const subsonic_profile_t *profile) {
 	free(list.items);
 }
 
+static void cancel_dial(const subsonic_profile_t *profile, const char *settings) {
+	subsonic_item_t tracks[] = {
+		{.id = "flow-song:slow", .suffix = "flac"},
+		{.id = SONG, .suffix = "flac"},
+		{.id = "shared-song:short", .suffix = "flac"},
+	};
+	subsonic_list_t list = {.items = tracks, .count = 3};
+	subsonic_session_set(profile);
+	subsonic_play_init();
+	assert(subsonic_play_list(&list, 0));
+
+	char stalled[512];
+	snprintf(stalled, sizeof(stalled), "%s.stalled", settings);
+	const struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 250 && access(stalled, F_OK) != 0; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(access(stalled, F_OK) == 0);
+
+	// The first stream has not received a tunnel response. Changing track
+	// must wake it now, well before the normal six-second network timeout.
+	assert(!subsonic_play_prepare(paths[1], 8.5));
+	posted_t ready = take_post();
+	ready.call(ready.arg);
+	assert(resumed == 1 && access(paths[0], F_OK) != 0);
+}
+
 static void wait_for_outbox(int expected_pending, int expected_unconfirmed) {
 	struct timespec delay = {.tv_nsec = 10000000};
 	for (int i = 0; i < 1000; i++) {
@@ -160,10 +189,14 @@ int main(int argc, char **argv) {
 	assert(!subsonic_profile_create(&profile, "https://localhost/a?b=c", USER, PASSWORD));
 	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
 	profile.tailnet = strcmp(argv[7], "1") == 0;
+	config_set_bool("subsonic", "tailscale", profile.tailnet);
+	tailscale_init();
 	subsonic_error_t error;
 
 	if (strcmp(mode, "browse") == 0) {
 		browse(&profile);
+	} else if (strcmp(mode, "cancel-dial") == 0) {
+		cancel_dial(&profile, settings);
 	} else if (strcmp(mode, "auth-fail") == 0) {
 		assert(!subsonic_ping(&profile, &error));
 		assert(error.code == 41 && strcmp(error.text, "subsonic_auth_failed") == 0);
@@ -171,14 +204,14 @@ int main(int argc, char **argv) {
 		assert(!subsonic_ping(&profile, &error));
 		assert(error.status == 307 && strcmp(error.text, "subsonic_redirect") == 0);
 		http_stream_t stream;
-		assert(!subsonic_stream(&profile, SONG, &stream, &error));
+		assert(!subsonic_stream(&profile, SONG, &stream, &error, NULL, NULL));
 		assert(error.status == 307);
 	} else if (strcmp(mode, "tailnet-offline") == 0 || strcmp(mode, "tailnet-unrouted") == 0) {
 		const char *message = strcmp(mode, "tailnet-offline") == 0 ? "tailscale_unavailable" :
 																 "tailscale_service_unreachable";
 		assert(!subsonic_ping(&profile, &error) && strcmp(error.text, message) == 0);
 		http_stream_t stream;
-		assert(!subsonic_stream(&profile, SONG, &stream, &error) && strcmp(error.text, message) == 0);
+		assert(!subsonic_stream(&profile, SONG, &stream, &error, NULL, NULL) && strcmp(error.text, message) == 0);
 	} else if (strcmp(mode, "tls-fail") == 0) {
 		assert(!subsonic_ping(&profile, &error));
 		assert(strncmp(error.text, "tls_cert_", 9) == 0);

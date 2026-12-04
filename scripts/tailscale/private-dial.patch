@@ -1,9 +1,49 @@
 --- a/ipn/localapi/localapi.go
 +++ b/ipn/localapi/localapi.go
-@@ -139 +139 @@
+@@ -9 +8,0 @@
+-	"cmp"
+@@ -139,2 +138,3 @@
 -	if buildfeatures.HasOutboundProxy || buildfeatures.HasSSH {
+-		Register("dial", (*Handler).serveDial)
 +	if buildfeatures.HasNetstack {
-@@ -1343,15 +1342,0 @@
++		Register("sonix-dial", (*Handler).serveDial)
++		Register("sonix-status", (*Handler).serveSonixStatus)
+@@ -1322,0 +1323,17 @@
++func (h *Handler) serveSonixStatus(w http.ResponseWriter, r *http.Request) {
++	if !h.PermitWrite {
++		http.Error(w, "access denied", http.StatusForbidden)
++		return
++	}
++	if r.Method != httpm.GET {
++		http.Error(w, "GET required", http.StatusMethodNotAllowed)
++		return
++	}
++	state, url := h.b.SonixStatus()
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(struct {
++		BackendState string
++		AuthURL      string
++	}{state, url})
++}
++
+@@ -1323,0 +1341,4 @@
++	if !h.PermitWrite {
++		http.Error(w, "access denied", http.StatusForbidden)
++		return
++	}
+@@ -1335,6 +1356,4 @@
+-	if hostStr == "" || portStr == "" {
+-		http.Error(w, "missing Dial-Host or Dial-Port header", http.StatusBadRequest)
+-		return
+-	}
+-	network := cmp.Or(r.Header.Get("Dial-Network"), "tcp")
+-
++	if !strings.HasSuffix(strings.ToLower(hostStr), ".ts.net") || portStr == "" {
++		http.Error(w, "a Tailscale service hostname and port are required", http.StatusBadRequest)
++		return
++	}
+@@ -1342,15 +1360,0 @@
+-
 -	// Check whether the resolved address is a Tailscale route.
 -	// If not, tell the client to dial it directly so the connection
 -	// comes from the calling user's UID rather than our root-owned daemon.
@@ -18,19 +58,20 @@
 -		w.WriteHeader(http.StatusOK)
 -		return
 -	}
--
-@@ -1364,3 +1349 @@
+@@ -1364,3 +1368,3 @@
 -	// Dial via Tailscale with the original hostname so UserDial can
 -	// resolve all addresses and race across families (happy eyeballs).
 -	outConn, err := h.b.Dialer().UserDial(r.Context(), network, addr)
-+	outConn, err := h.b.Dialer().DialNetstack(r.Context(), network, addr)
++	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
++	defer cancel()
++	outConn, err := h.b.Dialer().DialNetstack(ctx, addr)
 --- a/net/tsdial/tsdial.go
 +++ b/net/tsdial/tsdial.go
 @@ -436,0 +437,13 @@
 +// DialNetstack resolves names from the control plane and dials only over
 +// netstack. A missing DNS record or route never falls back to the OS.
-+func (d *Dialer) DialNetstack(ctx context.Context, network, addr string) (net.Conn, error) {
-+	ipp, err := d.resolveAddr(ctx, network, addr)
++func (d *Dialer) DialNetstack(ctx context.Context, addr string) (net.Conn, error) {
++	ipp, err := d.resolveAddr(ctx, "tcp", addr)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -40,3 +81,36 @@
 +	return d.NetstackDialTCP(ctx, ipp)
 +}
 +
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -1546,0 +1547,7 @@
++// SonixStatus returns the enrollment status without building a netmap report.
++func (b *LocalBackend) SonixStatus() (state, authURL string) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.state.String(), b.authURL
++}
++
+--- a/cmd/tailscaled/tailscaled.go
++++ b/cmd/tailscaled/tailscaled.go
+@@ -37 +36,0 @@
+-	"tailscale.com/health"
+@@ -44 +42,0 @@
+-	"tailscale.com/ipn/store/mem"
+@@ -750,10 +748 @@
+-		// If we can't create the store (for example if it's TPM-sealed and the
+-		// TPM is reset), create a dummy in-memory store to propagate the error
+-		// to the user.
+-		ht, ok := sys.HealthTracker.GetOK()
+-		if !ok {
+-			return nil, fmt.Errorf("store.New: %w", err)
+-		}
+-		logf("store.New failed: %v; starting with in-memory store with a health warning", err)
+-		store = new(mem.Store)
+-		ht.SetUnhealthy(ipn.StateStoreHealth, health.Args{health.ArgError: err.Error()})
++		return nil, fmt.Errorf("opening Tailscale state: %w", err)
+--- a/safesocket/unixsocket.go
++++ b/safesocket/unixsocket.go
+@@ -87 +87 @@
+-		return 0666
++		return 0600

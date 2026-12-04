@@ -1029,7 +1029,6 @@ void power_shutdown(void) {
 	// The time goes into the RTC before anything else, exactly as the stock
 	// player does on its way out: whatever the clock has learned since it was
 	// last set is otherwise lost the moment the power goes.
-	tailscale_shutdown();
 	clock_shutdown();
 
 	// The radio database is on the card: close it so its journal is tidied
@@ -1059,6 +1058,7 @@ void power_shutdown(void) {
 	// Last, after everything above that writes to the card: a library check
 	// running in the background is stopped, the databases closed and the card
 	// unmounted.
+	tailscale_shutdown();
 	storage_release_for_shutdown();
 	sync();
 
