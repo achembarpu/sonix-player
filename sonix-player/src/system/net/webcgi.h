@@ -1,7 +1,8 @@
 #ifndef WEBCGI_H
 #define WEBCGI_H
 
-#include <stdbool.h>
+#define WEB_FONT_REGULAR_CGI "sonix-font-regular"
+#define WEB_FONT_BOLD_CGI "sonix-font-bold"
 
 // The player, wearing a second hat: a CGI program that lists a directory.
 //
@@ -30,13 +31,8 @@
 // which is the shape the firmware's list.cgi returns, so the page can fall
 // back to the stock one if this is somehow not there.
 
-// True when this process was started by a web server rather than by the user.
-// Call it first thing in main(); everything else in the player assumes it is
-// the player.
-bool webcgi_should_run(int argc, char **argv);
-
-// Answers the request on stdout and returns the process exit code. Only
-// meaningful when webcgi_should_run() said yes.
-int webcgi_main(void);
+// Handles a directory listing or a packed font request before player startup.
+// Returns the exit code, or -1 when invoked as the player.
+int webcgi_dispatch(const char *command);
 
 #endif /* WEBCGI_H */

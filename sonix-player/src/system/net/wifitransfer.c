@@ -17,6 +17,8 @@
 
 #include "src/system/net/mdns.h"
 #include "src/system/device/system.h"
+#include "src/system/font/packed_font.h"
+#include "src/system/net/webcgi.h"
 #include "src/system/net/webpage.h"
 #include "src/system/net/wifi.h"
 #include "src/system/core/lang.h"
@@ -226,9 +228,8 @@ static void unbind_card(void) {
 // reason to have two of it on a device with ten megabytes free. thttpd follows
 // symlinks -- nosymlink is off unless it is chrooted, and it is not.
 //
-// Regular and bold, in whichever container this firmware ships them: some have
-// them as .ttf, some as .otf. Both names get linked when both are there, and the
-// page's @font-face lists both URLs so the browser keeps the one that loads.
+// Plain .ttf and .otf files can be linked directly. Packed fonts go through
+// the font CGIs so the browser receives the same original typeface.
 //
 // Nothing here is fatal. The page declares the faces with font-display: swap
 // behind a system-font fallback, so a name that is not there costs it the
@@ -245,26 +246,16 @@ static void unbind_card(void) {
 //
 // Symlinked, so it is always the running build, and named distinctly so it
 // never shadows the firmware's own.
-static void link_self_as_cgi(const char *web_root) {
-	char exe[PATH_MAX];
-	ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-	if (len <= 0) {
-		printf("wifitransfer: cannot find my own path; the listing falls back to the firmware's\n");
+static void link_cgi(const char *web_root, const char *name, const char *exe) {
+	char to[PATH_MAX];
+	if (snprintf(to, sizeof(to), "%s/%s", web_root, name) >= (int)sizeof(to)) {
 		return;
 	}
-	exe[len] = '\0';
-
-	char to[PATH_MAX];
-	snprintf(to, sizeof(to), "%s/sonix-list", web_root);
 
 	// Always point it at this build, never at a link left behind by another.
 	unlink(to);
-
-	// And the older name for the same thing, so a document root that has seen
-	// an earlier build is not left with a link to a binary that is not there.
-	char legacy[PATH_MAX];
-	if (snprintf(legacy, sizeof(legacy), "%s/ohp-list", web_root) < (int)sizeof(legacy)) {
-		unlink(legacy);
+	if (!exe) {
+		return;
 	}
 
 	// A hard link if the two are on the same filesystem, because then there is
@@ -272,7 +263,7 @@ static void link_self_as_cgi(const char *web_root) {
 	// Usually they are not, so the symlink is the normal case and the config
 	// line is what makes it work.
 	if (link(exe, to) == 0) {
-		printf("wifitransfer: %s == %s (directory listing)\n", to, exe);
+		printf("wifitransfer: %s == %s\n", to, exe);
 		return;
 	}
 
@@ -281,16 +272,31 @@ static void link_self_as_cgi(const char *web_root) {
 		return;
 	}
 
-	printf("wifitransfer: %s -> %s (directory listing)\n", to, exe);
+	printf("wifitransfer: %s -> %s\n", to, exe);
 }
 
-static void link_fonts(const char *web_root) {
+static void link_self_as_cgi(const char *web_root, bool packed_fonts) {
+	char exe[PATH_MAX];
+	ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (len <= 0) {
+		printf("wifitransfer: cannot find my own path; the listing falls back to the firmware's\n");
+		return;
+	}
+	exe[len] = '\0';
+	link_cgi(web_root, "ohp-list", NULL);
+	link_cgi(web_root, "sonix-list", exe);
+	link_cgi(web_root, WEB_FONT_REGULAR_CGI, packed_fonts ? exe : NULL);
+	link_cgi(web_root, WEB_FONT_BOLD_CGI, packed_fonts ? exe : NULL);
+}
+
+static bool link_fonts(const char *web_root) {
 	static const char *const faces[] = {"default.ttf", "default.otf", "bold.ttf", "bold.otf"};
 
 	char dir[512];
 	snprintf(dir, sizeof(dir), "%s/fonts", web_root);
 
 	bool made_dir = false;
+	bool packed = false;
 	int linked = 0;
 
 	for (unsigned i = 0; i < sizeof(faces) / sizeof(faces[0]); i++) {
@@ -299,14 +305,23 @@ static void link_fonts(const char *web_root) {
 		if (access(from, R_OK) != 0) {
 			continue; // not the name this firmware uses
 		}
+		char to[600];
+		snprintf(to, sizeof(to), "%s/%s", dir, faces[i]);
+		if (packed_font_available(from)) {
+			// A plain font symlink can be left here by an older firmware.
+			char target[sizeof(from)];
+			ssize_t size = readlink(to, target, sizeof(target));
+			if (size == (ssize_t)strlen(from) && memcmp(target, from, size) == 0) {
+				unlink(to);
+			}
+			packed = true;
+			continue;
+		}
 
 		if (!made_dir) {
 			mkdir(dir, 0755);
 			made_dir = true;
 		}
-
-		char to[600];
-		snprintf(to, sizeof(to), "%s/%s", dir, faces[i]);
 
 		if (symlink(from, to) == 0 || errno == EEXIST) {
 			linked++;
@@ -316,6 +331,7 @@ static void link_fonts(const char *web_root) {
 	}
 
 	printf("wifitransfer: %d font file(s) from " FIRMWARE_FONT_DIR " reachable as fonts/\n", linked);
+	return packed;
 }
 
 // The accent the page should wear, as 0xRRGGBB. Set from the interface before
@@ -573,16 +589,14 @@ static const char *prepare_web_root(void) {
 			// into /usr/share/web by hand is worth doing.
 			printf("wifitransfer: could not copy the web tree (cp -> %d); serving %s\n", rc, WEB_SRC);
 			install_page(WEB_SRC);
-			link_fonts(WEB_SRC);
-			link_self_as_cgi(WEB_SRC);
+			link_self_as_cgi(WEB_SRC, link_fonts(WEB_SRC));
 			open_up_web_root(WEB_SRC);
 			return WEB_SRC;
 		}
 	}
 
 	install_page(WEB_DIR);
-	link_fonts(WEB_DIR);
-	link_self_as_cgi(WEB_DIR);
+	link_self_as_cgi(WEB_DIR, link_fonts(WEB_DIR));
 	open_up_web_root(WEB_DIR);
 	return WEB_DIR;
 }
@@ -604,7 +618,8 @@ static bool write_config(const char *web_root, int port, const char *conf_path, 
 	fprintf(f, "port=%d\n", port);
 	fprintf(f, "pidfile=%s\n", pidfile);
 	fprintf(f, "logfile=/dev/null\n");
-	fprintf(f, "cgipat=**.cgi|list|upload|download|create|move|delete|sonix-list\n");
+	fprintf(f, "cgipat=**.cgi|list|upload|download|create|move|delete|sonix-list|"
+			   WEB_FONT_REGULAR_CGI "|" WEB_FONT_BOLD_CGI "\n");
 
 	// Nothing served here may be cached without asking first.
 	//
