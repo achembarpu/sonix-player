@@ -113,6 +113,21 @@ int main(int argc, char **argv) {
 	touch(FIXTURE_STATE "/approved");
 	wait_for(TAILSCALE_CONNECTED, false);
 
+	// Hold the worker in a status poll so it cannot observe the intervening
+	// disabled state. A subsequent enable must still replace that daemon.
+	touch(FIXTURE_STATE "/hold-status");
+	const struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 250 && access(FIXTURE_STATE "/status-held", F_OK) != 0; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(access(FIXTURE_STATE "/status-held", F_OK) == 0);
+	assert(tailscale_set_enabled(false));
+	assert(tailscale_set_enabled(true));
+	assert(unlink(FIXTURE_STATE "/hold-status") == 0);
+	wait_for(TAILSCALE_CONNECTED, false);
+	assert_stopped(first);
+	first = daemon_pid();
+
 	network = false;
 	wait_for(TAILSCALE_WAIT_WIFI, false);
 	assert_stopped(first);
@@ -126,9 +141,20 @@ int main(int argc, char **argv) {
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL) < 0);
 	assert(strcmp(error, "tailscale_unavailable") == 0);
 
-	assert(tailscale_forget());
-	tailscale_shutdown();
+	assert(tailscale_set_enabled(true));
+	wait_for(TAILSCALE_CONNECTED, false);
 	assert_stopped(second);
+	pid_t third = daemon_pid();
+
+	// Losing the settings write must not prevent deletion of the identity
+	// when the daemon's private state directory can still be written.
+	char config_temp[512];
+	snprintf(config_temp, sizeof(config_temp), "%s.tmp", argv[2]);
+	assert(mkdir(config_temp, 0700) == 0);
+	assert(tailscale_forget() && !tailscale_enabled());
+	tailscale_shutdown();
+	assert_stopped(third);
+	assert(rmdir(config_temp) == 0);
 	assert_identity_removed();
 	return 0;
 }

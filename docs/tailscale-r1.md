@@ -40,8 +40,11 @@ connection selection in [`http.c`](../sonix-player/src/system/net/http.c) and
 state directory is `/usr/data/sonix-tailscale` with mode 0700. The control
 socket has mode 0600 beneath the owner-only `/run/sonix-tailscale` directory.
 The worker uses a compact enrollment status endpoint and starts the daemon
-without inherited player sockets. An unreadable or corrupt state store
-blocks daemon startup. The enrollment URL is shown as a QR code
+without inherited player sockets. The daemon enforces outbound-only tailnet
+traffic even when a saved profile allows incoming connections. An unreadable
+or corrupt state store blocks daemon startup. Local control replies have
+deadlines so a stalled daemon cannot hold up the worker indefinitely. The
+enrollment URL is shown as a QR code
 and kept in memory. The daemon uses the image's certificate bundle and
 has remote logging disabled. Sonix discards the daemon's standard output
 and error streams.
@@ -68,9 +71,11 @@ and error streams.
    listen across reconnect and reboot with the same credentials. Let the
    player enter its normal screen-off/standby behavior and verify DNS,
    range of playback controls, resume, and shutdown. Toggle Tailscale
-   off and confirm its process exits. Turn it back on and confirm the
-   saved identity reconnects. Remove the local identity, reboot, and
-   confirm enrollment is required again. For a test tailnet with Tailnet Lock,
+   off and confirm its process exits. Turn it back on immediately and confirm
+   a new process reconnects with the saved identity. Verify that a permitted
+   tailnet peer still cannot connect to SonixLink on the R1. Remove the local
+   identity, reboot, and confirm enrollment is required again. Repeat using
+   factory reset on a disposable device. For a test tailnet with Tailnet Lock,
    check the signed-device enrollment flow and access to a signed Service host.
 5. On the R1, time power-on to usable UI with the option off and on, then
    time Wi-Fi association to successful access to the named Service.
@@ -86,7 +91,28 @@ are authorized. A working fixture does not establish access to a particular
 tailnet or device.
 
 
-## Verification record
+## Review verification
+
+The player and firmware checks ran in the local Linux verification container.
+The emulated tailnet used a disposable in-container control server and DERP
+relay on an internal Docker network with no default route.
+
+| Check | Result |
+| --- | --- |
+| `python3 scripts/check_languages.py` | Both overlays passed with 1,292 English keys. |
+| `python3 scripts/tests/check_tailscale.py` | Rapid off/on, Wi-Fi restart, enrollment retry, failed settings write during identity removal, interrupted removal, rollback and shutdown passed. |
+| `python3 scripts/tests/check_subsonic.py` | Direct and tailnet TLS, malformed and stalled LocalAPI replies, cancellation, history retries and no replay after an ambiguous response passed. |
+| `make host -j8` and `make target -j8 ROCKBOX_TOOLCHAIN_DIR=/work/sonix-r1/rockbox-toolchain FREETYPE_PREFIX=/work/sonix-r1/freetype-target AUDIO_PREFIX=/work/sonix-r1/audio-target` from `sonix-player/` | Linux simulator and R1 binaries built. The target ABI check found no symbols later than glibc 2.22. |
+| `scripts/tailscale/build-r1.sh` and `readelf -hAl sonix-packer/tailscaled` | Go 1.27.4 built the pinned v1.106.4 daemon as 32-bit little-endian MIPS O32 with soft float and no interpreter. |
+| `qemu-mipsel -cpu 24Kc ./sonix-tailscaled` with the isolated control-plane fixture | After restart with a saved profile, verified TLS to a named Service, fail-closed missing-name handling, a mode-0600 LocalAPI socket and blocked inbound connections with ShieldsUp false in the saved profile. A corrupt state store blocked startup and was kept for recovery. |
+| `sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools` with the HiBy R1 stock 2.0 base | Packed 46,583,808 of 47,185,920 rootfs bytes, with 588 KiB free. Both OTA chunk checksum chains, the R1 kernel and the packaged daemon and license verified. |
+
+The reviewed image's SHA-256 is
+`daf47c3c5eb8bc40580ea34fc6f457cd05739e651a7b6394c19289eab04b3d81`.
+It was inspected offline. Device enrollment, boot and playback remain
+hardware acceptance checks.
+
+## Prior verification and size measurements
 
 | Check | Result |
 | --- | --- |
@@ -109,7 +135,7 @@ Those figures cover daemon startup on a different board and kernel.
 This test covers the daemon independently of booting the firmware image. Measure real boot time, RAM pressure during playback, and
 battery drain on the R1 before using the optional image regularly.
 
-The verified R1 image's SHA-256 is
+The earlier R1 image's SHA-256 was
 `60ce149f7ace2798da39416f45d68930257ca051dbeddd1d0d4c3f0d0b8b6091` and its
 OTA build stamp is `041220261707`. The SquashFS MD5 matched its OTA manifest.
 Comparing the extracted rootfs with the previous image confirmed the 46
@@ -117,7 +143,7 @@ removed paths all belonged to the standalone `ntpd`, the dormant BlueZ OBEX
 daemon and libical libraries, and the BlueZ test suite. The player, daemon,
 kernel, both radio families, and `ntpdate` match the previous image byte
 for byte. A build with only `--strip-debug-tools` retained the 46 paths.
-The Tailscale rootfs now has 592 KiB free, up from 32 KiB.
+That Tailscale rootfs had 592 KiB free, up from 32 KiB.
 
 Disabling Go inlining would save about 1 MiB more, but the 32 MiB HTTPS
 transfer through the isolated Service took 8.9–11.6 seconds with that

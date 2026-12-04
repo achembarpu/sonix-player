@@ -245,6 +245,11 @@ int main(int argc, char **argv) {
 		assert(!subsonic_ping(&profile, &error, NULL, NULL) && strcmp(error.text, message) == 0);
 		http_stream_t stream;
 		assert(!subsonic_stream(&profile, SONG, &stream, &error, NULL, NULL) && strcmp(error.text, message) == 0);
+	} else if (strcmp(mode, "tailnet-drip") == 0) {
+		const char *message;
+		int port = atoi(strrchr(url, ':') + 1);
+		assert(tailscale_dial("fixture.sonix-test.ts.net", port, 1, &message, NULL, NULL) < 0);
+		assert(strcmp(message, "tailscale_unavailable") == 0);
 	} else if (strcmp(mode, "tls-fail") == 0) {
 		assert(!subsonic_ping(&profile, &error, NULL, NULL));
 		assert(strncmp(error.text, "tls_cert_", 9) == 0);

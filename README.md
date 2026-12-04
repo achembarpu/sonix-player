@@ -194,8 +194,8 @@ password again when it restarts. If Aurral rejects a local account's token, sign
 in to Aurral once using the local password, then try again on Sonix. An account
 created through another sign-in provider needs a local password for Subsonic.
 
-The player's Wi-Fi must resolve the name to a reachable IPv4 address and reach
-the HTTPS port. The device clock must be correct, and the server's certificate
+For a direct connection, the player's Wi-Fi must resolve the name to a reachable
+IPv4 address and reach the HTTPS port. The device clock must be correct, and the server's certificate
 chain and name must verify. Sonix uses its existing trust bundle. If needed, put
 a suitable CA bundle at `<card>/.local/cacert.pem` or set the absolute
 `[network] ca_bundle` path in `device_config.ini`, then restart the player.
@@ -362,7 +362,7 @@ existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
 With both flags, the packer also removes the stock NTP daemon, the unused
 Bluetooth OBEX daemon and its calendar libraries, and the BlueZ test scripts.
 Sonix uses `ntpdate` for time sync and BlueZ with BlueALSA for Bluetooth audio.
-The verified image uses 256 KiB LZO blocks and has 592 KiB of root filesystem
+The reviewed image uses 256 KiB LZO blocks and has 588 KiB of root filesystem
 headroom. The packer prints the free bytes for each build.
 
 ```sh
@@ -384,16 +384,17 @@ The daemon consults the tailnet's names and routes. Sonix still verifies the
 HTTPS certificate and hostname and rejects redirects on authenticated
 requests. The device keeps normal Wi-Fi DNS and routing. The daemon runs in
 userspace when Wi-Fi has an address and accepts Sonix requests on a private
-Unix socket. This build has no TUN, application proxy listener, exit-node or
+Unix socket. The daemon blocks inbound tailnet connections, including with a
+saved identity. This build has no TUN, application proxy listener, exit-node or
 subnet-routing configuration, or Tailscale service hosting.
 
 Turn off the switch to stop the daemon and preserve its identity for the next
 connection. **Remove local Tailscale identity** stops the daemon and removes
 the saved identity, interrupted state writes, and Tailnet Lock trust data from
 internal storage. If power is lost during removal, Sonix completes it at next
-boot. Revoke the device separately in the tailnet admin console if it should
-lose access there. To remove Tailscale
-from the firmware image entirely, build again without `--tailscale`, using
+boot. Factory reset also removes the local identity. Revoke the device
+separately in the tailnet admin console if it should lose access there. To
+remove Tailscale from the firmware image, build again without `--tailscale`, using
 the same R1 base and normal rollback procedure. The stock debugging tools
 can be retained in that image if it fits.
 

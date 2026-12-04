@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -43,7 +44,8 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t init_cond = PTHREAD_ONCE_INIT;
 static pthread_cond_t changed;
-static bool condition_ready, enabled, login, forget_pending, forget_requested, shutting_down, worker_started;
+static bool condition_ready, enabled, login, forget_pending, forget_requested, stop_requested;
+static bool shutting_down, worker_started;
 static unsigned revision;
 static tailscale_status_t status;
 
@@ -65,7 +67,38 @@ static bool is_dial_upgrade(const char *headers) {
 	return false;
 }
 
-static int local_request(const char *request, int timeout, int *code, bool (*watch)(int, void *), void *context) {
+static int64_t monotonic_ms(void) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+// LocalAPI traffic is small. A daemon that is stuck mid-reply must not
+// indefinitely delay Wi-Fi changes, identity removal, or power-off.
+static ssize_t local_read(int fd, void *buffer, size_t size, int64_t deadline) {
+	for (;;) {
+		int64_t remaining = deadline - monotonic_ms();
+		if (remaining <= 0) {
+			return -1;
+		}
+		struct pollfd socket = {.fd = fd, .events = POLLIN};
+		int ready = poll(&socket, 1, (int)remaining);
+		if (ready < 0 && errno == EINTR) {
+			continue;
+		}
+		if (ready <= 0) {
+			return -1;
+		}
+		ssize_t n = recv(fd, buffer, size, MSG_DONTWAIT);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+			continue;
+		}
+		return n;
+	}
+}
+
+static int local_request(const char *request, int timeout, int64_t deadline, int *code,
+						 bool (*watch)(int, void *), void *context) {
 	*code = 0;
 	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 	if (fd < 0) {
@@ -73,7 +106,13 @@ static int local_request(const char *request, int timeout, int *code, bool (*wat
 	}
 	const struct timeval tv = {.tv_sec = timeout};
 	struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = TAILSCALE_SOCKET};
-	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) || setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) || connect(fd, (struct sockaddr *)&address, sizeof(address))) {
+	// Connect to the local listener without waiting on a full Unix backlog.
+	// Restore blocking I/O later for TLS on a successful upgrade.
+	if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+		connect(fd, (struct sockaddr *)&address, sizeof(address)) ||
+		fcntl(fd, F_SETFL, 0) < 0 ||
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) ||
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv))) {
 		close(fd);
 		return -1;
 	}
@@ -98,21 +137,21 @@ static int local_request(const char *request, int timeout, int *code, bool (*wat
 	char headers[2048];
 	size_t count = 0;
 	while (count < sizeof(headers) - 1) {
-		ssize_t n = recv(fd, headers + count, 1, 0);
-		if (n < 0 && errno == EINTR) {
-			continue;
-		}
-		if (n != 1) {
+		ssize_t n = local_read(fd, headers + count, 1, deadline);
+		if (n != 1 || !headers[count]) {
 			break;
 		}
 		count++;
 		if (count >= 4 && !memcmp(headers + count - 4, "\r\n\r\n", 4)) {
 			headers[count] = 0;
-			if (sscanf(headers, "HTTP/1.%*1[01] %d", code) == 1) {
-				if (*code != 101 || is_dial_upgrade(headers)) {
+			const char *digits = headers + 9;
+			if ((strncmp(headers, "HTTP/1.0 ", 9) == 0 || strncmp(headers, "HTTP/1.1 ", 9) == 0) &&
+				strspn(digits, "0123456789") == 3 && (digits[3] == ' ' || digits[3] == '\r')) {
+				int status_code = (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + digits[2] - '0';
+				if (status_code != 101 || is_dial_upgrade(headers)) {
+					*code = status_code;
 					return fd;
 				}
-				*code = 0;
 			}
 			break;
 		}
@@ -132,7 +171,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		return -1;
 	}
 	pthread_mutex_lock(&lock);
-	bool allowed = enabled && !forget_pending && !shutting_down;
+	bool allowed = enabled && !forget_pending && !stop_requested && !shutting_down;
 	unsigned started_at = revision;
 	pthread_mutex_unlock(&lock);
 	if (!allowed) {
@@ -151,7 +190,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		return -1;
 	}
 	int code;
-	int fd = local_request(request, timeout, &code, watch, context);
+	int fd = local_request(request, timeout, monotonic_ms() + (int64_t)timeout * 1000, &code, watch, context);
 	pthread_mutex_lock(&lock);
 	bool unchanged = revision == started_at && !shutting_down;
 	pthread_mutex_unlock(&lock);
@@ -274,7 +313,7 @@ static bool post(const char *path, const char *body) {
 			 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
 			 path, strlen(body), body);
 	int code;
-	int fd = local_request(request, 2, &code, NULL, NULL);
+	int fd = local_request(request, 2, monotonic_ms() + 2000, &code, NULL, NULL);
 	if (fd >= 0) {
 		close(fd);
 	}
@@ -283,9 +322,10 @@ static bool post(const char *path, const char *body) {
 
 static bool read_status(tailscale_status_t *out) {
 	int code;
-	int fd = local_request("GET /localapi/v0/sonix-status HTTP/1.0\r\n"
+	int64_t deadline = monotonic_ms() + 1000;
+	int fd = local_request("GET /localapi/v0/sonix-status-v2 HTTP/1.0\r\n"
 						   "Host: local-tailscaled.sock\r\n\r\n",
-						   1, &code, NULL, NULL);
+						   1, deadline, &code, NULL, NULL);
 	if (fd < 0) {
 		return false;
 	}
@@ -293,10 +333,7 @@ static bool read_status(tailscale_status_t *out) {
 	size_t used = 0;
 	bool complete = false;
 	while (code == 200 && used < sizeof(body) - 1) {
-		ssize_t n = read(fd, body + used, sizeof(body) - 1 - used);
-		if (n < 0 && errno == EINTR) {
-			continue;
-		}
+		ssize_t n = local_read(fd, body + used, sizeof(body) - 1 - used, deadline);
 		if (n <= 0) {
 			complete = n == 0;
 			break;
@@ -306,12 +343,15 @@ static bool read_status(tailscale_status_t *out) {
 	close(fd);
 	body[used] = 0;
 	json_doc_t doc;
-	if (!complete || !json_parse(body, &doc)) {
+	if (!complete || strlen(body) != used || !json_parse(body, &doc)) {
 		return false;
 	}
 	char backend[32];
 	int root = json_root(&doc);
-	bool valid = json_obj_str(&doc, root, "BackendState", backend, sizeof(backend));
+	if (!json_str_exact(&doc, json_get(&doc, root, "BackendState"), backend, sizeof(backend))) {
+		json_free(&doc);
+		return false;
+	}
 	if (!strcmp(backend, "Running")) {
 		out->state = TAILSCALE_CONNECTED;
 	} else if (!strcmp(backend, "NeedsMachineAuth")) {
@@ -321,14 +361,16 @@ static bool read_status(tailscale_status_t *out) {
 	}
 	if (out->state == TAILSCALE_SIGN_IN || out->state == TAILSCALE_STARTING) {
 		int auth = json_get(&doc, root, "AuthURL");
-		if (auth >= 0 && doc.toks[auth].end - doc.toks[auth].start < (int)sizeof(out->auth_url) && json_obj_str(&doc, root, "AuthURL", out->auth_url, sizeof(out->auth_url)) && strncmp(out->auth_url, "https://login.tailscale.com/", sizeof("https://login.tailscale.com/") - 1) == 0) {
+		static const char login_prefix[] = "https://login.tailscale.com/";
+		if (json_str_exact(&doc, auth, out->auth_url, sizeof(out->auth_url)) &&
+			strncmp(out->auth_url, login_prefix, sizeof(login_prefix) - 1) == 0) {
 			out->state = TAILSCALE_SIGN_IN;
 		} else {
 			out->auth_url[0] = 0;
 		}
 	}
 	json_free(&doc);
-	return valid;
+	return true;
 }
 
 static void stop_daemon(pid_t pid) {
@@ -444,6 +486,7 @@ static void *daemon_worker(void *unused) {
 	pthread_mutex_lock(&lock);
 	for (;;) {
 		bool run = enabled && !forget_pending && !shutting_down;
+		bool stopping = stop_requested;
 		bool remove_identity = forget_requested;
 		bool sign_in = login;
 		unsigned started_at = revision;
@@ -452,8 +495,11 @@ static void *daemon_worker(void *unused) {
 
 		// A supplicant poll can briefly report SCANNING while the interface
 		// is still carrying audio. Use the same kernel check as LAN services.
-		bool wanted = run && wifi_get_enabled() && wifi_interface_address(NULL, 0);
+		bool wanted = run && !stopping && wifi_get_enabled() && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
+		if (stopping && run) {
+			next.state = TAILSCALE_STARTING;
+		}
 		if (pid > 0 && !wanted) {
 			stop_daemon(pid);
 			pid = -1;
@@ -517,6 +563,9 @@ static void *daemon_worker(void *unused) {
 		}
 
 		pthread_mutex_lock(&lock);
+		if (stopping && revision == started_at) {
+			stop_requested = false;
+		}
 		if (remove_identity && !forget_requested) {
 			forget_pending = !removed;
 			status = (tailscale_status_t){.state = removed ? TAILSCALE_OFF : TAILSCALE_FORGET_FAILED};
@@ -526,7 +575,7 @@ static void *daemon_worker(void *unused) {
 		if (shutting_down && pid < 0 && !forget_requested) {
 			break;
 		}
-		if (revision == started_at && !login && !forget_requested && !shutting_down) {
+		if (!stopping && revision == started_at && !login && !forget_requested && !shutting_down) {
 			if (!enabled && pid < 0) {
 				pthread_cond_wait(&changed, &lock);
 			} else {
@@ -596,6 +645,9 @@ bool tailscale_set_enabled(bool value) {
 		ok = config_save();
 		if (ok) {
 			enabled = value;
+			if (!value && worker_started) {
+				stop_requested = true;
+			}
 			login = false;
 			revision++;
 			status = (tailscale_status_t){.state = value ? TAILSCALE_STARTING : TAILSCALE_OFF};
@@ -620,16 +672,18 @@ void tailscale_sign_in(void) {
 }
 
 bool tailscale_forget(void) {
-	if (!tailscale_set_enabled(false)) {
-		return false;
-	}
 	pthread_mutex_lock(&lock);
-	if (status.state == TAILSCALE_FORGETTING) {
+	if (!shutting_down && status.state == TAILSCALE_FORGETTING) {
 		pthread_mutex_unlock(&lock);
 		return true;
 	}
 	bool queued = start_worker() && mark_forget();
 	if (queued) {
+		// Record removal before changing the setting. The marker wins over
+		// an older enabled setting if power fails during either write.
+		config_set_bool("subsonic", "tailscale", false);
+		config_save();
+		enabled = login = false;
 		forget_pending = forget_requested = true;
 		revision++;
 		status = (tailscale_status_t){.state = TAILSCALE_FORGETTING};

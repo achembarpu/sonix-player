@@ -7,7 +7,7 @@
 -		Register("dial", (*Handler).serveDial)
 +	if buildfeatures.HasNetstack {
 +		Register("sonix-dial", (*Handler).serveDial)
-+		Register("sonix-status", (*Handler).serveSonixStatus)
++		Register("sonix-status-v2", (*Handler).serveSonixStatus)
 @@ -1322,0 +1323,17 @@
 +func (h *Handler) serveSonixStatus(w http.ResponseWriter, r *http.Request) {
 +	if !h.PermitWrite {
@@ -91,6 +91,9 @@
 +	return b.state.String(), b.authURL
 +}
 +
+@@ -3620 +3620 @@
+-		shieldsUp    = !prefs.Valid() || prefs.ShieldsUp() // Be conservative when not ready
++		shieldsUp    = true // Sonix is an outbound-only client, even when loading older profiles.
 --- a/cmd/tailscaled/tailscaled.go
 +++ b/cmd/tailscaled/tailscaled.go
 @@ -37 +36,0 @@

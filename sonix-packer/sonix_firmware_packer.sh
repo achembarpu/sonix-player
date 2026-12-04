@@ -98,7 +98,7 @@ if [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
 		7f454c460101*0800) ;;
 		*) die "Tailscale requires a 32-bit little-endian MIPS daemon." ;;
 	esac
-	if ! grep -aqF 'sonix-status' "$DAEMON_BIN" || ! grep -aqF 'sonix-dial' "$DAEMON_BIN"; then
+	if ! grep -aqF 'sonix-status-v2' "$DAEMON_BIN" || ! grep -aqF 'sonix-dial' "$DAEMON_BIN"; then
 		die "Rebuild the daemon with scripts/tailscale/build-r1.sh for this player."
 	fi
 fi

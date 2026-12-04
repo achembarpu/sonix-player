@@ -176,7 +176,7 @@ def serve(cert, key, port=0):
 
 
 @contextmanager
-def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None):
+def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None, reply=None):
     gate = threading.Lock()
 
     class Tunnel(BaseRequestHandler):
@@ -196,6 +196,15 @@ def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None
             if stall:
                 self.request.settimeout(4)
                 assert self.request.recv(1) == b""
+                return
+            if reply:
+                try:
+                    for part in reply:
+                        self.request.sendall(part)
+                        if len(reply) > 1:
+                            threading.Event().wait(timeout=0.25)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 return
             if not route:
                 self.request.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -310,6 +319,13 @@ def main():
             run("tailnet-offline", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port, route=False):
                 run("tailnet-unrouted", url, ca=service_cert, tailnet=True)
+            upgrade = b"Upgrade: ts-dial\r\n\r\n"
+            with tailnet_bridge(control, hostname, port, reply=[b"HTTP/1.1 101broken\r\n" + upgrade]):
+                run("tailnet-offline", url, ca=service_cert, tailnet=True)
+            drip = [b"HTTP/1.1 ", b"101 Switching ", b"Protocols\r\n",
+                    b"X-Test: ", b"delayed\r\n", upgrade]
+            with tailnet_bridge(control, hostname, port, reply=drip):
+                run("tailnet-drip", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port, stall_first=Path(f"{settings}.stalled")):
                 run("cancel-dial", url, ca=service_cert, tailnet=True)
             run("queue", url, ca=service_cert, tailnet=True)

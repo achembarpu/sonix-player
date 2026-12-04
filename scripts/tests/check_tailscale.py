@@ -15,6 +15,7 @@ from socketserver import UnixStreamServer
 import json
 import os
 import sys
+import time
 
 args = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if "=" in arg)
 state = Path(args["state"]).parent
@@ -28,7 +29,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        assert self.path == "/localapi/v0/sonix-status"
+        assert self.path == "/localapi/v0/sonix-status-v2"
+        if (state / "hold-status").exists():
+            (state / "status-held").touch()
+            until = time.monotonic() + 10
+            while (state / "hold-status").exists() and time.monotonic() < until:
+                time.sleep(0.01)
         authorized = (state / "approved").exists()
         # The URL may arrive while the backend still reports Starting.
         body = json.dumps({
@@ -90,7 +96,8 @@ def main():
             result = subprocess.run([exe, mode, work / "settings.ini"], timeout=25)
             if result.returncode:
                 raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
-        print("PASS listener isolation, enrollment retry, Wi-Fi restart, disable, identity removal, shutdown and rollback")
+        print("PASS listener isolation, enrollment retry, rapid toggle and Wi-Fi restart, "
+              "identity removal with a settings write failure, interrupted removal, shutdown and rollback")
 
 
 if __name__ == "__main__":
