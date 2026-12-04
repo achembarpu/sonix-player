@@ -183,6 +183,16 @@ STOCK_UNUSED=(
 	'usr/lib/libpcrecpp.so*'
 )
 
+# R1 stock 2.0 has no callers for bluetoothctl or the factory HCI server.
+# Its only reference to bt-media is a commented line in bt_init. The libnl
+# add-ons and GNU history library have no remaining consumers in this image.
+# Keep the libnl core and generic netlink libraries used by the Wi-Fi tools.
+R1_EXTRA_DEBUG_TOOLS=(
+	usr/bin/bluetoothctl usr/bin/bt-media lib/firmware/aic8800d40_sdio_fw/lbh_server
+	'usr/lib/libnl-nf-3.so*' 'usr/lib/libnl-route-3.so*' 'usr/lib/libnl-xfrm-3.so*'
+	'usr/lib/libnl-idiag-3.so*' 'usr/lib/libhistory.so*'
+)
+
 # The stock debugging tools, removed only with --strip-debug-tools: about
 # 4.5 MB on each model. Checked against both models' images: nothing that
 # stays starts or links any of them -- not the init scripts, not the scripts
@@ -241,16 +251,6 @@ STOCK_DEBUG_TOOLS=(
 	usr/sbin/ubiupdatevol
 	'usr/lib/libform.so*' 'usr/lib/libmenu.so*' 'usr/lib/libpanel.so*'
 	'usr/lib/libbsd.so*' 'usr/lib/libpcreposix.so*' 'usr/lib/libiperf.so*'
-)
-
-# R1 stock 2.0 has no callers for bluetoothctl or the factory HCI server.
-# Its only reference to bt-media is a commented line in bt_init. The libnl
-# add-ons and GNU history library have no remaining consumers in this image.
-# Keep the libnl core and generic netlink libraries used by the Wi-Fi tools.
-R1_EXTRA_DEBUG_TOOLS=(
-	usr/bin/bluetoothctl usr/bin/bt-media lib/firmware/aic8800d40_sdio_fw/lbh_server
-	'usr/lib/libnl-nf-3.so*' 'usr/lib/libnl-route-3.so*' 'usr/lib/libnl-xfrm-3.so*'
-	'usr/lib/libnl-idiag-3.so*' 'usr/lib/libhistory.so*'
 )
 
 # The working folders always go, whether the run succeeded or not.
