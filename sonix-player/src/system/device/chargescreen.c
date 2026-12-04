@@ -28,14 +28,12 @@ bool chargescreen_mark(int mark) {
 #include <time.h>
 #include <unistd.h>
 
-#include <ft2build.h>
-#include FT_FREETYPE_H
-
 #include "src/system/core/config.h"
 #include "src/system/core/respath.h"
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/bootlogo.h"
 #include "src/system/device/power.h"
+#include "src/system/font/packed_font.h"
 
 #define AXP_REG_STATUS1 0x00
 #define AXP_STATUS1_VBUS_GOOD 0x20
@@ -598,7 +596,7 @@ static void font_open(void) {
 		return;
 	}
 	for (size_t i = 0; i < sizeof(FILES) / sizeof(FILES[0]); i++) {
-		if (access(FILES[i], R_OK) == 0 && FT_New_Face(ft_lib, FILES[i], 0, &ft_face) == 0) {
+		if (sonix_font_new_face(ft_lib, FILES[i], 0, &ft_face) == 0) {
 			return;
 		}
 	}

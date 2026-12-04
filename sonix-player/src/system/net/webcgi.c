@@ -1,5 +1,8 @@
 #include "webcgi.h"
 
+#include "src/system/core/respath.h"
+#include "src/system/font/packed_font.h"
+
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,24 +124,7 @@ static void fail(const char *why) {
 
 // ---------------------------------------------------------------------------
 
-bool webcgi_should_run(int argc, char **argv) {
-	// Every web server sets this before running a CGI, and nothing else does.
-	if (getenv("GATEWAY_INTERFACE") == NULL) {
-		return false;
-	}
-
-	// And argv[0] has to be the published CGI name, not the player started from
-	// a shell that happens to have that variable exported.
-	const char *name = (argc > 0 && argv[0]) ? argv[0] : "";
-	const char *slash = strrchr(name, '/');
-	if (slash) {
-		name = slash + 1;
-	}
-
-	return strcmp(name, "sonix-list") == 0;
-}
-
-int webcgi_main(void) {
+static int webcgi_list(void) {
 	const char *query = getenv("QUERY_STRING");
 	if (!query) {
 		query = "";
@@ -232,4 +218,38 @@ int webcgi_main(void) {
 
 	closedir(dir);
 	return 0;
+}
+
+int webcgi_dispatch(const char *command) {
+	if (!command || getenv("GATEWAY_INTERFACE") == NULL) {
+		return -1;
+	}
+	const char *slash = strrchr(command, '/');
+	const char *name = slash ? slash + 1 : command;
+	if (strcmp(name, "sonix-list") == 0) {
+		return webcgi_list();
+	}
+
+	const char *face;
+	if (strcmp(name, WEB_FONT_REGULAR_CGI) == 0) {
+		face = "default";
+	} else if (strcmp(name, WEB_FONT_BOLD_CGI) == 0) {
+		face = "bold";
+	} else {
+		return -1;
+	}
+
+	// Select from fixed paths. The HTTP request never supplies a filename.
+	char path[sizeof(SONIX_RESOURCE_DIR "/fonts/default.ttf")];
+	snprintf(path, sizeof(path), SONIX_RESOURCE_DIR "/fonts/%s.ttf", face);
+	int rc = packed_font_send_cgi(path, "font/ttf");
+	if (rc < 0) {
+		snprintf(path, sizeof(path), SONIX_RESOURCE_DIR "/fonts/%s.otf", face);
+		rc = packed_font_send_cgi(path, "font/otf");
+	}
+	if (rc < 0) {
+		fail("font unavailable");
+		return 1;
+	}
+	return rc;
 }

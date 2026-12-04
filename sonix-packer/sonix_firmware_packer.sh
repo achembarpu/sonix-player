@@ -45,6 +45,7 @@
 #   ./sonix_firmware_packer.sh                       the images
 #   ./sonix_firmware_packer.sh --strip-elf-symbols PATH
 #                                                    strip unused MIPS ELF symbols with GNU strip
+#   ./sonix_firmware_packer.sh --compress-fonts       losslessly pack bundled fonts
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
@@ -53,6 +54,7 @@ set -euo pipefail
 
 # --- options ---
 STRIP_ELF=
+COMPRESS_FONTS=0
 STRIP_DEBUG_TOOLS=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
 		STRIP_ELF="$2"
 		shift
 		;;
+	--compress-fonts) COMPRESS_FONTS=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
@@ -395,6 +398,11 @@ if [ -n "$MISSING" ]; then
 fi
 
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
+if [ "$COMPRESS_FONTS" -eq 1 ]; then
+	command -v python3 >/dev/null 2>&1 || die "--compress-fonts needs Python 3."
+	LC_ALL=C grep -aFq 'SONIXFONT1' "$PLAYER_BIN" ||
+		die "Rebuild sonix_player with packed font support before using --compress-fonts."
+fi
 
 ASSETS_DIR="$SCRIPT_DIR/assets"
 [ -d "$ASSETS_DIR" ] || die "there is no assets folder next to this script."
@@ -1004,6 +1012,10 @@ build_one() {
 	if [ -n "$STRIP_ELF" ]; then
 		step "[$MODEL_NAME] stripping unused ELF symbols"
 		strip_rootfs_elf
+	fi
+	if [ "$COMPRESS_FONTS" -eq 1 ]; then
+		step "[$MODEL_NAME] compressing bundled fonts"
+		python3 "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts"
 	fi
 
 	ROOTFS_NEW="$OTA_DIR/rootfs.squashfs"

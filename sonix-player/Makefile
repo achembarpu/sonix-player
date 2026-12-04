@@ -158,8 +158,8 @@ TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -l
 				 $(GB_LDFLAGS) -Wl,--gc-sections
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The
-# host uses the system one. The device's fonts are plain OTF/TTF, so zlib,
-# bzip2, png, harfbuzz and brotli are all off.
+# host uses the system one. The font stream supplies ordinary OTF/TTF bytes,
+# so zlib, bzip2, png, harfbuzz and brotli are all off in FreeType itself.
 FREETYPE_VER = 2.13.3
 FREETYPE_TARBALL = freetype-$(FREETYPE_VER).tar.xz
 FREETYPE_URL = https://download.savannah.gnu.org/releases/freetype/$(FREETYPE_TARBALL)
@@ -269,9 +269,14 @@ build_host/%.opp: src/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -c $< -o $@
 
+# Route this LVGL source's font opens through the Sonix stream without
+# modifying the separately checked out LVGL sources.
+build_host/lvgl/src/font/freetype/lv_freetype.o build_target/lvgl/src/font/freetype/lv_freetype.o: FONT_FACE_FLAGS = -DFT_New_Face=sonix_font_new_face
+build_host/lvgl/src/font/freetype/lv_freetype.o build_target/lvgl/src/font/freetype/lv_freetype.o: Makefile
+
 build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(HOST_CFLAGS) -c $< -o $@
+	$(CC) $(HOST_CFLAGS) $(FONT_FACE_FLAGS) -c $< -o $@
 
 target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
 
@@ -390,7 +395,7 @@ build_target/%.opp: src/%.cpp $(TARGET_FLAGS_STAMP)
 
 build_target/lvgl/%.o: $(LVGL_DIR)/%.c $(TARGET_FLAGS_STAMP)
 	@mkdir -p $(dir $@)
-	$(CROSS_CC) $(TARGET_CFLAGS) $(TARGET_OPT) -c $< -o $@
+	$(CROSS_CC) $(TARGET_CFLAGS) $(TARGET_OPT) $(FONT_FACE_FLAGS) -c $< -o $@
 
 # For the Zed/clangd LSP: autofill and hover popups.
 compile_commands.json:

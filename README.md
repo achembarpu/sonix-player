@@ -413,6 +413,11 @@ default.
   executables and shared libraries. Pass the GNU `strip` from the same
   cross-toolchain used to build Sonix, for example
   `--strip-elf-symbols ../sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-strip`.
+- `--compress-fonts` packs the bundled fonts losslessly and needs Python 3
+  when building the image. Rebuild `sonix_player` before using it. The player
+  inflates 64 KiB pages as needed, with a shared four-page cache. The charging
+  screen and Wi-Fi transfer page also read the original font bytes. Ordinary
+  OTF and TTF files still work with the same player.
 
 It runs through without asking anything, once for each model:
 
