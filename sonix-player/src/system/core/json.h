@@ -90,6 +90,8 @@ int json_path(const json_doc_t *doc, int from, const char *path);
 // \uXXXX, surrogate pairs included, converted to UTF-8). Truncates to `size`.
 // False when the token is not a string, leaving `out` empty.
 bool json_str(const json_doc_t *doc, int tok, char *out, size_t size);
+// For identifiers, reject truncation, embedded NULs, and malformed escapes.
+bool json_str_exact(const json_doc_t *doc, int tok, char *out, size_t size);
 
 long json_long(const json_doc_t *doc, int tok, long fallback);
 

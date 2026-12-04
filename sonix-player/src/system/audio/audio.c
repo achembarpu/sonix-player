@@ -517,6 +517,7 @@ static bool stop_thread = false;
 
 static double seek_target_secs = -1.0;
 static bool seek_request = false;
+static unsigned seek_serial;
 
 // Set true by the playback thread when a track plays through to its end (as
 // opposed to being stopped/replaced by the user). Consumed via
@@ -2663,8 +2664,7 @@ static void play_wav_file(const char *filepath) {
 		fprintf(stderr, "Audio: Failed to parse WAV metadata: %s\n", filepath);
 		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
-		audio_command = AUDIO_CMD_STOP;
-		playback_status = AUDIO_STATUS_STOPPED;
+		mark_stopped_unless_replaced();
 		pthread_mutex_unlock(&audio_mutex);
 		return;
 	}
@@ -3208,8 +3208,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		fprintf(stderr, "Audio: Failed to open decoder for: %s\n", filepath);
 		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
-		audio_command = AUDIO_CMD_STOP;
-		playback_status = AUDIO_STATUS_STOPPED;
+		mark_stopped_unless_replaced();
 		pthread_mutex_unlock(&audio_mutex);
 		return;
 	}
@@ -4394,6 +4393,9 @@ void audio_stop(void) {
 	subsonic_play_cancel_except(NULL);
 	printf("stopping\n");
 	pthread_mutex_lock(&audio_mutex);
+	play_request = false;
+	play_request_ms = 0;
+	restart_fresh_pending = false;
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
 	seek_request = false;
@@ -4427,7 +4429,7 @@ void audio_get_current_file(char *out, size_t out_size) {
 	pthread_mutex_unlock(&audio_mutex);
 }
 
-void audio_get_progress(double *current_secs, double *total_secs) {
+void audio_get_listening_progress(double *current_secs, double *total_secs, unsigned *seek) {
 	pthread_mutex_lock(&audio_mutex);
 	double current = progress_current_secs;
 	if (progress_floor_secs >= 0.0) {
@@ -4441,7 +4443,13 @@ void audio_get_progress(double *current_secs, double *total_secs) {
 		*current_secs = current;
 	if (total_secs)
 		*total_secs = progress_total_secs;
+	if (seek)
+		*seek = seek_serial;
 	pthread_mutex_unlock(&audio_mutex);
+}
+
+void audio_get_progress(double *current_secs, double *total_secs) {
+	audio_get_listening_progress(current_secs, total_secs, NULL);
 }
 
 void audio_get_stream_info(int *sample_rate, int *channels) {
@@ -4509,6 +4517,7 @@ void audio_seek(double seconds) {
 	printf("seeking to %.2f seconds\n", seconds);
 
 	pthread_mutex_lock(&audio_mutex);
+	seek_serial++;
 	progress_current_secs = seconds; // the bar follows the finger, not the decoder
 	progress_floor_secs = -1.0;		// and a deliberate jump outranks the pause floor
 	if (restart_fresh_pending) {

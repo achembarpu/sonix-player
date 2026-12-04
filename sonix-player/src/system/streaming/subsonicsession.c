@@ -56,10 +56,17 @@ static void init_changed(void) {
 	}
 }
 
+static bool remove_file(const char *file) {
+	return unlink(file) == 0 || errno == ENOENT;
+}
+
 static bool save_outbox(void) {
-	char tmp[sizeof(path) + 10];
-	snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
-	int fd = mkstemp(tmp);
+	char tmp[sizeof(path) + sizeof(".tmp")];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	if (!remove_file(tmp)) {
+		return false;
+	}
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		return false;
 	}
@@ -131,8 +138,8 @@ static bool load_outbox(void) {
 }
 
 void subsonic_session_init(const char *settings_path) {
-	if (settings_path && strlen(settings_path) + sizeof(".subsonic-listens") <= sizeof(path)) {
-		snprintf(path, sizeof(path), "%s.subsonic-listens", settings_path);
+	if (settings_path && strlen(settings_path) + sizeof(SUBSONIC_OUTBOX_SUFFIX) <= sizeof(path)) {
+		snprintf(path, sizeof(path), "%s" SUBSONIC_OUTBOX_SUFFIX, settings_path);
 		storage_ok = load_outbox();
 	}
 }
@@ -287,6 +294,25 @@ void subsonic_session_set(const subsonic_profile_t *profile) {
 	revision++;
 	pthread_cond_broadcast(&changed);
 	pthread_mutex_unlock(&lock);
+}
+
+bool subsonic_session_reset(void) {
+	pthread_once(&changed_once, init_changed);
+	pthread_mutex_lock(&lock);
+	subsonic_clear(&session, sizeof(session));
+	revision++;
+	count = 0;
+	storage_ok = false;
+	bool ok = true;
+	if (path[0]) {
+		char tmp[sizeof(path) + sizeof(".tmp")];
+		snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+		ok = remove_file(path);
+		ok = remove_file(tmp) && ok;
+	}
+	pthread_cond_broadcast(&changed);
+	pthread_mutex_unlock(&lock);
+	return ok;
 }
 
 bool subsonic_session_get(subsonic_profile_t *profile) {

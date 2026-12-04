@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
@@ -36,6 +37,7 @@ typedef struct {
 	int first;
 	unsigned generation;
 	bool loading;
+	bool reload;
 } browse_t;
 
 typedef struct {
@@ -48,6 +50,8 @@ typedef struct {
 	subsonic_list_t result;
 	subsonic_error_t error;
 	bool ok;
+	bool canceled;
+	int fd;
 } request_t;
 
 lv_obj_t *subsonic_screen;
@@ -63,9 +67,9 @@ static bool connecting;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
 static request_t *queued;
+static request_t *active;
 static request_t *finished;
 static bool worker_started;
-static bool busy;
 static lv_timer_t *result_timer;
 
 static void redraw_list(browse_t *page);
@@ -80,6 +84,36 @@ static void free_request(request_t *request) {
 	}
 }
 
+static bool watch_socket(int fd, void *context) {
+	request_t *request = context;
+	pthread_mutex_lock(&lock);
+	bool allowed = fd < 0 || !request->canceled;
+	if (allowed) {
+		request->fd = fd;
+	}
+	pthread_mutex_unlock(&lock);
+	return allowed;
+}
+
+static void cancel_request(browse_t *page) {
+	pthread_mutex_lock(&lock);
+	if (active && active->page == page) {
+		active->canceled = true;
+		if (active->fd >= 0) {
+			shutdown(active->fd, SHUT_RDWR);
+		}
+	}
+	if (queued && queued->page == page) {
+		free_request(queued);
+		queued = NULL;
+	}
+	if (finished && finished->page == page) {
+		free_request(finished);
+		finished = NULL;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 static void *browse_worker(void *arg) {
 	(void)arg;
 	pthread_mutex_lock(&lock);
@@ -89,24 +123,29 @@ static void *browse_worker(void *arg) {
 		}
 		request_t *request = queued;
 		queued = NULL;
-		busy = true;
+		request->fd = -1;
+		active = request;
 		pthread_mutex_unlock(&lock);
 
 		if (request->page) {
 			request->ok = subsonic_list(&request->profile, request->kind, request->id, request->offset,
-										&request->result, &request->error);
+										&request->result, &request->error, watch_socket, request);
 			subsonic_clear(&request->profile, sizeof(request->profile));
 		} else {
-			request->ok = subsonic_ping(&request->profile, &request->error);
+			request->ok = subsonic_ping(&request->profile, &request->error, watch_socket, request);
 			if (!request->ok) {
 				subsonic_clear(&request->profile, sizeof(request->profile));
 			}
 		}
 
 		pthread_mutex_lock(&lock);
-		free_request(finished);
-		finished = request;
-		busy = false;
+		active = NULL;
+		if (request->canceled) {
+			free_request(request);
+		} else {
+			free_request(finished);
+			finished = request;
+		}
 	}
 	return NULL;
 }
@@ -147,7 +186,7 @@ static void result_tick(lv_timer_t *timer) {
 	pthread_mutex_lock(&lock);
 	request_t *request = finished;
 	finished = NULL;
-	if (!busy && !queued) {
+	if (!active && !queued) {
 		lv_timer_pause(timer);
 	}
 	pthread_mutex_unlock(&lock);
@@ -209,6 +248,7 @@ static void fetch_list(browse_t *page) {
 
 static void open_list(browse_t *page, subsonic_list_kind_t kind, const char *id, const char *title) {
 	page->kind = kind;
+	page->reload = false;
 	page->offset = 0;
 	page->first = 0;
 	snprintf(page->id, sizeof(page->id), "%s", id);
@@ -305,11 +345,21 @@ static void redraw_list(browse_t *page) {
 	}
 }
 
+static void load_list(lv_event_t *event) {
+	browse_t *page = lv_event_get_user_data(event);
+	if (page->reload) {
+		page->reload = false;
+		fetch_list(page);
+	}
+}
+
 static void unload_list(lv_event_t *event) {
 	browse_t *page = lv_event_get_user_data(event);
 	if (page->loading) {
 		page->generation++;
 		page->loading = false;
+		page->reload = true;
+		cancel_request(page);
 	}
 }
 
@@ -521,16 +571,7 @@ static void connection_unloaded(lv_event_t *event) {
 	connection_generation++;
 	connecting = false;
 	lv_textarea_set_text(fields[2], "");
-	pthread_mutex_lock(&lock);
-	if (queued && !queued->page) {
-		free_request(queued);
-		queued = NULL;
-	}
-	if (finished && !finished->page) {
-		free_request(finished);
-		finished = NULL;
-	}
-	pthread_mutex_unlock(&lock);
+	cancel_request(NULL);
 }
 
 static void field_touched(lv_event_t *event) {
@@ -587,6 +628,7 @@ void subsonicpage_init(gui_config_t *cfg) {
 		browse_t *page = pages[i];
 		page->screen = lv_obj_create(NULL);
 		page->rows = settingsrow_page(page->screen, cfg, "Subsonic");
+		lv_obj_add_event_cb(page->screen, load_list, LV_EVENT_SCREEN_LOADED, page);
 		lv_obj_add_event_cb(page->screen, unload_list, LV_EVENT_SCREEN_UNLOADED, page);
 		switcher_attach_back_gesture(page->screen);
 	}

@@ -149,6 +149,8 @@ void audio_set_completion_hook(void (*hook)(void));
 void audio_get_current_file(char *out, size_t out_size);
 
 void audio_get_progress(double *current_secs, double *total_secs);
+// The seek serial and position are sampled together for play history.
+void audio_get_listening_progress(double *current_secs, double *total_secs, unsigned *seek);
 
 // Get the sample rate and channel count of the currently playing stream.
 // Both are 0 if nothing has started playing yet.

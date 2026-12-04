@@ -20,7 +20,8 @@
 #include "src/system/streaming/streamturn.h"
 #include "subsonicsession.h"
 
-#define CACHE_PART "/.local/subsonic-stream/"
+#define CACHE_NAME "subsonic-stream"
+#define CACHE_PART "/.local/" CACHE_NAME "/"
 #define FILE_LIMIT (512L * 1024 * 1024)
 
 typedef struct {
@@ -54,6 +55,62 @@ static subsonic_item_t *tracks;
 static int track_count;
 static unsigned queue_number;
 static char queue_dir[472], queue_account[65];
+
+// The mount path is selected by storage. Refuse symlinks below it so a card
+// cannot redirect temporary audio or boot cleanup into another directory.
+static int cache_open(const char *root, bool create) {
+	if (!root || !root[0]) {
+		return -1;
+	}
+	int card = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (card < 0) {
+		return -1;
+	}
+	const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+	if (create && mkdirat(card, ".local", 0755) != 0 && errno != EEXIST) {
+		close(card);
+		return -1;
+	}
+	int local = openat(card, ".local", flags);
+	close(card);
+	if (local < 0) {
+		return -1;
+	}
+	if (create && mkdirat(local, CACHE_NAME, 0700) != 0 && errno != EEXIST) {
+		close(local);
+		return -1;
+	}
+	int cache = openat(local, CACHE_NAME, flags);
+	close(local);
+	return cache;
+}
+
+static int cache_open_for_file(const char *path, const char **name) {
+	const char *slash = strrchr(path, '/');
+	size_t prefix = sizeof(CACHE_PART) - 1;
+	if (!slash || (size_t)(slash + 1 - path) <= prefix ||
+		memcmp(slash + 1 - prefix, CACHE_PART, prefix) != 0) {
+		return -1;
+	}
+	char root[512];
+	size_t root_len = (size_t)(slash + 1 - path) - prefix;
+	if (root_len >= sizeof(root)) {
+		return -1;
+	}
+	memcpy(root, path, root_len);
+	root[root_len] = '\0';
+	*name = slash + 1;
+	return cache_open(root, false);
+}
+
+static void remove_cached(const char *path) {
+	const char *name;
+	int cache = cache_open_for_file(path, &name);
+	if (cache >= 0) {
+		unlinkat(cache, name, 0);
+		close(cache);
+	}
+}
 
 bool subsonic_play_owns(const char *path) { return path && strstr(path, CACHE_PART) != NULL; }
 
@@ -112,7 +169,7 @@ static void cancel_locked(void) {
 		shutdown(active_fd, SHUT_RDWR);
 	}
 	if (ready_path[0]) {
-		unlink(ready_path);
+		remove_cached(ready_path);
 		ready_path[0] = '\0';
 	}
 }
@@ -215,7 +272,7 @@ static void post_result(const job_t *job, const char *error) {
 
 // The normal decoders can wait on a growing MP3 or FLAC. Other containers can
 // need data at the end of the file when they open, so give them the complete file.
-static const char *transfer(const job_t *job, http_stream_t *stream, int fd) {
+static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name) {
 	const char *suffix = strrchr(job->path, '.');
 	bool progressive = strcmp(suffix, ".flac") == 0 || strcmp(suffix, ".mp3") == 0;
 	long total = stream->content_length;
@@ -226,7 +283,9 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd) {
 		if (head > 8 * 1024 * 1024) {
 			head = 8 * 1024 * 1024;
 		}
-		if (head > total) {
+		if (head > total || job->position > 0) {
+			// A cold seek can need the end of the file, even for MP3
+			// and FLAC. Resume only once the decoder can seek anywhere.
 			head = total;
 		}
 		growfile_announce(job->path, total);
@@ -279,7 +338,7 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd) {
 	}
 	pthread_mutex_unlock(&lock);
 	if (!complete) {
-		unlink(job->path);
+		unlinkat(cache, name, 0);
 	}
 	if (progressive) {
 		growfile_finish(job->path, complete);
@@ -293,12 +352,12 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd) {
 static bool watch_socket(int fd, void *context) {
 	const job_t *job = context;
 	pthread_mutex_lock(&lock);
-	bool current = job->generation == generation;
-	if (fd < 0 || current) {
+	bool allowed = fd < 0 || job->generation == generation;
+	if (allowed) {
 		active_fd = fd;
 	}
 	pthread_mutex_unlock(&lock);
-	return current;
+	return allowed;
 }
 
 static void download(job_t *job) {
@@ -311,8 +370,13 @@ static void download(job_t *job) {
 			if (stream.content_length > FILE_LIMIT) {
 				error = tr("subsonic_track_large");
 			} else {
-				int fd = open(job->path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-				error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd);
+				const char *name;
+				int cache = cache_open_for_file(job->path, &name);
+				int fd = cache < 0 ? -1 : openat(cache, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+				error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd, cache, name);
+				if (cache >= 0) {
+					close(cache);
+				}
 			}
 		}
 		http_stream_close(&stream);
@@ -411,8 +475,13 @@ void subsonic_play_card_ready(const char *root) {
 	if (!cache_path(dir, sizeof(dir), root)) {
 		return;
 	}
-	DIR *files = opendir(dir);
+	int cache = cache_open(root, false);
+	if (cache < 0) {
+		return;
+	}
+	DIR *files = fdopendir(cache);
 	if (files) {
+		size_t dir_len = strlen(dir);
 		struct dirent *entry;
 		while ((entry = readdir(files))) {
 			unsigned serial, index;
@@ -422,11 +491,18 @@ void subsonic_play_card_ready(const char *root) {
 				subsonic_item_t item = {0};
 				snprintf(item.suffix, sizeof(item.suffix), "%s", entry->d_name + suffix);
 				if (subsonic_extension(&item)) {
-					unlinkat(dirfd(files), entry->d_name, 0);
+					pthread_mutex_lock(&lock);
+					if (strncmp(requested_path, dir, dir_len) != 0 ||
+						strcmp(requested_path + dir_len, entry->d_name) != 0) {
+						unlinkat(cache, entry->d_name, 0);
+					}
+					pthread_mutex_unlock(&lock);
 				}
 			}
 		}
 		closedir(files);
+	} else {
+		close(cache);
 	}
 }
 
@@ -436,16 +512,17 @@ bool subsonic_play_list(const subsonic_list_t *list, int selected) {
 		gui_notify_popup("subsonic_need_card");
 		return false;
 	}
-	char dir[sizeof(queue_dir)], local[sizeof(queue_dir)];
+	char dir[sizeof(queue_dir)];
 	if (!cache_path(dir, sizeof(dir), root)) {
 		gui_notify_popup("subsonic_card_failed");
 		return false;
 	}
-	snprintf(local, sizeof(local), "%s/.local", root);
-	if ((mkdir(local, 0755) != 0 && errno != EEXIST) || (mkdir(dir, 0700) != 0 && errno != EEXIST)) {
+	int cache = cache_open(root, true);
+	if (cache < 0) {
 		gui_notify_popup("subsonic_card_failed");
 		return false;
 	}
+	close(cache);
 
 	subsonic_profile_t profile;
 	if (!subsonic_session_get(&profile)) {

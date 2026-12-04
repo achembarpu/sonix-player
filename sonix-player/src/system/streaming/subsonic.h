@@ -48,9 +48,10 @@ typedef struct {
 
 bool subsonic_profile_create(subsonic_profile_t *out, const char *server, const char *user, const char *password);
 void subsonic_clear(void *data, size_t size);
-bool subsonic_ping(const subsonic_profile_t *profile, subsonic_error_t *error);
+bool subsonic_ping(const subsonic_profile_t *profile, subsonic_error_t *error,
+				   http_watch_fd_fn watch, void *context);
 bool subsonic_list(const subsonic_profile_t *profile, subsonic_list_kind_t kind, const char *id, int offset,
-				   subsonic_list_t *list, subsonic_error_t *error);
+				   subsonic_list_t *list, subsonic_error_t *error, http_watch_fd_fn watch, void *context);
 bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
 					 subsonic_error_t *error, http_watch_fd_fn watch, void *context);
 bool subsonic_scrobble(const subsonic_profile_t *profile, const char *id, long long started_ms,

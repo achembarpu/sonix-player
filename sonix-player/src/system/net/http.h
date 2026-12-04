@@ -74,6 +74,11 @@ const char *http_last_final_url(void);
 // the decoder an empty buffer. But 204 is the right answer to removing a
 // favourite, and the caller must be able to say so without changing behaviour
 // for everyone else.
+// Publishes a borrowed descriptor for shutdown on cancellation. A negative
+// descriptor clears the registration before close. A false result on
+// publication means the caller has already canceled the request.
+typedef bool (*http_watch_fd_fn)(int fd, void *context);
+
 typedef struct {
 	// "GET", "POST", "DELETE". NULL means GET.
 	const char *method;
@@ -112,6 +117,8 @@ typedef struct {
 	// Sensitive form requests must use HTTPS and never follow a redirect.
 	bool direct_https;
 	bool tailnet; // use the private Tailscale transport instead of system DNS and TCP
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
 
 	// Optional durable handoff immediately before sending a nonempty body.
 	// Returning false closes the connection without transmitting the body.

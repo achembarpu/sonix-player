@@ -4,8 +4,11 @@
 #include "subsonic.h"
 
 // Sonix keeps the password only for this process. The outbox survives it.
+#define SUBSONIC_OUTBOX_SUFFIX ".subsonic-listens"
+
 void subsonic_session_init(const char *settings_path);
 void subsonic_session_set(const subsonic_profile_t *profile);
+bool subsonic_session_reset(void);
 bool subsonic_session_get(subsonic_profile_t *profile);
 
 bool subsonic_note_listen(const char *account, const char *id, long long started_ms);
