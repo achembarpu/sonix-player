@@ -97,7 +97,7 @@ tailnet or device.
 | `docker exec sonix-subsonic-verify python3 /src/scripts/tests/check_tailscale.py` | Passed listener isolation, sign-in retry, Wi-Fi restart, disable, identity removal, interrupted removal, shutdown and firmware rollback. |
 | `docker exec sonix-subsonic-verify python3 /src/scripts/tests/check_subsonic.py` | Direct and private transport passed. Includes unavailable daemon, missing route, TLS trust and hostname checks, SNI, redirects, cancellation before the tunnel opens and during a stream, reconnect and one submitted listen. |
 | `docker exec -w /work/sonix-r1 sonix-subsonic-verify make target -j8` and `make check-abi` in the same directory | Built the MIPS32r2 player and launcher. The player has no dependency on glibc symbols later than 2.22. |
-| `sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools` in a temporary packer copy with HiBy R1 stock 2.0, MD5 `c9577de224859fc76272ca340ed6eb82` | Generated the R1 image. The SquashFS uses 1 MiB LZO blocks and takes 47,153,152 of 47,185,920 partition bytes. The packer also rejected a missing stock image, an old daemon protocol and a non-MIPS daemon. |
+| `sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools` in a temporary packer copy with HiBy R1 stock 2.0, MD5 `c9577de224859fc76272ca340ed6eb82` | Generated the R1 image. The SquashFS uses 256 KiB LZO blocks and takes 46,579,712 of 47,185,920 partition bytes. The packer also rejected a missing stock image, an old daemon protocol and a non-MIPS daemon in the previous review. |
 | `qemu-mipsel -cpu 24Kc ./sonix-tailscaled --version` and a disposable two-node control-plane fixture | Reached a synthetic named Service over HTTPS and rejected a missing name. The compact status was 39 bytes with a 14,887-byte full status, the socket was mode 0600, and a corrupt persistent state prevented startup. |
 | Upstream `go test ./tka` and `ipnlocal-review.test -test.run '^TestTKA'` in Linux | Passed. A preliminary macOS run of `TestTKAForceDisable` was unable to initialize its fake network engine because the operation was denied. |
 | `pnpm exec vp test run --project integration .tests/subsonic/sonix-tailnet.tmp.int.test.ts -t 'records one Sonix outbox listen' --testTimeout 90000` in the isolated Aurral v3.1.0 archive | The Sonix outbox used the MIPS daemon and fixture Service to reach Aurral. The database had one row with the original timestamp after two drain attempts. The temporary test was removed. |
@@ -106,14 +106,21 @@ Separately, a 56 MiB Malta VM running Linux 4.9.58 booted the reduced
 Tailscale build in userspace mode without network hardware. Before login
 it used 15,968 KiB resident (14,844 KiB file-backed and 1,124 KiB anonymous).
 Those figures cover daemon startup on a different board and kernel.
-This test covers the daemon and does not include the reviewed image's 1 MiB
-SquashFS blocks. Measure real boot time, RAM pressure during playback, and
+This test covers the daemon independently of booting the firmware image. Measure real boot time, RAM pressure during playback, and
 battery drain on the R1 before using the optional image regularly.
 
 The verified R1 image's SHA-256 is
-`3191afc03c2163f4ff623fdc5365a5e6d70b8c80e5c3a6d5a8ec36ff25c479c6` and its
-OTA build stamp is `041220261655`. The SquashFS MD5 matched its OTA manifest,
-and the hashes of the extracted daemon and player matched the build outputs.
-The image uses the existing R1 kernel. The rootfs has 32 KiB left, so
-recheck its size on every build. The image still needs hardware validation on
-the intended R1 revision.
+`60ce149f7ace2798da39416f45d68930257ca051dbeddd1d0d4c3f0d0b8b6091` and its
+OTA build stamp is `041220261707`. The SquashFS MD5 matched its OTA manifest.
+Comparing the extracted rootfs with the previous image confirmed the 46
+removed paths all belonged to the standalone `ntpd`, the dormant BlueZ OBEX
+daemon and libical libraries, and the BlueZ test suite. The player, daemon,
+kernel, both radio families, and `ntpdate` match the previous image byte
+for byte. A build with only `--strip-debug-tools` retained the 46 paths.
+The Tailscale rootfs now has 592 KiB free, up from 32 KiB.
+
+Disabling Go inlining would save about 1 MiB more, but the 32 MiB HTTPS
+transfer through the isolated Service took 8.9–11.6 seconds with that
+build versus 2.8–3.1 seconds with the current daemon under QEMU user-mode
+MIPS. The firmware keeps the existing daemon build. Actual playback, RAM
+and battery performance still need hardware validation.

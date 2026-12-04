@@ -356,8 +356,11 @@ Build the player as above and build the pinned userspace daemon with Go 1.27.4.
 From the repository root, copy the target player and launcher next to the firmware
 packer, as for a regular R1 image. The HiBy R1 2.0 stock image needs the packer's
 existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
-The Tailscale image uses 1 MiB LZO blocks and has 32 KiB of partition headroom
-with the verified stock image.
+With both flags, the packer also removes the stock NTP daemon, the unused
+Bluetooth OBEX daemon and its calendar libraries, and the BlueZ test scripts.
+Sonix uses `ntpdate` for time sync and BlueZ with BlueALSA for Bluetooth audio.
+The verified image uses 256 KiB LZO blocks and has 592 KiB of root filesystem
+headroom. The packer prints the free bytes for each build.
 
 ```sh
 scripts/tailscale/build-r1.sh

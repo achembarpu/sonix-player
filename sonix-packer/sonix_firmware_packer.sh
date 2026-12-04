@@ -163,10 +163,7 @@ STOCK_UI_DIRS=(usr/resource/litegui usr/resource/layout usr/resource/str usr/res
 #                                PCRE's C++ wrapper, needs libstdc++ and goes
 #                                with it)
 #
-# The debugging tools (strace, btmon, the bt-* and dbus-* tools...), obexd
-# and ntpd, and the R1's AIC8800 Wi-Fi files are unused too, but are kept on
-# purpose -- and so is libical, which obexd links. --strip-debug-tools takes
-# out the debugging tools (STOCK_DEBUG_TOOLS, below).
+# Optional tool cleanup is handled separately by --strip-debug-tools.
 STOCK_UNUSED=(
 	etc/logo1.jpeg etc/logo2.jpeg
 	usr/share/zoneinfo
@@ -246,6 +243,17 @@ STOCK_DEBUG_TOOLS=(
 	usr/sbin/ubiupdatevol
 	'usr/lib/libform.so*' 'usr/lib/libmenu.so*' 'usr/lib/libpanel.so*'
 	'usr/lib/libbsd.so*' 'usr/lib/libpcreposix.so*' 'usr/lib/libiperf.so*'
+)
+
+# Extra space for the trimmed R1 Tailscale image. The Sonix init scripts and
+# player have no references to these daemons. Only obexd uses the libical
+# libraries. The clock uses /usr/bin/ntpdate and audio Bluetooth uses bluetoothd
+# and BlueALSA.
+R1_STOCK_DEBUG_TOOLS=(
+	usr/lib/bluez/test
+	usr/sbin/ntpd
+	usr/libexec/bluetooth/obexd
+	'usr/lib/libical.so*' 'usr/lib/libicalss.so*' 'usr/lib/libicalvcal.so*'
 )
 
 # The working folders always go, whether the run succeeded or not.
@@ -902,7 +910,11 @@ build_one() {
 	# ==========================================================================
 	if [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
 		step "[$MODEL_NAME] removing the debugging tools (--strip-debug-tools)"
-		remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}"
+		if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}" "${R1_STOCK_DEBUG_TOOLS[@]}"
+		else
+			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}"
+		fi
 		say ""
 	fi
 
@@ -964,8 +976,7 @@ build_one() {
 		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
 		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
 		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
-		# The larger LZO block fits the daemon without changing the kernel.
-		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 1M -Xcompression-level 9 -all-root > /dev/null
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
 	else
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
 	fi
@@ -975,6 +986,7 @@ build_one() {
 	say "    rootfs.squashfs: $SIZE bytes, md5 $ORIGINAL_SUM (max $ROOTFS_MAX)"
 	[ "$SIZE" -le "$ROOTFS_MAX" ] ||
 		die "rootfs.squashfs is $SIZE bytes, $((SIZE - ROOTFS_MAX)) more than the $ROOTFS_MAX-byte rootfs partition."
+	say "    rootfs partition headroom is $((ROOTFS_MAX - SIZE)) bytes"
 
 	step "[$MODEL_NAME] updating ota_update.in"
 	if [ -f "$KERNEL_NEW" ]; then
