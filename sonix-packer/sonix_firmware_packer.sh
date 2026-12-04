@@ -243,6 +243,16 @@ STOCK_DEBUG_TOOLS=(
 	'usr/lib/libbsd.so*' 'usr/lib/libpcreposix.so*' 'usr/lib/libiperf.so*'
 )
 
+# R1 stock 2.0 has no callers for bluetoothctl or the factory HCI server.
+# Its only reference to bt-media is a commented line in bt_init. The libnl
+# add-ons and GNU history library have no remaining consumers in this image.
+# Keep the libnl core and generic netlink libraries used by the Wi-Fi tools.
+R1_EXTRA_DEBUG_TOOLS=(
+	usr/bin/bluetoothctl usr/bin/bt-media lib/firmware/aic8800d40_sdio_fw/lbh_server
+	'usr/lib/libnl-nf-3.so*' 'usr/lib/libnl-route-3.so*' 'usr/lib/libnl-xfrm-3.so*'
+	'usr/lib/libnl-idiag-3.so*' 'usr/lib/libhistory.so*'
+)
+
 # The working folders always go, whether the run succeeded or not.
 cleanup() { rm -rf "$WORK_DIR" "$SQUASH_DIR" "$MERGED_SQUASHFS" 2>/dev/null || true; }
 trap cleanup EXIT
@@ -568,8 +578,8 @@ remove_stock_paths() {
 }
 
 # Strip only MIPS ELF executables and shared objects in the staged filesystem.
-# Keep the freshly built player and launcher intact. Kernel modules are
-# relocatable ELF files, and their symbols are needed by the kernel loader.
+# Drop the MIPS .pdr debugger records as well. Keep the freshly built player
+# and launcher intact. Kernel modules need their relocatable symbols.
 strip_rootfs_elf() {
 	local path header count=0
 	while IFS= read -r -d '' path; do
@@ -579,7 +589,7 @@ strip_rootfs_elf() {
 		header="$(od -An -tx1 -N20 "$path" | tr -d '[:space:]')"
 		case "$header" in
 			7f454c460101????????????????????02000800|7f454c460101????????????????????03000800)
-				"$STRIP_ELF" --strip-unneeded --preserve-dates -- "$path" ||
+				"$STRIP_ELF" --strip-unneeded --remove-section=.pdr --preserve-dates -- "$path" ||
 					die "Could not strip ${path#"$SQUASH_DIR/"}. Use GNU strip from the MIPS toolchain."
 				count=$((count + 1))
 				;;
@@ -948,6 +958,10 @@ build_one() {
 	step "[$MODEL_NAME] removing the stock files nothing uses"
 
 	remove_stock_paths "${STOCK_UNUSED[@]}"
+	if [ "$MODEL_DIR" = R1 ] && [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
+		step "[$MODEL_NAME] removing extra R1 diagnostic tools and libraries"
+		remove_stock_paths "${R1_EXTRA_DEBUG_TOOLS[@]}"
+	fi
 	say ""
 
 	# ==========================================================================

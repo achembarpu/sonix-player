@@ -408,10 +408,11 @@ image uses (strace, the Bluetooth test tools, the D-Bus, GLib and ALSA command
 line tools, the flash and UBI maintenance tools and the libraries only they
 link): about 4.5 MB on each model, at the cost of those tools over adb. The
 list, and what is kept and why, is `STOCK_DEBUG_TOOLS` in the script. Off by
-default.
-- `--strip-elf-symbols PATH` removes unused symbols from the staged MIPS
-  executables and shared libraries. Pass the GNU `strip` from the same
-  cross-toolchain used to build Sonix, for example
+default. On the R1 it also removes unused Bluetooth diagnostic programs and
+stock libraries listed in `R1_EXTRA_DEBUG_TOOLS`.
+- `--strip-elf-symbols PATH` removes unused symbols and MIPS `.pdr` debug
+  records from the staged executables and shared libraries. Pass GNU `strip`
+  from the same cross-toolchain used to build Sonix, for example
   `--strip-elf-symbols ../sonix-player/rockbox-toolchain/bin/mipsel-rockbox-linux-gnu-strip`.
 - `--compress-fonts` packs the bundled fonts losslessly and needs Python 3
   when building the image. Rebuild `sonix_player` before using it. The player
