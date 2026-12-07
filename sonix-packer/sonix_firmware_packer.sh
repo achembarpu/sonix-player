@@ -710,7 +710,7 @@ build_one() {
 		warn "$MODEL_DIR/$PLAIN_KEYS is in the clear and was left out; seal it with tools/seal_streamkeys.py"
 	fi
 	if [ ! -f "$SQUASH_DIR/usr/resource/sonix/components/streaming-keys.bin" ]; then
-		warn "no streaming-keys.bin in $MODEL_DIR: Tidal, Qobuz and podcasts will be off"
+		warn "no streaming-keys.bin in $MODEL_DIR: Tidal, Qobuz, podcasts, and Last.fm will be off"
 	fi
 
 	# The stock Wi-Fi/Bluetooth driver goes once bcm_wlbt_power and brcmfmac
@@ -920,6 +920,7 @@ build_one() {
 
 	grep -q "\"$BUILD_STAMP\"" "$JSON" || die "$KEY was not rewritten."
 	say "    $KEY = $BUILD_STAMP"
+	RELEASE_TAG=${RELEASE_TAG:-} sh "$SCRIPT_DIR/../tools/check-release-version.sh" "$JSON"
 	say ""
 
 	# ==========================================================================
