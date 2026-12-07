@@ -292,10 +292,13 @@ def main():
         right_cert, right_key = cert(work, "localhost")
         wrong_cert, wrong_key = cert(work, "wrong.invalid")
         settings = work / "device_config.ini"
-        def run(mode, url, ca=right_cert, user=USER, tailnet=False, card_path=None):
+        def client_command(mode, url, ca=right_cert, user=USER, tailnet=False, card_path=None):
             if card_path is None:
                 card_path = tempfile.mkdtemp(dir=work, prefix="card-")
-            result = subprocess.run([exe, mode, url, ca, settings, card_path, user, str(int(tailnet))],
+            return [exe, mode, url, ca, settings, card_path, user, str(int(tailnet))]
+
+        def run(mode, url, **options):
+            result = subprocess.run(client_command(mode, url, **options),
                                     capture_output=True, timeout=16, check=False)
             logs = result.stdout + result.stderr
             assert PASSWORD.encode() not in logs and b"&t=" not in logs and b"&s=" not in logs, logs
@@ -403,7 +406,7 @@ def main():
         outbox.unlink()
         with serve(right_cert, right_key) as (server, url):
             url += "/kill-in-flight"
-            with subprocess.Popen([exe, "uncertain", url, right_cert, settings, card, USER]) as client:
+            with subprocess.Popen(client_command("uncertain", url)) as client:
                 try:
                     assert server.submitted.wait(timeout=5)
                 finally:
