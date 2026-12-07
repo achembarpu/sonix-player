@@ -1,8 +1,10 @@
 #include "config.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // A player's settings are a handful of short strings, so a fixed table keeps
@@ -87,19 +89,27 @@ static config_entry_t *find(config_store_t *store, const char *section, const ch
 	return NULL;
 }
 
-bool config_store_init(config_store_t *store, const char *path) {
-	store->count = 0;
-	store->dirty = false;
-	store->path[0] = '\0';
-
-	if (!path || !path[0]) {
-		return false;
+static bool startup_key(const char *section, const char *key) {
+	static const struct {
+		const char *section, *key;
+	} keys[] = {
+		{"ui", "language"},
+		{"system", "devoptions_unlocked"}, {"system", "adb"},
+		{"clock", "configured"}, {"clock", "automatic"}, {"clock", "zone"}, {"clock", "zone_rule"},
+		{"clock", "utc_offset_minutes"}, {"clock", "dst"}, {"clock", "last_seen"},
+	};
+	for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
+		if (strcmp(section, keys[i].section) == 0 && strcmp(key, keys[i].key) == 0) {
+			return true;
+		}
 	}
-	snprintf(store->path, sizeof(store->path), "%s", path);
+	return false;
+}
 
-	FILE *f = fopen(store->path, "r");
+static bool config_load(config_store_t *store, const char *path, bool startup_only) {
+	FILE *f = fopen(path, "r");
 	if (!f) {
-		printf("%s: %s not there yet, starting from defaults\n", store->name, store->path);
+		printf("%s: %s unavailable: %s\n", store->name, path, strerror(errno));
 		return false;
 	}
 
@@ -128,17 +138,58 @@ bool config_store_init(config_store_t *store, const char *path) {
 		}
 
 		*equals = '\0';
-		config_store_set(store, section, trim(text), trim(equals + 1));
+		char *key = trim(text);
+		if (!startup_only || startup_key(section, key)) {
+			config_store_set(store, section, key, trim(equals + 1));
+		}
 	}
 
+	bool loaded = !ferror(f);
 	fclose(f);
-	store->dirty = false; // what was just read is by definition already on disk
+	if (loaded) {
+		printf("%s: loaded %d settings from %s\n", store->name, store->count, path);
+	}
+	return loaded;
+}
 
-	printf("%s: loaded %d settings from %s\n", store->name, store->count, store->path);
-	return true;
+bool config_store_init(config_store_t *store, const char *path) {
+	store->count = 0;
+	store->dirty = false;
+	store->path[0] = '\0';
+
+	if (!path || !path[0]) {
+		return false;
+	}
+	snprintf(store->path, sizeof(store->path), "%s", path);
+	bool loaded = config_load(store, store->path, false);
+	if (!loaded) {
+		store->count = 0;
+	}
+	store->dirty = false;
+	return loaded;
 }
 
 bool config_init(const char *path) { return config_store_init(&g_main, path); }
+
+bool config_init_device(const char *persistent, const char *profile) {
+	bool regular = !profile || !*profile || strcmp(profile, persistent) == 0;
+	const char *path = regular ? persistent : profile;
+	struct stat st;
+	bool missing = lstat(path, &st) < 0 && errno == ENOENT;
+	if (config_init(path) || !missing) {
+		return false;
+	}
+	if (regular) {
+		return true;
+	}
+	if (config_load(&g_main, persistent, true)) {
+		config_save();
+	} else {
+		g_main.count = 0;
+		g_main.dirty = false;
+	}
+	return false;
+}
 
 const char *config_store_get(config_store_t *store, const char *section, const char *key, const char *fallback) {
 	config_entry_t *entry = find(store, section, key);
@@ -286,10 +337,8 @@ bool config_store_save(config_store_t *store) {
 		}
 	}
 
-	bool ok = (fflush(f) == 0);
-	fclose(f);
-
-	if (!ok || rename(temp, store->path) != 0) {
+	bool ok = !ferror(f);
+	if (fclose(f) != 0 || !ok || rename(temp, store->path) != 0) {
 		unlink(temp);
 		fprintf(stderr, "%s: could not replace %s\n", store->name, store->path);
 		return false;

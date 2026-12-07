@@ -1889,14 +1889,11 @@ int main(int argc, char **argv) {
 	// always present: the rootfs is read-only and the card may be missing.
 	// SONIX_CONFIG points it somewhere else for the host build and for testing.
 	const char *config_file = getenv("SONIX_CONFIG");
-#ifndef HOST_BUILD
-	if (!config_file) {
-		config_file = "/usr/data/device_config.ini";
-	}
-	struct stat config_st;
-	bool first_start = stat(config_file, &config_st) != 0;
-#endif
+#ifdef HOST_BUILD
 	config_init(config_file);
+#else
+	bool first_start = config_init_device("/usr/data/device_config.ini", config_file);
+#endif
 	subsonic_session_init(config_path());
 	subsonic_play_init();
 

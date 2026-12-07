@@ -275,6 +275,14 @@ With the switch on, every boot mounts the card, copies that file to
 `sonix_launch` instead of the firmware binary. A patched build stays in place
 across reboots, and a completely custom one can be tried without flashing.
 
+Firmware updates and ordinary microSD dev boots use the existing settings in
+`/usr/data/device_config.ini` on the separate userdata partition. If a test
+launcher sets `SONIX_CONFIG` to a new file, Sonix seeds it with the saved
+language, clock setup, Developer options, and USB debugging choice. Test
+settings are then saved to that file. Create an empty profile beforehand if
+the test needs first-time setup. A factory reset clears the saved setup and
+USB debugging choice.
+
 #### To enable it:
 Unlock Developer options first (in About, tap **Build number** five times).
 Then switch on **Run dev build from microSD** in Settings > Developer options.
