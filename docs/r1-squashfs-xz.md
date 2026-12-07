@@ -39,8 +39,7 @@ docker run --platform linux/amd64 --rm -e LOCALVERSION= \
 Inspect `out/config-r1-xz` and `out/report-r1-xz.txt` in the kernel kit. Both
 SquashFS decoders must be built in. Check that the open modules used by Sonix
 have kernel release `4.4.94-sonix` and that the report finds their imported
-symbols. The R1 stock AIC modules use release `4.4.94+`. Support for the AIC
-board requires a separate radio integration and hardware test.
+symbols.
 
 ## Build and verify the experimental OTA
 
@@ -56,8 +55,8 @@ Ordinary builds continue to use LZO.
 ```
 
 Check both images against the OTA manifest and verify the packaged filesystem
-with `unsquashfs`. Hardware validation starts with recovery and a known-good
-R1 OTA ready on a separate card. On the first test use an R1 revision that
-already runs the normal Sonix image. Check boot, display and touch, SD access,
-audio playback, Wi-Fi and Bluetooth, then compare boot time and available RAM
-with the LZO image. Test rollback through recovery before relying on the build.
+with `unsquashfs`. Hardware validation targets the fork owner's Broadcom
+BCM43430 R1 (SDIO ID `02d0:a9a6`). Start with recovery and a known-good R1 OTA
+ready on a separate card. Check boot, display and touch, SD access, audio
+playback, Wi-Fi and Bluetooth, then compare boot time and available RAM with
+the LZO image. Test rollback through recovery before relying on the build.
