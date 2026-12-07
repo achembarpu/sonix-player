@@ -2680,7 +2680,12 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 				continue;
 			}
 			if (list_uses_sortkey(kind)) {
-				snprintf(sql, size, "SELECT %s FROM %s WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\' ORDER BY sortkey",
+				// A contains search must fold every name. Walking the sort
+				// index first visits the table out of order for every row.
+				// Scan the table in order and sort just the matches.
+				snprintf(sql, size,
+						 "SELECT %s FROM %s NOT INDEXED WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\'"
+						 " ORDER BY sortkey, rowid",
 						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].column);
 			} else {
 				snprintf(sql, size,
