@@ -30,6 +30,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/localapi/v0/sonix-status-v2"
+        fail_once = state / "fail-status-once"
+        if fail_once.exists():
+            fail_once.unlink()
+            self.send_error(503)
+            return
         if (state / "hold-status").exists():
             (state / "status-held").touch()
             until = time.monotonic() + 10
@@ -55,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
             reply = 204
         else:
             assert self.path == "/localapi/v0/login-interactive"
+            with (state / "login-attempts").open("a") as attempts:
+                attempts.write("1")
             login_pending = (state / "allow-login").exists()
             reply = 204 if login_pending else 503
         self.send_response(reply)

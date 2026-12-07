@@ -107,9 +107,14 @@ int main(int argc, char **argv) {
 	tailscale_sign_in();
 	wait_for(TAILSCALE_SIGN_IN_FAILED, false);
 	touch(FIXTURE_STATE "/allow-login");
+	// Fail the status request servicing this press. Enrollment must
+	// continue on the next usable poll without another button press.
+	touch(FIXTURE_STATE "/fail-status-once");
 	tailscale_sign_in();
 	tailscale_status_t sign_in = wait_for(TAILSCALE_SIGN_IN, true);
 	assert(strcmp(sign_in.auth_url, "https://login.tailscale.com/a/fixture-only") == 0);
+	struct stat attempts;
+	assert(stat(FIXTURE_STATE "/login-attempts", &attempts) == 0 && attempts.st_size == 2);
 	touch(FIXTURE_STATE "/approved");
 	wait_for(TAILSCALE_CONNECTED, false);
 

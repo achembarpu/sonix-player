@@ -535,11 +535,13 @@ static void *daemon_worker(void *unused) {
 				starting = 0;
 				struct timespec now;
 				clock_gettime(CLOCK_MONOTONIC, &now);
-				if (sign_in && current_revision(started_at)) {
+				if (sign_in && next.state == TAILSCALE_SIGN_IN && !next.auth_url[0] &&
+					current_revision(started_at)) {
 					bool started = post("start", "{\"UpdatePrefs\":{\"WantRunning\":true,\"ShieldsUp\":true}}") && current_revision(started_at) && post("login-interactive", "");
 					login_deadline = started ? now.tv_sec + 30 : 0;
 					login_failed = !started;
 				}
+				sign_in = false;
 				if (next.state == TAILSCALE_CONNECTED || next.state == TAILSCALE_APPROVAL || next.auth_url[0]) {
 					login_deadline = 0;
 					login_failed = false;
@@ -575,7 +577,14 @@ static void *daemon_worker(void *unused) {
 		if (shutting_down && pid < 0 && !forget_requested) {
 			break;
 		}
-		if (!stopping && revision == started_at && !login && !forget_requested && !shutting_down) {
+		bool new_request = login;
+		// If Wi-Fi or the status socket was briefly unavailable, a single
+		// sign-in press still belongs to this enabled session. Give LocalAPI
+		// time to recover before trying again.
+		if (sign_in && run && revision == started_at && !shutting_down) {
+			login = true;
+		}
+		if (!stopping && revision == started_at && !new_request && !forget_requested && !shutting_down) {
 			if (!enabled && pid < 0) {
 				pthread_cond_wait(&changed, &lock);
 			} else {
