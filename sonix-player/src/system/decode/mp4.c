@@ -18,7 +18,7 @@
 #define SIZE_WINDOW 1024   // sample sizes cached at a time
 #define MAX_SMALL_BOX (4 * 1024 * 1024)
 #define MAX_DEPTH 12
-#define MAX_FREEFORM 8
+#define MAX_FREEFORM 64
 
 struct chunk_run {
 	uint32_t first_chunk; // 1-based, as the file writes it
@@ -115,9 +115,10 @@ struct mp4_file {
 	uint32_t cover_size;
 	bool cover_png;
 
-	// The iTunes freeform tags worth keeping. Only a handful are ever wanted,
-	// and holding every "----" atom a file might carry would mean an allocator
-	// for something nobody reads.
+	// The iTunes freeform tags worth keeping. Sized to hold everything a
+	// realistically tagged file carries (MusicBrainz/Picard routinely writes
+	// well over a dozen, including the ReplayGain atoms). Fixed-size and
+	// statically embedded, so no allocator.
 	struct {
 		char name[40];
 		char value[40];
