@@ -144,20 +144,16 @@ static void api_error(subsonic_error_t *error) {
 }
 
 static bool response_status_is(const json_doc_t *doc, int root, const char *status) {
-	int value = json_get(doc, root, "status");
-	if (value < 0 || doc->toks[value].type != JSON_STRING) {
-		return false;
-	}
-	const json_tok_t *token = &doc->toks[value];
-	size_t length = (size_t)(token->end - token->start);
-	return length == strlen(status) && memcmp(doc->text + token->start, status, length) == 0;
+	char actual[sizeof("failed")];
+	return json_str_exact(doc, json_get_unique(doc, root, "status"), actual, sizeof(actual)) &&
+		strcmp(actual, status) == 0;
 }
 
 static bool response_failed(const json_doc_t *doc, int root, subsonic_error_t *error) {
 	if (!response_status_is(doc, root, "failed")) {
 		return false;
 	}
-	int value = json_get(doc, json_get(doc, root, "error"), "code");
+	int value = json_get_unique(doc, json_get_unique(doc, root, "error"), "code");
 	if (value >= 0 && doc->toks[value].type == JSON_NUMBER) {
 		const json_tok_t *token = &doc->toks[value];
 		const char *digits = doc->text + token->start;
@@ -206,7 +202,7 @@ static int request(const subsonic_profile_t *profile, const char *method, const 
 		return -1;
 	}
 	if (strlen(*body) == len && json_parse(*body, doc)) {
-		int root = json_get(doc, json_root(doc), "subsonic-response");
+		int root = json_get_unique(doc, json_root(doc), "subsonic-response");
 		if (response_status_is(doc, root, "ok")) {
 			return root;
 		}
@@ -375,7 +371,7 @@ static void stream_error_body(http_stream_t *stream, subsonic_error_t *error) {
 	body[used] = '\0';
 	json_doc_t doc = {0};
 	if (strlen(body) == (size_t)used && json_parse(body, &doc)) {
-		response_failed(&doc, json_get(&doc, json_root(&doc), "subsonic-response"), error);
+		response_failed(&doc, json_get_unique(&doc, json_root(&doc), "subsonic-response"), error);
 		json_free(&doc);
 	}
 }

@@ -67,6 +67,8 @@ int json_root(const json_doc_t *doc);
 // these services use plain ASCII keys where raw text would do, but a key
 // carrying a backslash must not slip through unnoticed.
 int json_get(const json_doc_t *doc, int obj, const char *key);
+// Like json_get, but treats duplicate keys as a missing value.
+int json_get_unique(const json_doc_t *doc, int obj, const char *key);
 
 // Element `index` of array `arr`, or -1.
 int json_at(const json_doc_t *doc, int arr, int index);

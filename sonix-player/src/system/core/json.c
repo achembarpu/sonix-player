@@ -273,18 +273,19 @@ static bool key_equals(const json_doc_t *doc, int tok, const char *key) {
 		return (int)strlen(key) == len && memcmp(doc->text + t->start, key, (size_t)len) == 0;
 	}
 	char buf[256];
-	if (!json_str(doc, tok, buf, sizeof(buf))) {
+	if (!json_str_exact(doc, tok, buf, sizeof(buf))) {
 		return false;
 	}
 	return strcmp(buf, key) == 0;
 }
 
-int json_get(const json_doc_t *doc, int obj, const char *key) {
+static int get_key(const json_doc_t *doc, int obj, const char *key, bool unique) {
 	if (!valid(doc, obj) || !key || doc->toks[obj].type != JSON_OBJECT) {
 		return -1;
 	}
 
 	int obj_end = doc->toks[obj].end;
+	int value = -1;
 	for (int i = obj + 1; i < doc->count && doc->toks[i].start < obj_end; i++) {
 		// The object's direct children are its keys; a key's value has the key
 		// as its parent.
@@ -292,16 +293,21 @@ int json_get(const json_doc_t *doc, int obj, const char *key) {
 			continue;
 		}
 		if (doc->toks[i].type == JSON_STRING && key_equals(doc, i, key)) {
-			for (int v = i + 1; v < doc->count; v++) {
-				if (doc->toks[v].parent == i) {
-					return v;
-				}
+			if (value >= 0 || i + 1 >= doc->count || doc->toks[i + 1].parent != i) {
+				return -1;
 			}
-			return -1;
+			value = i + 1;
+			if (!unique) {
+				break;
+			}
 		}
 	}
-	return -1;
+	return value;
 }
+
+int json_get(const json_doc_t *doc, int obj, const char *key) { return get_key(doc, obj, key, false); }
+
+int json_get_unique(const json_doc_t *doc, int obj, const char *key) { return get_key(doc, obj, key, true); }
 
 int json_at(const json_doc_t *doc, int arr, int index) {
 	if (!valid(doc, arr) || index < 0 || doc->toks[arr].type != JSON_ARRAY) {
