@@ -103,7 +103,11 @@ class Fixture(BaseHTTPRequestHandler):
                 self.send(b"a" * 600_000, "audio/flac", length=1_000_000)
                 assert self.server.release_slow.wait(timeout=10)
             elif form["id"] == "shared-song:short":
-                self.send(b"ab", "audio/flac", length=80)
+                self.server.short_attempts += 1
+                if self.server.short_attempts == 1:
+                    self.send(b"ab", "audio/flac", length=80)
+                else:
+                    self.send(b"music", "audio/flac")
             else:
                 assert form["id"] == SONG
                 self.server.release_slow.set()
@@ -142,6 +146,19 @@ class Fixture(BaseHTTPRequestHandler):
             if self.path.startswith("/fake-ok/"):
                 self.send(b'{"subsonic-response":{"status":"ok\\u0000failed"}}')
                 return
+            if self.path.startswith("/conflicting-code/"):
+                self.send(b'{"subsonic-response":{"status":"failed","error":{"code":50,"\\u0063ode":0}}}')
+                return
+            if self.path.startswith("/conflicting-status/"):
+                self.send(b'{"subsonic-response":{"status":"ok","status":"failed"}}')
+                return
+            if self.path.startswith("/conflicting-envelope/"):
+                self.send(b'{"subsonic-response":{"status":"ok"},"subsonic-response":{"status":"failed"}}')
+                return
+            if self.path.startswith("/kill-in-flight/"):
+                self.server.submitted.set()
+                assert self.server.release_slow.wait(timeout=10)
+                return
             if self.path.startswith("/ambiguous/"):
                 return  # The server may have inserted the event before the reply was lost.
             if self.path.startswith("/retry/") and len(self.server.submissions) == 1:
@@ -158,6 +175,8 @@ def serve(cert, key, port=0):
     server.state_lock = threading.Lock()
     server.salts = set()
     server.submissions = []
+    server.short_attempts = 0
+    server.submitted = threading.Event()
     server.release_slow = threading.Event()
     server.waiting_for_headers = threading.Event()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -373,12 +392,25 @@ def main():
             run("uncertain", url + "/ambiguous")
             run("uncertain-restart", url + "/ambiguous")
             assert server.submissions == [SONG]
-        for prefix in ("short-length", "unfinished-chunked", "fake-ok", "invalid-trailer", "invalid-status"):
+        for prefix in ("short-length", "unfinished-chunked", "fake-ok", "invalid-trailer", "invalid-status",
+                       "conflicting-code", "conflicting-status", "conflicting-envelope"):
             outbox.unlink()
             with serve(right_cert, right_key) as (server, url):
                 run("uncertain", f"{url}/{prefix}")
                 run("uncertain-restart", f"{url}/{prefix}")
                 assert server.submissions == [SONG]
+
+        outbox.unlink()
+        with serve(right_cert, right_key) as (server, url):
+            url += "/kill-in-flight"
+            with subprocess.Popen([exe, "uncertain", url, right_cert, settings, card, USER]) as client:
+                try:
+                    assert server.submitted.wait(timeout=5)
+                finally:
+                    client.kill()
+                    server.release_slow.set()
+            run("uncertain-restart", url)
+            assert server.submissions == [SONG]
 
         outbox.unlink()
         with serve(right_cert, right_key) as (server, url):

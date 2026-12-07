@@ -77,7 +77,7 @@ void device_state_play_list(const char *const *list, int count, int start) {
 }
 
 void device_state_resume_prepared(const char *path, double position) {
-	assert(strcmp(path, paths[1]) == 0 && position == 8.5);
+	assert(strcmp(path, paths[resumed + 1]) == 0 && position == 8.5);
 	assert(subsonic_play_prepare(path, position));
 	resumed++;
 }
@@ -132,6 +132,13 @@ static void browse(const subsonic_profile_t *profile) {
 	failed.call(failed.arg);
 	assert(resumed == 1 && subsonic_play_failed(paths[2]));
 	assert(strcmp(notice, "subsonic_stream_interrupted") == 0);
+
+	// Retrying the same selection after reconnect must discard the partial
+	// file and deliver the requested seek position to the decoder.
+	assert(!subsonic_play_prepare(paths[2], 8.5));
+	ready = take_post();
+	ready.call(ready.arg);
+	assert(resumed == 2 && !subsonic_play_failed(paths[2]));
 	free(list.items);
 }
 
