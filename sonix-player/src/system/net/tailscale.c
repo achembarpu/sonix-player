@@ -537,12 +537,13 @@ static void *daemon_worker(void *unused) {
 				clock_gettime(CLOCK_MONOTONIC, &now);
 				if (sign_in && next.state == TAILSCALE_SIGN_IN && !next.auth_url[0] &&
 					current_revision(started_at)) {
+					sign_in = false;
 					bool started = post("start", "{\"UpdatePrefs\":{\"WantRunning\":true,\"ShieldsUp\":true}}") && current_revision(started_at) && post("login-interactive", "");
 					login_deadline = started ? now.tv_sec + 30 : 0;
 					login_failed = !started;
 				}
-				sign_in = false;
 				if (next.state == TAILSCALE_CONNECTED || next.state == TAILSCALE_APPROVAL || next.auth_url[0]) {
+					sign_in = false;
 					login_deadline = 0;
 					login_failed = false;
 				} else if (login_deadline) {

@@ -33,6 +33,7 @@ class Handler(BaseHTTPRequestHandler):
         fail_once = state / "fail-status-once"
         if fail_once.exists():
             fail_once.unlink()
+            (state / "starting-once").touch()
             self.send_error(503)
             return
         if (state / "hold-status").exists():
@@ -41,9 +42,12 @@ class Handler(BaseHTTPRequestHandler):
             while (state / "hold-status").exists() and time.monotonic() < until:
                 time.sleep(0.01)
         authorized = (state / "approved").exists()
+        starting_once = state / "starting-once"
+        starting = starting_once.exists()
+        starting_once.unlink(missing_ok=True)
         # The URL may arrive while the backend still reports Starting.
         body = json.dumps({
-            "BackendState": "Running" if authorized else "Starting" if login_pending else "NeedsLogin",
+            "BackendState": "Running" if authorized else "Starting" if login_pending or starting else "NeedsLogin",
             "AuthURL": "https://login.tailscale.com/a/fixture-only" if login_pending and not authorized else "",
         }).encode()
         self.send_response(200)
