@@ -26,6 +26,8 @@
 #define SQLITE_OMIT_SHARED_CACHE 1
 #define SQLITE_OMIT_COMPLETE 1
 #define SQLITE_OMIT_TCL_VARIABLE 1
+// Sonix stores relational data in SQLite and handles service JSON separately.
+#define SQLITE_OMIT_JSON 1
 // Memory statistics stay on deliberately, even though disabling them would
 // save an increment per malloc. SQLite only enforces the soft limit library.c
 // sets with sqlite3_soft_heap_limit64() when memstatus is enabled; without it
