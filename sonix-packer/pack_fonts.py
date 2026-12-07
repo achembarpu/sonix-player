@@ -26,7 +26,7 @@ def pack_font(path):
     pages = []
     for pos in range(0, len(original), PAGE_SIZE):
         page = original[pos : pos + PAGE_SIZE]
-        zopfli = zopfli_zlib.compress(page, numiterations=3)
+        zopfli = zopfli_zlib.compress(page, numiterations=15)
         pages.append(min((page, zlib.compress(page, 9), zopfli), key=len))
 
     offsets = [len(MAGIC) + 4 + 4 * (len(pages) + 1)]
