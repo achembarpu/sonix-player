@@ -24,6 +24,11 @@
 // passed to the getters are used and the file appears on the first save.
 bool config_init(const char *path);
 
+// On device, seed a new test profile with language, clock and developer
+// settings from the persistent configuration. Returns true only when the
+// regular configuration is absent and first-install cleanup may be needed.
+bool config_init_device(const char *persistent, const char *profile);
+
 const char *config_get(const char *section, const char *key, const char *fallback);
 long config_get_int(const char *section, const char *key, long fallback);
 bool config_get_bool(const char *section, const char *key, bool fallback);
