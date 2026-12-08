@@ -39,7 +39,7 @@ card are available, and stops it for USB card export and suspend.
    ```
 
 4. Open **Wireless → Syncthing** and turn on **Use Syncthing**. For a NAS
-   tailnet address, turn on **Connect over Tailscale** and connect under
+   tailnet address, turn on **Use Tailscale for sync** and connect under
    **Wireless → Tailscale**. This mode uses the loopback SOCKS5 listener with
    TCP over the tailnet and disables direct fallback. In LAN mode, the
    receiver dials the configured NAS directly.
