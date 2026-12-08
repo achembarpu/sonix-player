@@ -402,6 +402,8 @@ def main():
             run("queue", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port):
                 run("browse", url, ca=service_cert, tailnet=True)
+                run("proxy-track", url + "/proxy-track", ca=service_cert, tailnet=True)
+                run("proxy-track-short", url + "/proxy-track-short", ca=service_cert, tailnet=True)
                 run("http", url + "/network-fixture", ca=service_cert, tailnet=True)
                 run("cancel-before-headers", url + "/slow-headers", ca=service_cert, tailnet=True)
                 run("redirect", url + "/redirect", ca=service_cert, tailnet=True)
@@ -414,7 +416,7 @@ def main():
             port = server.server_port
             with tailnet_bridge(control, hostname, port):
                 run("tls-fail", f"https://{hostname}:{port}", ca=wrong_cert, tailnet=True)
-        print("PASS tailnet-only routing, TLS and SNI, redirects, dial and stream cancellation, single listen after reconnect")
+        print("PASS tailnet-only routing, TLS and SNI, chunked audio, redirects, cancellation, single listen after reconnect")
         Path(str(settings) + ".subsonic-listens").unlink(missing_ok=True)
 
         with socket.socket() as offline:
