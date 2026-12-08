@@ -33,6 +33,11 @@ class Handler(BaseHTTPRequestHandler):
         assert self.path == "/localapi/v0/sonix-status-v2"
         with (state / "status-polls").open("a") as polls:
             polls.write("1")
+        if (state / "status-unavailable").exists():
+            with (state / "status-errors").open("a") as errors:
+                errors.write("1")
+            self.send_error(503)
+            return
         fail_once = state / "fail-status-once"
         if fail_once.exists():
             fail_once.unlink()
@@ -146,10 +151,11 @@ def main():
                 (state / "forget-pending").touch()
             if mode == "rollback":
                 daemon.unlink()
-            result = subprocess.run([exe, mode, work / f"settings-{mode}.ini"], timeout=25)
+            result = subprocess.run([exe, mode, work / f"settings-{mode}.ini"], timeout=40)
             if result.returncode:
                 raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
-        print("PASS listener isolation, enrollment retry, rapid toggle, Wi-Fi wake and cancellable tunnel retry, "
+        print("PASS listener isolation, enrollment retry, rapid toggle, Wi-Fi wake, cancellable tunnel retry, "
+              "status-poll failure without replacing an established daemon, "
               "transfer rollback and card release, identity removal with a settings write failure, "
               "interrupted removal, shutdown and rollback")
 

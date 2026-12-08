@@ -265,6 +265,24 @@ int main(int argc, char **argv) {
 	pid_t second = daemon_pid();
 	assert(second != first);
 
+	// A busy daemon can still open tunnels when the status endpoint fails.
+	touch(FIXTURE_STATE "/status-unavailable");
+	touch(FIXTURE_STATE "/dial-ready");
+	tailscale_watch_status(true);
+	wait_for(TAILSCALE_STARTING, false);
+	const struct timespec status_delay = {.tv_nsec = 50000000};
+	struct stat misses = {0};
+	for (int i = 0; i < 250 && misses.st_size < 9; i++) {
+		nanosleep(&status_delay, NULL);
+		stat(FIXTURE_STATE "/status-errors", &misses);
+	}
+	assert(misses.st_size >= 9 && daemon_pid() == second);
+	tunnel = tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL);
+	assert(tunnel >= 0 && close(tunnel) == 0);
+	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);
+	assert(unlink(FIXTURE_STATE "/status-unavailable") == 0);
+	wait_for(TAILSCALE_CONNECTED, false);
+
 	assert(tailscale_set_enabled(false));
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL) < 0);
 	assert(strcmp(error, "tailscale_unavailable") == 0);

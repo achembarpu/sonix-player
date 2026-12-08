@@ -627,7 +627,7 @@ static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
 	unsigned retry = 0, starting = 0, share_retry = 0;
-	bool shared = false;
+	bool shared = false, served = false;
 	time_t login_deadline = 0;
 	bool login_failed = false;
 	pthread_mutex_lock(&lock);
@@ -664,8 +664,12 @@ static void *daemon_worker(void *unused) {
 			login_deadline = 0;
 			login_failed = false;
 		} else if (pid > 0) {
-			pid_t child = waitpid(pid, NULL, WNOHANG);
+			int exit_status;
+			pid_t child = waitpid(pid, &exit_status, WNOHANG);
 			if (child == pid || (child < 0 && errno == ECHILD)) {
+				if (child == pid) {
+					fprintf(stderr, "tailscale: daemon exited (status %d)\n", exit_status);
+				}
 				pid = -1;
 				retry = 5;
 				login_deadline = 0;
@@ -678,6 +682,7 @@ static void *daemon_worker(void *unused) {
 			if (radio_on && pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
 				starting = 0;
+				served = false;
 				if (pid < 0) {
 					retry = 5;
 				}
@@ -689,6 +694,7 @@ static void *daemon_worker(void *unused) {
 				starting = 0;
 			} else if (pid > 0 && read_status(&next)) {
 				starting = 0;
+				served |= next.state == TAILSCALE_CONNECTED;
 				struct timespec now;
 				clock_gettime(CLOCK_MONOTONIC, &now);
 				if (sign_in && next.state == TAILSCALE_SIGN_IN && !next.auth_url[0] &&
@@ -713,7 +719,11 @@ static void *daemon_worker(void *unused) {
 				if (login_failed) {
 					next.state = TAILSCALE_SIGN_IN_FAILED;
 				}
-			} else if (pid > 0 && ++starting >= 8) {
+			// A status request can time out while the daemon is serving
+			// a tunnel. Restart only during startup or after losing the
+			// socket. Process exits are handled separately above.
+			} else if (pid > 0 && (!served || access(TAILSCALE_SOCKET, F_OK) != 0) && ++starting >= 8) {
+				fprintf(stderr, "tailscale: restarting after local status stayed unavailable\n");
 				stop_daemon(pid);
 				pid = -1;
 				retry = 5;
