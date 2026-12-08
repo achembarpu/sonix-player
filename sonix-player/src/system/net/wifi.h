@@ -89,6 +89,8 @@ bool wifi_available(void);
 
 // The switch, as the user left it. Persisted under [wireless] wifi.
 bool wifi_get_enabled(void);
+// True while the radio is on or temporarily parked by the standby timer.
+bool wifi_get_enabled_or_parked(void);
 void wifi_set_enabled(bool on);
 
 // The same switch without recording it as the user's choice: for the idle park,

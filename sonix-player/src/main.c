@@ -2084,6 +2084,11 @@ int main(int argc, char **argv) {
 	logging_report_previous_run();
 #endif
 
+	// Associate Wi-Fi and load the saved Tailscale identity while the
+	// library and the rest of the interface initialize.
+	wifi_init();
+	tailscale_init();
+
 	// The panel: the model, not the framebuffer. See panel_size().
 	int panel_w = 0, panel_h = 0;
 #ifndef HOST_BUILD
@@ -2219,13 +2224,6 @@ int main(int argc, char **argv) {
 	library_forget_under(tidalcache_dir());
 
 
-	// The radios, before the interface: both read their switch out of the
-	// config here, and the Wireless pages are built from those switches, so a
-	// Wi-Fi left on is drawn as on from the first frame. Each starts a worker
-	// and returns at once; if a switch was on, the bring-up happens on that
-	// worker while the interface carries on drawing.
-	wifi_init();
-	tailscale_init();
 	// Before the radio, so a bring-up that fails is in the Bluetooth log from
 	// its first line.
 	btlog_init();

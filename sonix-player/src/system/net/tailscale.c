@@ -63,7 +63,8 @@ static char transfer_url[320];
 // A connected daemon handles its own traffic. Poll more frequently during
 // enrollment or while the Settings page is open.
 #define TAILSCALE_IDLE_POLL_SECS 10
-#define TAILSCALE_RECONNECT_MS 15000
+#define TAILSCALE_RECONNECT_MS 20000
+#define TAILSCALE_RECONNECT_LIMIT_MS 30000
 #define TAILSCALE_RECONNECT_POLL_MS 200
 static tailscale_status_t status;
 
@@ -219,8 +220,10 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 	pthread_mutex_lock(&lock);
 	bool allowed = enabled && !forget_pending && !stop_requested && !shutting_down;
 	unsigned started_at = revision;
-	int64_t retry_deadline = has_identity && reconnect_until > monotonic_ms() ? reconnect_until : 0;
+	int64_t now = monotonic_ms();
+	int64_t retry_deadline = has_identity && reconnect_until > now ? reconnect_until : 0;
 	pthread_mutex_unlock(&lock);
+	int64_t retry_limit = now + TAILSCALE_RECONNECT_LIMIT_MS;
 	if (!allowed) {
 		*error = "tailscale_unavailable";
 		return -1;
@@ -245,8 +248,11 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		int fd = local_request(request, timeout, deadline, &code, watch, context);
 		pthread_mutex_lock(&lock);
 		bool unchanged = revision == started_at && !stop_requested && !shutting_down;
-		if (!retry_deadline && has_identity) {
-			retry_deadline = reconnect_until;
+		// Address acquisition can follow radio wake by several seconds.
+		// Give the daemon a chance to reconnect after that notification too.
+		retry_deadline = has_identity ? reconnect_until : 0;
+		if (retry_deadline > retry_limit) {
+			retry_deadline = retry_limit;
 		}
 		pthread_mutex_unlock(&lock);
 		if (fd >= 0 && code == 101 && unchanged) {
@@ -631,15 +637,19 @@ static void *daemon_worker(void *unused) {
 		bool remove_identity = forget_requested;
 		bool share_requested = transfer_wanted;
 		bool sign_in = login;
+		bool enrolled = has_identity;
 		unsigned started_at = revision;
 		unsigned woke_at = wake_serial;
 		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
 
-		// Load the daemon and saved identity while Wi-Fi reassociates. A
-		// missing address with the radio still on need not restart it.
-		bool wanted = run && !stopping && wifi_get_enabled();
-		bool wifi_ready = wanted && wifi_interface_address(NULL, 0);
+		// Hold an enrolled daemon through standby so it can reuse its map
+		// and sessions when the radio returns. A manual Wi-Fi disable
+		// still stops it, and standby never starts a new process.
+		bool wifi_wanted = run && !stopping && wifi_get_enabled_or_parked();
+		bool radio_on = wifi_wanted && wifi_get_enabled();
+		bool wanted = radio_on || (wifi_wanted && enrolled && pid > 0);
+		bool wifi_ready = radio_on && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (stopping && run) {
 			next.state = TAILSCALE_STARTING;
@@ -665,7 +675,7 @@ static void *daemon_worker(void *unused) {
 
 		if (wanted) {
 			next.state = wifi_ready ? TAILSCALE_STARTING : TAILSCALE_WAIT_WIFI;
-			if (pid < 0 && retry == 0 && current_revision(started_at)) {
+			if (radio_on && pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
 				starting = 0;
 				if (pid < 0) {
@@ -773,7 +783,7 @@ static void *daemon_worker(void *unused) {
 		}
 		if (!stopping && revision == started_at && wake_serial == woke_at && !new_request &&
 			!forget_requested && !shutting_down) {
-			if (!enabled && pid < 0) {
+			if ((!enabled && pid < 0) || (wifi_wanted && !radio_on)) {
 				pthread_cond_wait(&changed, &lock);
 			} else {
 				struct timespec deadline;
@@ -812,6 +822,7 @@ static bool start_worker(void) {
 }
 
 void tailscale_init(void) {
+	bool wifi_on = wifi_get_enabled();
 	pthread_mutex_lock(&lock);
 	enabled = config_get_bool("tailscale", "enabled", config_get_bool("subsonic", "tailscale", false));
 	has_identity = saved_identity();
@@ -822,6 +833,7 @@ void tailscale_init(void) {
 		forget_pending = forget_requested = true;
 		status.state = start_worker() ? TAILSCALE_FORGETTING : TAILSCALE_FORGET_FAILED;
 	} else if (enabled) {
+		reconnect_until = wifi_on ? monotonic_ms() + TAILSCALE_RECONNECT_MS : 0;
 		status.state = tailscale_available() && start_worker() ? TAILSCALE_STARTING : TAILSCALE_FAILED;
 	}
 	pthread_mutex_unlock(&lock);
@@ -843,6 +855,7 @@ bool tailscale_settings_visible(void) {
 }
 
 bool tailscale_set_enabled(bool value) {
+	bool wifi_on = wifi_get_enabled();
 	pthread_mutex_lock(&lock);
 	bool ok = !shutting_down && (!value || (!forget_pending && tailscale_available() && start_worker()));
 	if (ok && value != enabled) {
@@ -850,6 +863,7 @@ bool tailscale_set_enabled(bool value) {
 		ok = config_save();
 		if (ok) {
 			enabled = value;
+			reconnect_until = value && wifi_on ? monotonic_ms() + TAILSCALE_RECONNECT_MS : 0;
 			if (!value && worker_started) {
 				stop_requested = true;
 			}

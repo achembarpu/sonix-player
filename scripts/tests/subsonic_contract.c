@@ -29,6 +29,7 @@ static int resumed;
 
 const char *tr(const char *text) { return text; }
 bool wifi_get_enabled(void) { return false; }
+bool wifi_get_enabled_or_parked(void) { return false; }
 bool wifi_interface_address(char *out, size_t size) { (void)out; (void)size; return false; }
 const char *storage_sd_root(void) { return card_root; }
 bool storage_sd_ready(void) { return true; }
