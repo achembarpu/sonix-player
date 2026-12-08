@@ -46,6 +46,7 @@ typedef struct {
 	unsigned generation;
 	subsonic_list_t result;
 	subsonic_error_t error;
+	bool remember;
 	bool ok;
 	bool canceled;
 	int fd;
@@ -54,6 +55,7 @@ typedef struct {
 lv_obj_t *subsonic_screen;
 static lv_obj_t *home_rows, *history_status;
 static lv_obj_t *connection, *connection_status, *fields[3];
+static lv_obj_t *remember_switch, *remember_label;
 static keyboard_t *keyboard;
 static browse_t collections, songs;
 static unsigned connection_generation;
@@ -201,9 +203,8 @@ static void result_tick(lv_timer_t *timer) {
 		redraw_list(page);
 	} else if (!page && request->generation == connection_generation) {
 		connecting = false;
-		if (request->ok) {
+		if (request->ok && subsonic_session_set(&request->profile, request->remember)) {
 			stop_remote_playback();
-			subsonic_session_set(&request->profile);
 			config_set("subsonic", "server", request->profile.server);
 			config_set("subsonic", "user", request->profile.user);
 			if (!config_save()) {
@@ -211,7 +212,7 @@ static void result_tick(lv_timer_t *timer) {
 			}
 			switch_screen_return_to(subsonic_screen);
 		} else {
-			lv_label_set_text(connection_status, request->error.text);
+			lv_label_set_text(connection_status, request->ok ? tr("subsonic_signin_storage_failed") : request->error.text);
 			keyboard_set_visible(keyboard, true);
 		}
 	}
@@ -360,10 +361,18 @@ static void unload_list(lv_event_t *event) {
 
 static void open_connection(lv_event_t *event) {
 	(void)event;
-	lv_textarea_set_text(fields[0], config_get("subsonic", "server", ""));
-	lv_textarea_set_text(fields[1], config_get("subsonic", "user", ""));
+	subsonic_profile_t profile;
+	bool connected = subsonic_session_get(&profile);
+	lv_textarea_set_text(fields[0], connected ? profile.server : config_get("subsonic", "server", ""));
+	lv_textarea_set_text(fields[1], connected ? profile.user : config_get("subsonic", "user", ""));
+	subsonic_clear(&profile, sizeof(profile));
 	lv_textarea_set_text(fields[2], "");
-	lv_label_set_text(connection_status, tr("subsonic_session_only"));
+	bool can_remember = subsonic_session_can_remember();
+	lv_obj_set_hidden(remember_switch, !can_remember);
+	lv_obj_set_hidden(remember_label, !can_remember);
+	lv_obj_set_state(remember_switch, LV_STATE_CHECKED, subsonic_session_remembered());
+	lv_label_set_text(connection_status, tr(subsonic_session_remembered() ?
+			"subsonic_remember_device" : "subsonic_session_only"));
 	bool known_server = lv_textarea_get_text(fields[0])[0] != '\0';
 	for (int i = 0; i < 3; i++) {
 		keyboard_show_caret(fields[i], i == (known_server ? 2 : 0));
@@ -375,8 +384,11 @@ static void open_connection(lv_event_t *event) {
 }
 
 static void disconnect(lv_event_t *event) {
+	if (!subsonic_session_set(NULL, false)) {
+		gui_notify_popup("subsonic_signin_storage_failed");
+		return;
+	}
 	stop_remote_playback();
-	subsonic_session_set(NULL);
 	load_home(event);
 }
 
@@ -436,6 +448,7 @@ static void authenticate(lv_event_t *event) {
 		return;
 	}
 	request->generation = ++connection_generation;
+	request->remember = subsonic_session_can_remember() && lv_obj_has_state(remember_switch, LV_STATE_CHECKED);
 	connecting = submit(request);
 	keyboard_set_visible(keyboard, !connecting);
 	lv_label_set_text(connection_status, tr(connecting ? "loading" : "subsonic_worker_failed"));
@@ -455,6 +468,14 @@ static void field_touched(lv_event_t *event) {
 		keyboard_show_caret(fields[i], fields[i] == field);
 	}
 	keyboard_set_field(keyboard, field);
+}
+
+static void remember_toggled(lv_event_t *event) {
+	(void)event;
+	if (!connecting) {
+		lv_label_set_text(connection_status, tr(lv_obj_has_state(remember_switch, LV_STATE_CHECKED) ?
+				"subsonic_remember_device" : "subsonic_session_only"));
+	}
 }
 
 static void build_connection(gui_config_t *cfg) {
@@ -481,10 +502,17 @@ static void build_connection(gui_config_t *cfg) {
 		lv_obj_add_event_cb(field, field_touched, LV_EVENT_CLICKED, NULL);
 	}
 	keyboard_style_password(fields[2], 0);
+	remember_label = lv_label_create(connection);
+	lv_label_set_text(remember_label, tr("subsonic_remember_signin"));
+	lv_obj_set_width(remember_label, width - 84);
+	lv_obj_add_style(remember_label, &theme_style_text, 0);
+	lv_obj_align(remember_label, LV_ALIGN_TOP_LEFT, cfg->padding, top + 191);
+	remember_switch = settingsrow_switch(connection, remember_toggled);
+	lv_obj_align(remember_switch, LV_ALIGN_TOP_RIGHT, -cfg->padding, top + 182);
 	connection_status = lv_label_create(connection);
 	lv_obj_set_width(connection_status, width);
 	lv_label_set_long_mode(connection_status, LV_LABEL_LONG_WRAP);
-	lv_obj_align(connection_status, LV_ALIGN_TOP_LEFT, cfg->padding, top + 186);
+	lv_obj_align(connection_status, LV_ALIGN_TOP_LEFT, cfg->padding, top + 226);
 	lv_obj_add_style(connection_status, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(connection_status, &font_ui_18, 0);
 	keyboard = keyboard_create(connection, cfg->screen_width, 308, fields[0], NULL, "ok", authenticate, NULL);

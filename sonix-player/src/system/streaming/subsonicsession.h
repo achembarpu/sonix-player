@@ -7,7 +7,9 @@
 #define SUBSONIC_OUTBOX_SUFFIX ".subsonic-listens"
 
 void subsonic_session_init(const char *settings_path);
-void subsonic_session_set(const subsonic_profile_t *profile);
+bool subsonic_session_set(const subsonic_profile_t *profile, bool remember);
+bool subsonic_session_can_remember(void);
+bool subsonic_session_remembered(void);
 bool subsonic_session_reset(void);
 bool subsonic_session_get(subsonic_profile_t *profile);
 

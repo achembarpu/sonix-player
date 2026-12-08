@@ -1898,7 +1898,6 @@ int main(int argc, char **argv) {
 	bool first_start = stat(config_file, &config_st) != 0;
 #endif
 	config_init(config_file);
-	subsonic_session_init(config_path());
 	subsonic_play_init();
 
 	// A start by the cable is the charging screen alone, until the power key is
@@ -2227,6 +2226,7 @@ int main(int argc, char **argv) {
 	// they are built, and read before this they all say off, 0 minutes.
 	sleeptimer_init();
 
+	subsonic_session_init(config_path());
 	gui_init(&gui_cfg);
 
 	// Following what is played, for the play counts and the scrobblers. Its

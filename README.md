@@ -187,12 +187,16 @@ The device's buttons are on the keyboard:
 
 ## Subsonic
 
-In **Streaming → Subsonic → Subsonic connection**, enter the server's base
-HTTPS URL and your local Aurral username and password. Use the certificate's
-DNS name in the URL. Sonix remembers the URL and username and asks for the
-password again when it restarts. If Aurral rejects a local account's token, sign
-in to Aurral once using the local password, then try again on Sonix. An account
-created through another sign-in provider needs a local password for Subsonic.
+In **Streaming → Subsonic → Subsonic connection**, enter the server hostname
+or HTTPS base URL, username, and password. Use the certificate's DNS name.
+Sonix remembers the URL and username. Turn on **Remember sign-in** to save
+the password in a root-only file in internal storage. Signing out or resetting
+the player clears the saved sign-in. With the switch off, enter the password
+again after a restart.
+
+If Aurral rejects a local account's token, sign in to Aurral once using the
+local password, then try again on Sonix. An account created through another
+sign-in provider needs a local password for Subsonic.
 
 The player's Wi-Fi must resolve the name to a reachable IPv4 address and reach
 the HTTPS port. The device clock must be correct, and the server's certificate
@@ -351,16 +355,6 @@ the folder is for: `HiBy R3 Pro II` in `R3PII/`, `HiBy R1` in `R1/`. The packer
 checks it, writes the build stamp into the `build_version` key, and stops if
 either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
-
-### Subsonic connection
-
-Open **Subsonic → Connection** and enter your server hostname or HTTPS base
-URL, username, and password. Sonix supplies HTTPS for a bare hostname and
-adds the API path. Use the same URL and username across sessions so Sonix
-can send queued listens with their original playback times.
-
-Sonix remembers the address and username. The password stays in memory for
-the current session and must be entered again after restarting or disconnecting.
 
 ### Streaming keys
 
