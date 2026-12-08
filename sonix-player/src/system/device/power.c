@@ -36,6 +36,7 @@
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
 #include "src/system/net/tailscale.h"
+#include "src/system/net/syncthing.h"
 #include "src/system/net/wifitransfer.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
@@ -1089,6 +1090,10 @@ static void power_auto_off_now(const char *why) {
 
 static void suspend_to_ram(void) {
 	const char *path = g_cfg.power_state_path;
+	if (!syncthing_release_card()) {
+		mem_skip("Syncthing did not stop");
+		return;
+	}
 
 	printf("power: mem: starting the sequence (screen off for %u s)\n",
 		   (unsigned)((lv_tick_get() - g_screen_off_at) / 1000));

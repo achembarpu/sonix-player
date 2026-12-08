@@ -13,7 +13,6 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -21,6 +20,7 @@
 #include <unistd.h>
 
 #include "src/system/core/config.h"
+#include "src/system/core/childfds.h"
 #include "src/system/core/json.h"
 #include "src/system/net/wifi.h"
 
@@ -49,6 +49,12 @@ static bool shutting_down, worker_started;
 static unsigned revision;
 static unsigned wake_serial;
 static bool watching_status;
+static bool transfer_wanted;
+// Protected by transfer_rpc_lock. Set before sending an enable that could
+// succeed even if its response is lost.
+static bool transfer_may_be_live;
+static pthread_mutex_t transfer_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
+static char transfer_url[320];
 
 // A connected daemon handles its own traffic. Only enrollment and the open
 // Settings page need a fresh report every second.
@@ -239,44 +245,6 @@ static bool private_directory(const char *path) {
 	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
-// This runs after fork in a multithreaded process. Use the kernel directory
-// iterator directly so no libc allocation or directory lock is inherited.
-static bool close_inherited_fds(void) {
-	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (dir < 0) {
-		return false;
-	}
-	struct linux_dirent64 {
-		uint64_t inode;
-		int64_t offset;
-		unsigned short length;
-		unsigned char type;
-		char name[];
-	};
-	_Alignas(struct linux_dirent64) char buffer[1024];
-	long count;
-	do {
-		count = syscall(SYS_getdents64, dir, buffer, sizeof(buffer));
-		if (count < 0 && errno == EINTR) {
-			continue;
-		}
-		for (long i = 0; i < count;) {
-			const struct linux_dirent64 *entry = (const void *)(buffer + i);
-			int fd = 0;
-			const char *digit = entry->name;
-			for (; *digit >= '0' && *digit <= '9'; digit++) {
-				fd = fd * 10 + (*digit - '0');
-			}
-			if (!*digit && fd > STDERR_FILENO && fd != dir) {
-				close(fd);
-			}
-			i += entry->length;
-		}
-	} while (count > 0 || (count < 0 && errno == EINTR));
-	close(dir);
-	return count == 0;
-}
-
 static pid_t start_daemon(void) {
 	if (!private_directory(TAILSCALE_STATE_DIR) || !private_directory(TAILSCALE_RUN_DIR)) {
 		return -1;
@@ -289,7 +257,9 @@ static pid_t start_daemon(void) {
 	} else if (errno != ENOENT) {
 		return -1;
 	}
-	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR, "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support", NULL};
+	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR,
+						  "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support",
+						  "--socks5-server=" TAILSCALE_LOOPBACK_SOCKS, NULL};
 	const char *env[] = {"PATH=/usr/bin:/bin", "GOMAXPROCS=1", "GOMEMLIMIT=12MiB", "SSL_CERT_FILE=/etc/ssl/cert.pem", NULL};
 	pid_t parent = getpid();
 	pid_t pid = fork();
@@ -331,6 +301,52 @@ static bool post(const char *path, const char *body) {
 		close(fd);
 	}
 	return code == 204;
+}
+
+typedef enum { TRANSFER_APPLIED, TRANSFER_REFUSED, TRANSFER_UNKNOWN } transfer_reply_t;
+
+// Called with transfer_rpc_lock held. A rejected request is distinguishable
+// from an operation whose result was lost after the daemon acted on it.
+static transfer_reply_t post_transfer(bool on, char *url, size_t size) {
+	const char *body = on ? "{\"On\":true}" : "{\"On\":false}";
+	char request[256];
+	snprintf(request, sizeof(request),
+			 "POST /localapi/v0/sonix-transfer HTTP/1.0\r\nHost: local-tailscaled.sock\r\n"
+			 "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s", strlen(body), body);
+	int code;
+	int64_t deadline = monotonic_ms() + 2000;
+	int fd = local_request(request, 2, deadline, &code, NULL, NULL);
+	if (fd < 0) {
+		return TRANSFER_UNKNOWN;
+	}
+	if (code >= 400) {
+		close(fd);
+		return TRANSFER_REFUSED;
+	}
+	char response[512];
+	size_t used = 0;
+	ssize_t n = -1;
+	while (code == 200 && used < sizeof(response) - 1) {
+		n = local_read(fd, response + used, sizeof(response) - 1 - used, deadline);
+		if (n <= 0) {
+			break;
+		}
+		used += (size_t)n;
+	}
+	close(fd);
+	response[used] = '\0';
+	json_doc_t doc;
+	if (n != 0 || !json_parse(response, &doc)) {
+		return TRANSFER_UNKNOWN;
+	}
+	bool ok = json_str_exact(&doc, json_get(&doc, json_root(&doc), "URL"), url, size);
+	json_free(&doc);
+	if (!ok || (!on && url[0] != '\0')) {
+		return TRANSFER_UNKNOWN;
+	}
+	static const char https[] = "https://";
+	return !on || (!strncmp(url, https, sizeof(https) - 1) && tailnet_hostname(url + sizeof(https) - 1))
+	       ? TRANSFER_APPLIED : TRANSFER_UNKNOWN;
 }
 
 static bool read_status(tailscale_status_t *out) {
@@ -422,7 +438,7 @@ static bool mark_forget(void) {
 	return ok;
 }
 
-// Tailscale keeps Tailnet Lock trust data in its own profile directory.
+// Remove a private daemon directory without following directory symlinks.
 static bool remove_profile_dir(int parent, const char *name) {
 	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0) {
@@ -466,7 +482,7 @@ static bool forget_identity(void) {
 		close(fd);
 		return false;
 	}
-	bool ok = remove_profile_dir(fd, "tka-profiles");
+	bool ok = remove_profile_dir(fd, "tka-profiles") && remove_profile_dir(fd, "certs");
 	while (ok) {
 		errno = 0;
 		const struct dirent *entry = readdir(dir);
@@ -493,7 +509,8 @@ static bool current_revision(unsigned started_at) {
 static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
-	unsigned retry = 0, starting = 0;
+	unsigned retry = 0, starting = 0, share_retry = 0;
+	bool shared = false;
 	time_t login_deadline = 0;
 	bool login_failed = false;
 	pthread_mutex_lock(&lock);
@@ -501,6 +518,7 @@ static void *daemon_worker(void *unused) {
 		bool run = enabled && !forget_pending && !shutting_down;
 		bool stopping = stop_requested;
 		bool remove_identity = forget_requested;
+		bool share_requested = transfer_wanted;
 		bool sign_in = login;
 		unsigned started_at = revision;
 		unsigned woke_at = wake_serial;
@@ -579,7 +597,45 @@ static void *daemon_worker(void *unused) {
 			}
 		}
 
+		char share_url[sizeof(transfer_url)] = "";
+		bool publish = false;
+		if (pid < 0) {
+			pthread_mutex_lock(&transfer_rpc_lock);
+			transfer_may_be_live = false;
+			pthread_mutex_unlock(&transfer_rpc_lock);
+			shared = false;
+			share_retry = 0;
+			publish = true;
+		} else if (shared || (share_requested && next.state == TAILSCALE_CONNECTED)) {
+			pthread_mutex_lock(&transfer_rpc_lock);
+			pthread_mutex_lock(&lock);
+			bool share_now = enabled && transfer_wanted && next.state == TAILSCALE_CONNECTED;
+			pthread_mutex_unlock(&lock);
+			if (!share_now || !share_retry || shared) {
+				transfer_may_be_live |= share_now;
+				transfer_reply_t reply = post_transfer(share_now, share_url, sizeof(share_url));
+				if (reply != TRANSFER_APPLIED && (shared || reply == TRANSFER_UNKNOWN)) {
+					if (post_transfer(false, share_url, sizeof(share_url)) != TRANSFER_APPLIED) {
+						// An ambiguous enable must not leave a listener behind.
+						stop_daemon(pid);
+						pid = -1;
+						next.state = TAILSCALE_STARTING;
+					}
+				}
+				shared = share_now && reply == TRANSFER_APPLIED;
+				transfer_may_be_live = shared;
+				share_retry = share_now && !shared ? 5 : 0;
+				publish = true;
+			} else {
+				share_retry--;
+			}
+			pthread_mutex_unlock(&transfer_rpc_lock);
+		}
+
 		pthread_mutex_lock(&lock);
+		if (publish) {
+			snprintf(transfer_url, sizeof(transfer_url), "%s", shared && transfer_wanted ? share_url : "");
+		}
 		if (stopping && revision == started_at) {
 			stop_requested = false;
 		}
@@ -738,6 +794,40 @@ void tailscale_watch_status(bool watching) {
 	pthread_mutex_lock(&lock);
 	watching_status = watching;
 	wake_worker();
+	pthread_mutex_unlock(&lock);
+}
+
+void tailscale_transfer_set_active(bool active) {
+	pthread_mutex_lock(&lock);
+	if (transfer_wanted != active) {
+		transfer_wanted = active;
+		if (!active) {
+			transfer_url[0] = '\0';
+		}
+		wake_worker();
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+bool tailscale_transfer_release_card(void) {
+	tailscale_transfer_set_active(false);
+	pthread_mutex_lock(&transfer_rpc_lock);
+	char url[320];
+	bool released = !transfer_may_be_live || post_transfer(false, url, sizeof(url)) == TRANSFER_APPLIED;
+	transfer_may_be_live = !released;
+	pthread_mutex_unlock(&transfer_rpc_lock);
+	if (!released) {
+		pthread_mutex_lock(&lock);
+		stop_requested = true;
+		wake_worker();
+		pthread_mutex_unlock(&lock);
+	}
+	return released;
+}
+
+void tailscale_transfer_url(char *out, size_t size) {
+	pthread_mutex_lock(&lock);
+	snprintf(out, size, "%s", enabled ? transfer_url : "");
 	pthread_mutex_unlock(&lock);
 }
 

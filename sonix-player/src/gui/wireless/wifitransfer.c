@@ -1,4 +1,5 @@
 #include "wifitransfer.h"
+#include "src/system/net/tailscale.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -141,7 +142,35 @@ static void set_text(lv_obj_t *label, const char *text) {
 
 // Everything below the switch, from the state the page is actually in. Cheap
 // enough to run on every tick: it is four labels and a row.
+static lv_obj_t *tailnet_toggle, *tailnet_label;
+
+static void refresh_tailnet(void) {
+	if (!tailnet_toggle) {
+		return;
+	}
+	bool preferred = wifitransfer_tailnet_preferred();
+	if (preferred) {
+		lv_obj_add_state(tailnet_toggle, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(tailnet_toggle, LV_STATE_CHECKED);
+	}
+	char url[320];
+	tailscale_transfer_url(url, sizeof(url));
+	bool active = preferred && switch_is_on();
+	set_text(tailnet_label, url[0] ? url : tr("wifitransfer_tailnet_pending"));
+	lv_obj_set_hidden(tailnet_label, !active);
+}
+
+static void tailnet_toggle_cb(lv_event_t *event) {
+	(void)event;
+	if (!wifitransfer_set_tailnet_preferred(lv_obj_has_state(tailnet_toggle, LV_STATE_CHECKED))) {
+		gui_notify_popup("error");
+	}
+	refresh_tailnet();
+}
+
 static void refresh(void) {
+	refresh_tailnet();
 	if (!wifitransfer_available()) {
 		set_text(status_label, tr("wifitransfer_unavailable"));
 		lv_obj_add_state(toggle, LV_STATE_DISABLED);
@@ -479,6 +508,15 @@ void wifitransfer_page_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(wifitransfer_screen, cfg, "transfer");
 
 	settingsrow_toggle(container, "wifitransfer_title", &toggle, toggle_changed_cb);
+	if (tailscale_settings_visible()) {
+		settingsrow_toggle(container, "wifitransfer_tailnet", &tailnet_toggle, tailnet_toggle_cb);
+		tailnet_label = lv_label_create(container);
+		lv_obj_set_width(tailnet_label, lv_pct(100));
+		lv_label_set_long_mode(tailnet_label, LV_LABEL_LONG_WRAP);
+		lv_obj_add_style(tailnet_label, &theme_style_text, 0);
+		lv_obj_set_style_text_align(tailnet_label, LV_TEXT_ALIGN_CENTER, 0);
+	}
+
 
 	status_label = lv_label_create(container);
 	lv_obj_set_width(status_label, lv_pct(100));
