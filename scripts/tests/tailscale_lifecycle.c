@@ -1,0 +1,178 @@
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "src/system/core/config.h"
+#include "src/system/net/tailscale.h"
+
+static atomic_bool network = true;
+
+bool wifi_get_enabled(void) { return true; }
+bool wifi_interface_address(char *out, size_t size) {
+	(void)out;
+	(void)size;
+	return network;
+}
+
+static tailscale_status_t wait_for(tailscale_state_t state, bool expect_url) {
+	const struct timespec delay = {.tv_nsec = 20000000};
+	tailscale_status_t status;
+	for (int i = 0; i < 250; i++) {
+		tailscale_get_status(&status);
+		if (status.state == state && (status.auth_url[0] != 0) == expect_url) {
+			return status;
+		}
+		nanosleep(&delay, NULL);
+	}
+	fprintf(stderr, "expected state %d, got %d\n", state, status.state);
+	assert(false);
+}
+
+static pid_t daemon_pid(void) {
+	FILE *file = fopen(FIXTURE_STATE "/daemon.pid", "r");
+	assert(file);
+	int pid;
+	assert(fscanf(file, "%d", &pid) == 1 && pid > 0);
+	fclose(file);
+	return pid;
+}
+
+static void touch(const char *path) {
+	int fd = open(path, O_WRONLY | O_CREAT, 0600);
+	assert(fd >= 0);
+	assert(close(fd) == 0);
+}
+
+static void assert_stopped(pid_t pid) {
+	assert(kill(pid, 0) < 0 && errno == ESRCH);
+}
+
+static void assert_identity_removed(void) {
+	assert(access(FIXTURE_STATE "/tailscaled.state", F_OK) != 0);
+	assert(access(FIXTURE_STATE "/tailscaled.state.tmp42", F_OK) != 0);
+	assert(access(FIXTURE_STATE "/tka-profiles", F_OK) != 0);
+	assert(access(FIXTURE_STATE "/forget-pending", F_OK) != 0);
+	assert(access(FIXTURE_STATE "/unrelated", F_OK) == 0);
+}
+
+int main(int argc, char **argv) {
+	assert(argc == 3);
+	config_init(argv[2]);
+	if (!strcmp(argv[1], "interrupted-forget")) {
+		config_set_bool("subsonic", "tailscale", true);
+		tailscale_init();
+		wait_for(TAILSCALE_OFF, false);
+		assert(!tailscale_enabled());
+		assert_identity_removed();
+		assert(access(FIXTURE_STATE "/daemon.pid", F_OK) != 0);
+		tailscale_shutdown();
+		return 0;
+	}
+	if (!strcmp(argv[1], "rollback")) {
+		config_set_bool("subsonic", "tailscale", true);
+		tailscale_init();
+		assert(!tailscale_available() && tailscale_settings_visible() && tailscale_enabled());
+		assert(tailscale_set_enabled(false) && !tailscale_enabled());
+		assert(!config_get_bool("tailscale", "enabled", true));
+		assert(config_get_bool("subsonic", "tailscale", false));
+		tailscale_shutdown();
+		return 0;
+	}
+
+	// Simulate an existing SonixLink listener without FD_CLOEXEC. The daemon
+	// must not keep this port bound after Sonix closes its copy.
+	int listener = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	assert(listener >= 0 && bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+	assert(listen(listener, 1) == 0);
+	socklen_t size = sizeof(address);
+	assert(getsockname(listener, (struct sockaddr *)&address, &size) == 0);
+
+	tailscale_init();
+	assert(tailscale_set_enabled(true));
+	wait_for(TAILSCALE_SIGN_IN, false);
+	pid_t first = daemon_pid();
+	close(listener);
+	listener = socket(AF_INET, SOCK_STREAM, 0);
+	assert(listener >= 0 && bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+	close(listener);
+
+	tailscale_sign_in();
+	wait_for(TAILSCALE_SIGN_IN_FAILED, false);
+	touch(FIXTURE_STATE "/allow-login");
+	// Fail the status request servicing this press. Enrollment must
+	// continue on the next usable poll without another button press.
+	touch(FIXTURE_STATE "/fail-status-once");
+	tailscale_sign_in();
+	tailscale_status_t sign_in = wait_for(TAILSCALE_SIGN_IN, true);
+	assert(strcmp(sign_in.auth_url, "https://login.tailscale.com/a/fixture-only") == 0);
+	struct stat attempts;
+	assert(stat(FIXTURE_STATE "/login-attempts", &attempts) == 0 && attempts.st_size == 2);
+	touch(FIXTURE_STATE "/approved");
+	wait_for(TAILSCALE_CONNECTED, false);
+
+	struct stat polls;
+	assert(stat(FIXTURE_STATE "/status-polls", &polls) == 0);
+	const struct timespec idle = {.tv_sec = 2, .tv_nsec = 100000000};
+	nanosleep(&idle, NULL);
+	struct stat still;
+	assert(stat(FIXTURE_STATE "/status-polls", &still) == 0 && still.st_size == polls.st_size);
+
+	// Hold the worker in a status poll so it cannot observe the intervening
+	// disabled state. A subsequent enable must still replace that daemon.
+	touch(FIXTURE_STATE "/hold-status");
+	tailscale_watch_status(true);
+	const struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 250 && access(FIXTURE_STATE "/status-held", F_OK) != 0; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(access(FIXTURE_STATE "/status-held", F_OK) == 0);
+	assert(tailscale_set_enabled(false));
+	assert(tailscale_set_enabled(true));
+	assert(unlink(FIXTURE_STATE "/hold-status") == 0);
+	wait_for(TAILSCALE_CONNECTED, false);
+	assert_stopped(first);
+	first = daemon_pid();
+
+	tailscale_watch_status(false);
+	network = false;
+	tailscale_network_changed();
+	wait_for(TAILSCALE_WAIT_WIFI, false);
+	assert_stopped(first);
+	network = true;
+	tailscale_network_changed();
+	wait_for(TAILSCALE_CONNECTED, false);
+	pid_t second = daemon_pid();
+	assert(second != first);
+
+	assert(tailscale_set_enabled(false));
+	const char *error;
+	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL) < 0);
+	assert(strcmp(error, "tailscale_unavailable") == 0);
+
+	assert(tailscale_set_enabled(true));
+	wait_for(TAILSCALE_CONNECTED, false);
+	assert_stopped(second);
+	pid_t third = daemon_pid();
+
+	// Losing the settings write must not prevent deletion of the identity
+	// when the daemon's private state directory can still be written.
+	char config_temp[512];
+	snprintf(config_temp, sizeof(config_temp), "%s.tmp", argv[2]);
+	assert(mkdir(config_temp, 0700) == 0);
+	assert(tailscale_forget() && !tailscale_enabled());
+	tailscale_shutdown();
+	assert_stopped(third);
+	assert(rmdir(config_temp) == 0);
+	assert_identity_removed();
+	return 0;
+}

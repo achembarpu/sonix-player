@@ -1673,6 +1673,10 @@ void device_state_seek(double seconds) {
 	// instead of silently doing nothing.
 	if (audio_get_status() == AUDIO_STATUS_STOPPED && current_metadata_file[0]) {
 		history_same_listen = true;
+		if (subsonic_play_owns(current_metadata_file)) {
+			load_and_play_at(current_metadata_file, seconds);
+			return;
+		}
 		load_and_play(current_metadata_file);
 	}
 	audio_seek(seconds);

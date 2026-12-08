@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Exercise the Linux Sonix daemon supervisor without a real tailnet."""
+
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+
+REPO = Path(__file__).resolve().parents[2]
+FAKE_DAEMON = """#!/usr/bin/python3
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from socketserver import UnixStreamServer
+import json
+import os
+import sys
+import time
+
+args = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if "=" in arg)
+state = Path(args["state"]).parent
+(state / "daemon.pid").write_text(str(os.getpid()))
+control = Path(args["socket"])
+control.unlink(missing_ok=True)
+login_pending = False
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        assert self.path == "/localapi/v0/sonix-status-v2"
+        with (state / "status-polls").open("a") as polls:
+            polls.write("1")
+        fail_once = state / "fail-status-once"
+        if fail_once.exists():
+            fail_once.unlink()
+            (state / "starting-once").touch()
+            self.send_error(503)
+            return
+        if (state / "hold-status").exists():
+            (state / "status-held").touch()
+            until = time.monotonic() + 10
+            while (state / "hold-status").exists() and time.monotonic() < until:
+                time.sleep(0.01)
+        authorized = (state / "approved").exists()
+        starting_once = state / "starting-once"
+        starting = starting_once.exists()
+        starting_once.unlink(missing_ok=True)
+        # The URL may arrive while the backend still reports Starting.
+        body = json.dumps({
+            "BackendState": "Running" if authorized else "Starting" if login_pending or starting else "NeedsLogin",
+            "AuthURL": "https://login.tailscale.com/a/fixture-only" if login_pending and not authorized else "",
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        global login_pending
+        if self.path == "/localapi/v0/start":
+            assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {
+                "UpdatePrefs": {"WantRunning": True, "ShieldsUp": True},
+            }
+            reply = 204
+        else:
+            assert self.path == "/localapi/v0/login-interactive"
+            with (state / "login-attempts").open("a") as attempts:
+                attempts.write("1")
+            login_pending = (state / "allow-login").exists()
+            reply = 204 if login_pending else 503
+        self.send_response(reply)
+        self.end_headers()
+
+with UnixStreamServer(str(control), Handler) as server:
+    server.serve_forever()
+"""
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="sonix-tailscale-") as directory:
+        work = Path(directory)
+        state, run, daemon = work / "state", work / "run", work / "daemon"
+        daemon.write_text(FAKE_DAEMON)
+        daemon.chmod(0o700)
+        exe = work / "lifecycle"
+        subprocess.run(
+            [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+             f'-DFIXTURE_STATE="{state}"', f'-DTAILSCALE_STATE_DIR="{state}"',
+             f'-DTAILSCALE_RUN_DIR="{run}"', f'-DTAILSCALE_DAEMON="{daemon}"', "-I.",
+             REPO / "scripts/tests/tailscale_lifecycle.c", "src/system/net/tailscale.c",
+             "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-o", exe],
+            cwd=REPO / "sonix-player", check=True,
+        )
+        for mode in ("lifecycle", "interrupted-forget", "rollback"):
+            if mode != "rollback":
+                (state / "tka-profiles" / "fixture").mkdir(parents=True, mode=0o700)
+                state.chmod(0o700)
+                for name in ("tailscaled.state", "tailscaled.state.tmp42", "unrelated",
+                             "tka-profiles/fixture/chain"):
+                    (state / name).write_text("fixture, contains no credentials\n")
+                    (state / name).chmod(0o600)
+            if mode == "interrupted-forget":
+                (state / "daemon.pid").unlink()
+                (state / "forget-pending").touch()
+            if mode == "rollback":
+                daemon.unlink()
+            result = subprocess.run([exe, mode, work / f"settings-{mode}.ini"], timeout=25)
+            if result.returncode:
+                raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
+        print("PASS listener isolation, enrollment retry, rapid toggle and Wi-Fi restart, "
+              "identity removal with a settings write failure, interrupted removal, shutdown and rollback")
+
+
+if __name__ == "__main__":
+    main()

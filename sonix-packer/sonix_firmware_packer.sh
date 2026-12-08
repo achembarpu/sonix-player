@@ -52,6 +52,7 @@
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
+#   ./sonix_firmware_packer.sh --tailscale          include the R1 userspace daemon
 
 set -euo pipefail
 
@@ -61,6 +62,7 @@ COMPRESS_FONTS=0
 FONT_CODEC=zopfli
 R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
+INCLUDE_TAILSCALE=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--strip-elf-symbols)
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
 	--compress-fonts-brotli) COMPRESS_FONTS=1; FONT_CODEC=brotli ;;
 	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
+	--tailscale) INCLUDE_TAILSCALE=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -107,6 +110,22 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
+if [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+	[ -f "$SCRIPT_DIR/r1_original.upt" ] && [ -d "$SCRIPT_DIR/assets/R1" ] ||
+		die "--tailscale requires the R1 stock image and overlay."
+	DAEMON_BIN="$SCRIPT_DIR/tailscaled"
+	if [ ! -x "$DAEMON_BIN" ] || [ ! -f "$SCRIPT_DIR/tailscaled.LICENSE" ]; then
+		die "Build the R1 Tailscale daemon with scripts/tailscale/build-r1.sh first."
+	fi
+	elf=$(od -An -tx1 -N20 "$DAEMON_BIN" | tr -d '[:space:]')
+	case "$elf" in
+		7f454c460101*0800) ;;
+		*) die "Tailscale requires a 32-bit little-endian MIPS daemon." ;;
+	esac
+	if ! grep -aqF 'sonix-status-v2' "$DAEMON_BIN" || ! grep -aqF 'sonix-dial' "$DAEMON_BIN"; then
+		die "Rebuild the daemon with scripts/tailscale/build-r1.sh for this player."
+	fi
+fi
 
 # Kernels to install, one per model folder name: kernel/xImage-R3PII and so on.
 # Not under assets/, which is copied into the rootfs.
@@ -258,6 +277,17 @@ STOCK_DEBUG_TOOLS=(
 	usr/sbin/ubiupdatevol
 	'usr/lib/libform.so*' 'usr/lib/libmenu.so*' 'usr/lib/libpanel.so*'
 	'usr/lib/libbsd.so*' 'usr/lib/libpcreposix.so*' 'usr/lib/libiperf.so*'
+)
+
+# Extra space for the trimmed R1 Tailscale image. The Sonix init scripts and
+# player have no references to these daemons. Only obexd uses the libical
+# libraries. The clock uses /usr/bin/ntpdate and audio Bluetooth uses bluetoothd
+# and BlueALSA.
+R1_STOCK_DEBUG_TOOLS=(
+	usr/lib/bluez/test
+	usr/sbin/ntpd
+	usr/libexec/bluetooth/obexd
+	'usr/lib/libical.so*' 'usr/lib/libicalss.so*' 'usr/lib/libicalvcal.so*'
 )
 
 # The working folders always go, whether the run succeeded or not.
@@ -1048,7 +1078,11 @@ build_one() {
 	# ==========================================================================
 	if [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
 		step "[$MODEL_NAME] removing the debugging tools (--strip-debug-tools)"
-		remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}"
+		if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}" "${R1_STOCK_DEBUG_TOOLS[@]}"
+		else
+			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}"
+		fi
 		say ""
 	fi
 
@@ -1120,7 +1154,14 @@ build_one() {
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
-	mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
+		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
+		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
+	else
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	fi
 
 	ORIGINAL_SUM="$(get_md5 "$ROOTFS_NEW")"
 	SIZE="$(get_size "$ROOTFS_NEW")"

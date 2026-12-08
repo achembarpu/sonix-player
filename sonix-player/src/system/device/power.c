@@ -35,6 +35,7 @@
 #include "src/system/remote/airplay.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/tailscale.h"
 #include "src/system/net/wifitransfer.h"
 #include "src/system/lastfm/lastfm.h"
 #include "src/system/listenbrainz/listenbrainz.h"
@@ -1057,6 +1058,7 @@ void power_shutdown(void) {
 	// Last, after everything above that writes to the card: a library check
 	// running in the background is stopped, the databases closed and the card
 	// unmounted.
+	tailscale_shutdown();
 	storage_release_for_shutdown();
 	sync();
 

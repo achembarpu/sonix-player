@@ -10,6 +10,9 @@
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/bluetooth/btlog.h"
+#include "src/system/net/tailscale.h"
+#include "src/system/streaming/subsonicplay.h"
+#include "src/system/streaming/subsonicsession.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/tidalcache.h"
@@ -177,6 +180,19 @@ void factoryreset_run(void) {
 	tidalcache_clear_on_exit();
 	podcastcache_clear_on_exit();
 	dlna_clear_on_exit();
+	if (storage_sd_ready()) {
+		subsonic_play_card_ready(storage_sd_root());
+	}
+	if (!subsonic_session_reset()) {
+		fprintf(stderr, "factoryreset: could not clear Subsonic history\n");
+	}
+
+	// Stop the daemon before deleting settings. The local identity must
+	// also be erased when the stock recovery script is unavailable.
+	if (tailscale_settings_visible() && !tailscale_forget()) {
+		fprintf(stderr, "factoryreset: could not queue Tailscale identity removal\n");
+	}
+	tailscale_shutdown();
 
 	// Push the time into the RTC as on every other exit path, otherwise the
 	// reboot comes back with whatever the RTC remembered.
@@ -243,6 +259,7 @@ static const char *const KEEP[] = {
 	"bt_macaddr.txt",
 	"device_config.ini",
 	"device_config.ini.tmp",
+	"device_config.ini" SUBSONIC_OUTBOX_SUFFIX,
 	"ebook_config.ini",
 	"ebook_config.ini.tmp",
 	"tidal_session.ini",

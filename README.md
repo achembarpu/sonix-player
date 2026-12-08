@@ -194,8 +194,8 @@ password again when it restarts. If Aurral rejects a local account's token, sign
 in to Aurral once using the local password, then try again on Sonix. An account
 created through another sign-in provider needs a local password for Subsonic.
 
-The player's Wi-Fi must resolve the name to a reachable IPv4 address and reach
-the HTTPS port. The device clock must be correct, and the server's certificate
+For a direct connection, the player's Wi-Fi must resolve the name to a reachable
+IPv4 address and reach the HTTPS port. The device clock must be correct, and the server's certificate
 chain and name must verify. Sonix uses its existing trust bundle. If needed, put
 a suitable CA bundle at `<card>/.local/cacert.pem` or set the absolute
 `[network] ca_bundle` path in `device_config.ini`, then restart the player.
@@ -206,9 +206,11 @@ Choose an album or playlist and tap a track to start the queue at that track.
 Playback needs a writable microSD card for the current track's temporary audio.
 FLAC and MP3 can start while buffering. Other supported formats open once the
 file is in hand. A track interrupted by a Wi-Fi drop can be restarted with
-Play. Sonix browses albums in pages and shows up to 512 items per playlist or
-album. The server must support form POST and original audio with a content
-length. This version was checked against Aurral v3.1.0.
+Play. Resuming at a saved position after a card interruption waits until the
+whole track is buffered so the decoder can seek there. Sonix browses albums
+in pages and shows up to 512 items per playlist or album. The server must support
+form POST and original audio with a content length. This version was checked
+against Aurral v3.1.0.
 
 A track at least 30 seconds long qualifies for Aurral history after half its
 duration or four minutes of playback, whichever comes first. Sonix keeps
@@ -218,7 +220,8 @@ other listens can still be submitted. Aurral v3.1.0 has no idempotent scrobble
 operation. If the response was lost after the server may have received a
 submission, Sonix shows the listen as unconfirmed and does not resend it.
 Subsonic listens go through Aurral for ListenBrainz if configured. Sonix's own
-ListenBrainz sign-in continues to handle other playback.
+ListenBrainz sign-in continues to handle other playback. Factory reset clears
+the Subsonic history queue from the player.
 
 ## Building for the device
 
@@ -368,6 +371,51 @@ the folder is for: `HiBy R3 Pro II` in `R3PII/`, `HiBy R1` in `R1/`. The packer
 checks it, writes the build stamp into the `build_version` key, and stops if
 either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
+
+### Optional Tailscale for Subsonic on the HiBy R1
+
+Build the player as above and build the pinned userspace daemon with Go 1.27.4.
+From the repository root, copy the target player and launcher next to the firmware
+packer, as for a regular R1 image. The HiBy R1 2.0 stock image needs the packer's
+existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
+With both flags, the packer also removes the stock NTP daemon, the unused
+Bluetooth OBEX daemon and its calendar libraries, and the BlueZ test scripts.
+Sonix uses `ntpdate` for time sync and BlueZ with BlueALSA for Bluetooth audio.
+The reviewed image uses 256 KiB LZO blocks and has 588 KiB of root filesystem
+headroom. The packer prints the free bytes for each build.
+
+```sh
+scripts/tailscale/build-r1.sh
+sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools
+```
+
+Open **Wireless → Tailscale** and turn on **Use Tailscale**.
+Wait for Wi-Fi, then choose **Sign in**. Scan the QR code on a phone and
+authorize the player. If your tailnet requires device approval, wait for that
+approval. Subsonic setup is under **Subsonic → Connection**. Enter the complete
+HTTPS service address and your Subsonic credentials there. Use the same
+address each time to retain the association with pending listens.
+
+While Tailscale is enabled, Sonix's HTTP client sends HTTPS requests for
+full `.ts.net` hostnames through the daemon. Sonix still verifies the
+certificate and hostname, and authenticated requests reject redirects.
+Normal Wi-Fi DNS and routing continue to handle other addresses. The daemon
+runs in userspace when Wi-Fi has an address and accepts Sonix requests on a
+private Unix socket. It blocks inbound tailnet connections and provides
+no TUN interface, proxy listener, exit-node or subnet-routing configuration.
+
+Turn off the switch to stop the daemon and preserve its identity for the next
+connection. **Remove local Tailscale identity** stops the daemon and removes
+the saved identity, interrupted state writes, and Tailnet Lock trust data from
+internal storage. If power is lost during removal, Sonix completes it at next
+boot. Factory reset also removes the local identity. Revoke the device
+separately in the tailnet admin console if it should lose access there. To
+remove Tailscale from the firmware image, build again without `--tailscale`, using
+the same R1 base and normal rollback procedure. The stock debugging tools
+can be retained in that image if it fits.
+
+See the [R1 test and verification notes](docs/tailscale-r1.md) for what to check
+on the device before relying on this connection.
 
 ### Streaming keys
 

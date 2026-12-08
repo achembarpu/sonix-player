@@ -47,3 +47,5 @@ sonix-player/tmp/
 sonix-packer/r1-broadcom.upt
 sonix-packer/libsonix-brotlidec.so
 sonix-packer/brotli.LICENSE
+/sonix-packer/tailscaled
+/sonix-packer/tailscaled.LICENSE

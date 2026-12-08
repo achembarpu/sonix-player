@@ -67,6 +67,8 @@ int json_root(const json_doc_t *doc);
 // these services use plain ASCII keys where raw text would do, but a key
 // carrying a backslash must not slip through unnoticed.
 int json_get(const json_doc_t *doc, int obj, const char *key);
+// Like json_get, but treats duplicate keys as a missing value.
+int json_get_unique(const json_doc_t *doc, int obj, const char *key);
 
 // Element `index` of array `arr`, or -1.
 int json_at(const json_doc_t *doc, int arr, int index);
@@ -90,6 +92,8 @@ int json_path(const json_doc_t *doc, int from, const char *path);
 // \uXXXX, surrogate pairs included, converted to UTF-8). Truncates to `size`.
 // False when the token is not a string, leaving `out` empty.
 bool json_str(const json_doc_t *doc, int tok, char *out, size_t size);
+// For identifiers, reject truncation, embedded NULs, and malformed escapes.
+bool json_str_exact(const json_doc_t *doc, int tok, char *out, size_t size);
 
 long json_long(const json_doc_t *doc, int tok, long fallback);
 
