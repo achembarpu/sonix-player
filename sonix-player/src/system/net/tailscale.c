@@ -270,7 +270,12 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		if (retry_deadline && retry_deadline < deadline) {
 			deadline = retry_deadline;
 		}
+		int64_t attempt_at = monotonic_ms();
 		int fd = local_request(request, timeout, deadline, &code, watch, context);
+		if (retry_deadline > attempt_at) {
+			fprintf(stderr, "tailscale: recovery tunnel result %d in %lld ms\n",
+					code, (long long)(monotonic_ms() - attempt_at));
+		}
 		pthread_mutex_lock(&lock);
 		bool unchanged = revision == started_at && !stop_requested && !shutting_down;
 		// Address acquisition can follow radio wake by several seconds.
@@ -652,7 +657,7 @@ static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
 	unsigned retry = 0, starting = 0, share_retry = 0;
-	bool shared = false, served = false;
+	bool shared = false, served = false, rebind = false;
 	time_t login_deadline = 0;
 	bool login_failed = false;
 	pthread_mutex_lock(&lock);
@@ -678,6 +683,12 @@ static void *daemon_worker(void *unused) {
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (stopping && run) {
 			next.state = TAILSCALE_STARTING;
+		}
+		// The driver can remove and recreate wlan0 with the same address.
+		// An enrolled daemon kept through that interval needs fresh sockets
+		// and endpoints after the kernel installs the route again.
+		if (pid > 0 && wanted && served && !wifi_ready) {
+			rebind = true;
 		}
 		if (pid > 0 && !wanted) {
 			stop_daemon(pid);
@@ -708,10 +719,19 @@ static void *daemon_worker(void *unused) {
 				pid = start_daemon();
 				starting = 0;
 				served = false;
+				rebind = false;
 				if (pid < 0) {
 					retry = 5;
 				}
 			}
+			if (rebind && pid > 0 && wifi_ready && wifi_has_default_route() && current_revision(started_at)) {
+				int64_t began = monotonic_ms();
+				bool rebound = post("sonix-network-changed", "");
+				fprintf(stderr, "tailscale: wake endpoint refresh %s in %lld ms\n",
+						rebound ? "acknowledged" : "unavailable", (long long)(monotonic_ms() - began));
+				rebind = false;
+			}
+
 			if (retry > 0) {
 				retry--;
 				next.state = wifi_ready ? TAILSCALE_FAILED : TAILSCALE_WAIT_WIFI;
@@ -823,7 +843,7 @@ static void *daemon_worker(void *unused) {
 			} else {
 				struct timespec deadline;
 				clock_gettime(CLOCK_MONOTONIC, &deadline);
-				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status;
+				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status && !rebind;
 				if (login_deadline) {
 					deadline.tv_nsec += 200000000;
 					deadline.tv_sec += deadline.tv_nsec / 1000000000;

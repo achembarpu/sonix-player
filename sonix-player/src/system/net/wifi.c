@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -1495,6 +1496,27 @@ bool wifi_interface_address(char *out, size_t size) {
 		}
 	}
 	close(fd);
+	return have;
+}
+
+bool wifi_has_default_route(void) {
+	FILE *routes = fopen("/proc/net/route", "r");
+	if (!routes) {
+		return false;
+	}
+	char line[256];
+	bool have = false;
+	while (fgets(line, sizeof(line), routes)) {
+		char iface[IFNAMSIZ];
+		unsigned long destination, flags;
+		// Linux prints the destination and flags as hexadecimal.
+		if (sscanf(line, "%15s %lx %*s %lx", iface, &destination, &flags) == 3 &&
+			destination == 0 && (flags & RTF_UP) && !strcmp(iface, WIFI_IFACE)) {
+			have = true;
+			break;
+		}
+	}
+	fclose(routes);
 	return have;
 }
 

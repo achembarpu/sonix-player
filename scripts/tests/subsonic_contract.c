@@ -31,6 +31,7 @@ const char *tr(const char *text) { return text; }
 static bool fixture_wifi;
 bool wifi_get_enabled(void) { return fixture_wifi; }
 bool wifi_get_enabled_or_parked(void) { return fixture_wifi; }
+bool wifi_has_default_route(void) { return fixture_wifi; }
 bool wifi_interface_address(char *out, size_t size) { (void)out; (void)size; return fixture_wifi; }
 const char *storage_sd_root(void) { return card_root; }
 bool storage_sd_ready(void) { return true; }

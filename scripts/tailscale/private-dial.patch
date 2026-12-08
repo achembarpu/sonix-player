@@ -2,13 +2,14 @@
 +++ b/ipn/localapi/localapi.go
 @@ -9 +8,0 @@
 -	"cmp"
-@@ -139,2 +138,3 @@
+@@ -139,2 +138,4 @@
 -	if buildfeatures.HasOutboundProxy || buildfeatures.HasSSH {
 -		Register("dial", (*Handler).serveDial)
 +	if buildfeatures.HasNetstack {
 +		Register("sonix-dial", (*Handler).serveDial)
 +		Register("sonix-status-v2", (*Handler).serveSonixStatus)
-@@ -1322,0 +1323,13 @@
++		Register("sonix-network-changed", (*Handler).serveSonixNetworkChanged)
+@@ -1322,0 +1324,31 @@
 +func (h *Handler) serveSonixStatus(w http.ResponseWriter, r *http.Request) {
 +	if !h.PermitWrite {
 +		http.Error(w, "access denied", http.StatusForbidden)
@@ -22,12 +23,30 @@
 +	json.NewEncoder(w).Encode(h.b.SonixStatus())
 +}
 +
-@@ -1323,0 +1341,4 @@
++func (h *Handler) serveSonixNetworkChanged(w http.ResponseWriter, r *http.Request) {
 +	if !h.PermitWrite {
 +		http.Error(w, "access denied", http.StatusForbidden)
 +		return
 +	}
-@@ -1335,6 +1356,4 @@
++	if r.Method != httpm.POST {
++		http.Error(w, "POST required", http.StatusMethodNotAllowed)
++		return
++	}
++
++	// Sonix parked the radio. Refresh endpoints even if the same route
++	// returned. ReSTUN schedules discovery after local sockets are rebound.
++	conn := h.b.MagicConn()
++	conn.Rebind()
++	conn.ReSTUN("sonix-network-changed")
++	w.WriteHeader(http.StatusNoContent)
++}
++
+@@ -1323,0 +1360,4 @@
++	if !h.PermitWrite {
++		http.Error(w, "access denied", http.StatusForbidden)
++		return
++	}
+@@ -1335,6 +1375,4 @@
 -	if hostStr == "" || portStr == "" {
 -		http.Error(w, "missing Dial-Host or Dial-Port header", http.StatusBadRequest)
 -		return
@@ -38,7 +57,7 @@
 +		http.Error(w, "a Tailscale service hostname and port are required", http.StatusBadRequest)
 +		return
 +	}
-@@ -1342,15 +1360,0 @@
+@@ -1342,15 +1379,0 @@
 -
 -	// Check whether the resolved address is a Tailscale route.
 -	// If not, tell the client to dial it directly so the connection
@@ -54,7 +73,7 @@
 -		w.WriteHeader(http.StatusOK)
 -		return
 -	}
-@@ -1364,3 +1368,3 @@
+@@ -1364,3 +1387,3 @@
 -	// Dial via Tailscale with the original hostname so UserDial can
 -	// resolve all addresses and race across families (happy eyeballs).
 -	outConn, err := h.b.Dialer().UserDial(r.Context(), network, addr)
