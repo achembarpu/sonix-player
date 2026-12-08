@@ -1833,6 +1833,22 @@ static void limit_realtime_share(void) {
 }
 #endif
 
+static void boot_mark(const char *stage, uint32_t started) {
+	uint32_t uptime = custom_tick_get();
+	printf("startup: %s at %u ms (%u ms in player)\n", stage, uptime, uptime - started);
+}
+
+static void *warm_tls_after_boot(void *unused) {
+	(void)unused;
+	uint32_t started = custom_tick_get();
+	if (!tls_available()) {
+		fprintf(stderr, "tls: unavailable; https radio stations cannot be opened\n");
+	}
+	uint32_t ended = custom_tick_get();
+	printf("startup: TLS warmed at %u ms (%u ms loading)\n", ended, ended - started);
+	return NULL;
+}
+
 int main(int argc, char **argv) {
 	// Before anything at all -- before the signal guards, before the allocator
 	// is tuned, before a display is opened. thttpd runs this same binary as the
@@ -1841,6 +1857,8 @@ int main(int argc, char **argv) {
 	if (webcgi_result >= 0) {
 		return webcgi_result;
 	}
+
+	uint32_t boot_started = custom_tick_get();
 
 	// On this device dying means rebooting (see above).
 	install_signal_guards();
@@ -1856,6 +1874,7 @@ int main(int argc, char **argv) {
 	signal(SIGINT, sigint_handler);
 
 	logging_init();
+	boot_mark("process started", boot_started);
 
 	printf("Starting sonix_player...\n");
 
@@ -1941,6 +1960,7 @@ int main(int argc, char **argv) {
 	audio_set_gapless(config_get_int("audio", "gapless", 0) != 0);
 	clock_init();
 	adb_apply_saved_state();
+	boot_mark("settings loaded", boot_started);
 	// The buttons on the headset cable: the kernel module starts disabled and
 	// only remembers what was last written to it, so the configured state has
 	// to be written back on every boot, on or off.
@@ -2054,6 +2074,7 @@ int main(int argc, char **argv) {
 	};
 
 	system_start_services(&system_cfg, post_gui_popup, NULL);
+	boot_mark("display and storage ready", boot_started);
 
 #ifndef HOST_BUILD
 	logging_attach_sd(storage_sd_root());
@@ -2164,12 +2185,8 @@ int main(int argc, char **argv) {
 		radio_store_open(db_root);
 	}
 
-	// TLS, so an https:// station can be opened at all. Warmed up here rather
-	// than on first use for two reasons: the first call parses a ~200 KB
-	// certificate bundle, which on this CPU is long enough to be felt if it
-	// happens while a list is being drawn, and the log line it prints says
-	// which bundle was found -- which is the first thing to look at when
-	// https stations fail.
+	boot_mark("library opened", boot_started);
+
 	tls_set_card_root(gui_cfg.sd_root_path);
 	// Where downloaded stream tracks go. The real card is used -- the same
 	// root the Qobuz page and the card watcher use -- and not
@@ -2200,9 +2217,7 @@ int main(int argc, char **argv) {
 	// rather than to the local database.
 	library_forget_under(qobuzcache_dir());
 	library_forget_under(tidalcache_dir());
-	if (!tls_available()) {
-		fprintf(stderr, "tls: unavailable; https radio stations cannot be opened\n");
-	}
+
 
 	// The radios, before the interface: both read their switch out of the
 	// config here, and the Wireless pages are built from those switches, so a
@@ -2223,7 +2238,9 @@ int main(int argc, char **argv) {
 	// they are built, and read before this they all say off, 0 minutes.
 	sleeptimer_init();
 
+	boot_mark("building UI", boot_started);
 	gui_init(&gui_cfg);
+	boot_mark("UI built", boot_started);
 
 	// Following what is played, for the play counts and the scrobblers. Its
 	// own timer, so it runs whichever settings pages are built.
@@ -2397,9 +2414,20 @@ int main(int argc, char **argv) {
 	watchdog_start();
 
 	printf("Entering main event loop...\n");
+	bool first_turn = true;
 	while (running) {
 		ui_heartbeat++;
 		uint32_t time_till_next = lv_timer_handler();
+		if (first_turn) {
+			first_turn = false;
+			boot_mark("UI loop active", boot_started);
+			// Parse the CA bundle off the UI thread after the first event turn.
+			// TLS callers share the loader lock if a request arrives first.
+			pthread_t tls_worker;
+			if (pthread_create(&tls_worker, NULL, warm_tls_after_boot, NULL) == 0) {
+				pthread_detach(tls_worker);
+			}
+		}
 		power_keep_animations_paused();
 		if (time_till_next > MAIN_LOOP_MAX_SLEEP_MS) {
 			time_till_next = MAIN_LOOP_MAX_SLEEP_MS; // also catches LV_NO_TIMER_READY
