@@ -279,7 +279,8 @@ static void post_result(const job_t *job, const char *error) {
 
 // The normal decoders can wait on a growing MP3 or FLAC. Other containers can
 // need data at the end of the file when they open, so give them the complete file.
-static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name) {
+static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name,
+							bool *retry) {
 	const char *suffix = strrchr(job->path, '.');
 	long total = stream->content_length;
 	bool progressive = total > 0 && (!strcmp(suffix, ".flac") || !strcmp(suffix, ".mp3"));
@@ -301,6 +302,7 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	long done = 0;
 	bool announced = false;
 	bool framed_end = false;
+	bool interrupted = false;
 	const char *error = NULL;
 	while ((!total || done < total) && current(job)) {
 		char bytes[32 * 1024];
@@ -311,6 +313,7 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 			break;
 		}
 		if (n <= 0) {
+			interrupted = !progressive;
 			error = tr("subsonic_stream_interrupted");
 			break;
 		}
@@ -349,12 +352,16 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	if (complete) {
 		memcpy(ready_path, job->path, sizeof(ready_path));
 	} else if (still_wanted) {
-		memcpy(failed_path, job->path, sizeof(failed_path));
 		ready_path[0] = '\0';
 	}
 	pthread_mutex_unlock(&lock);
 	if (!complete) {
-		unlinkat(cache, name, 0);
+		bool discarded = unlinkat(cache, name, 0) == 0 || errno == ENOENT;
+		// Containers like M4A have no decoder or playback history until the
+		// complete file is ready. Restart a stalled read with a fresh request.
+		if (retry) {
+			*retry = interrupted && still_wanted && discarded;
+		}
 	}
 	if (progressive) {
 		growfile_finish(job->path, complete);
@@ -376,28 +383,41 @@ static bool watch_socket(int fd, void *context) {
 	return allowed;
 }
 
-static void download(job_t *job) {
-	streamturn_acquire();
+static const char *download_once(job_t *job, subsonic_error_t *response, bool *retry) {
 	http_stream_t stream;
-	subsonic_error_t response;
+	if (!current(job)) {
+		return NULL;
+	}
+	if (!subsonic_stream(&job->profile, job->id, &stream, response, watch_socket, job)) {
+		return response->text;
+	}
+
 	const char *error = NULL;
-	if (current(job) && subsonic_stream(&job->profile, job->id, &stream, &response, watch_socket, job)) {
-		if (current(job)) {
-			if (stream.content_length > FILE_LIMIT) {
-				error = tr("subsonic_track_large");
-			} else {
-				const char *name;
-				int cache = cache_open_for_file(job->path, &name);
-				int fd = cache < 0 ? -1 : openat(cache, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-				error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd, cache, name);
-				if (cache >= 0) {
-					close(cache);
-				}
+	if (current(job)) {
+		if (stream.content_length > FILE_LIMIT) {
+			error = tr("subsonic_track_large");
+		} else {
+			const char *name;
+			int cache = cache_open_for_file(job->path, &name);
+			int fd = cache < 0 ? -1 : openat(cache, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd, cache, name, retry);
+			if (cache >= 0) {
+				close(cache);
 			}
 		}
-		http_stream_close(&stream);
-	} else if (current(job)) {
-		error = response.text;
+	}
+	http_stream_close(&stream);
+	return error;
+}
+
+static void download(job_t *job) {
+	streamturn_acquire();
+	subsonic_error_t response;
+	bool retry = false;
+	const char *error = download_once(job, &response, &retry);
+	if (retry && current(job)) {
+		fprintf(stderr, "subsonic: retrying interrupted audio before playback\n");
+		error = download_once(job, &response, NULL);
 	}
 	streamturn_release();
 	pthread_mutex_lock(&lock);

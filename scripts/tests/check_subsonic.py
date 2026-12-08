@@ -119,7 +119,7 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 assert form["id"] == SONG
                 self.server.release_slow.set()
-                if self.path.startswith(("/proxy-track/", "/proxy-track-short/")):
+                if self.path.startswith(("/proxy-track/", "/proxy-track-short/", "/proxy-track-recover/")):
                     assert self.request_version == "HTTP/1.1"
                     self.protocol_version = "HTTP/1.1"
                     self.send_response(200)
@@ -127,8 +127,15 @@ class Fixture(BaseHTTPRequestHandler):
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    with self.server.state_lock:
+                        path = self.path.split("/")[1]
+                        attempts = self.server.proxy_attempts.get(path, 0)
+                        self.server.proxy_attempts[path] = attempts + 1
+                    if path == "proxy-track-recover" and attempts == 0:
+                        self.wfile.write(b"3\r\nold\r\n")
+                        return
                     self.wfile.write(b"2\r\nmu\r\n3;fixture=1\r\nsic\r\n")
-                    if not self.path.startswith("/proxy-track-short/"):
+                    if path != "proxy-track-short":
                         self.wfile.write(b"0\r\nX-Fixture-Trailer: ok\r\n\r\n")
                 else:
                     mime = "application/octet-stream; charset=binary" if self.path.startswith("/generic-mime/") else "audio/flac"
@@ -196,6 +203,7 @@ def serve(cert, key, port=0):
     server.salts = set()
     server.submissions = []
     server.short_attempts = 0
+    server.proxy_attempts = {}
     server.submitted = threading.Event()
     server.release_slow = threading.Event()
     server.waiting_for_headers = threading.Event()
@@ -369,6 +377,8 @@ def main():
             run("generic-mime", url + "/generic-mime")
             run("proxy-track", url + "/proxy-track")
             run("proxy-track-short", url + "/proxy-track-short")
+            run("proxy-track-recover", url + "/proxy-track-recover")
+            assert server.proxy_attempts == {"proxy-track": 1, "proxy-track-short": 2, "proxy-track-recover": 2}
             run("drip", url + "/drip")
             run("cancel-before-headers", url + "/slow-headers")
             run("auth-fail", url, user="other")
