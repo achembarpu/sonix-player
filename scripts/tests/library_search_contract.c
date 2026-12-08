@@ -3,11 +3,20 @@
 
 static const library_list_t kinds[] = {LIBRARY_LIST_TRACKS, LIBRARY_LIST_ALBUMS, LIBRARY_LIST_ARTISTS};
 static atomic_bool entered, cancel;
+static unsigned progress_calls;
 static library_index_t *canceled[3];
 
 static bool cancel_search(void *context) {
 	(void)context;
-	atomic_store(&entered, true);
+	if (++progress_calls == 8) {
+		// By now SQLite has begun stepping the statement. Hold it here until
+		// the test has confirmed that the main database lock is available.
+		atomic_store(&entered, true);
+		const struct timespec delay = {.tv_nsec = 1000000};
+		while (!atomic_load(&cancel)) {
+			nanosleep(&delay, NULL);
+		}
+	}
 	return atomic_load(&cancel);
 }
 
