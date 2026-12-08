@@ -113,8 +113,9 @@ def main():
         for mode in ("lifecycle", "interrupted-forget", "rollback"):
             if mode != "rollback":
                 (state / "tka-profiles" / "fixture").mkdir(parents=True, mode=0o700)
+                (state / "certs").mkdir(mode=0o700)
                 state.chmod(0o700)
-                for name in ("tailscaled.state", "tailscaled.state.tmp42", "unrelated",
+                for name in ("tailscaled.state", "tailscaled.state.tmp42", "unrelated", "certs/fixture.key",
                              "tka-profiles/fixture/chain"):
                     (state / name).write_text("fixture, contains no credentials\n")
                     (state / name).chmod(0o600)

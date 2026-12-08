@@ -11,6 +11,7 @@
 #include "src/system/core/logging.h"
 #include "src/system/bluetooth/btlog.h"
 #include "src/system/net/tailscale.h"
+#include "src/system/net/syncthing.h"
 #include "src/system/streaming/subsonicplay.h"
 #include "src/system/streaming/subsonicsession.h"
 #include "src/system/streaming/qobuzcache.h"
@@ -193,6 +194,7 @@ void factoryreset_run(void) {
 		fprintf(stderr, "factoryreset: could not queue Tailscale identity removal\n");
 	}
 	tailscale_shutdown();
+	syncthing_shutdown();
 
 	// Push the time into the RTC as on every other exit path, otherwise the
 	// reboot comes back with whatever the RTC remembered.

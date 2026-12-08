@@ -1,4 +1,5 @@
 #include "src/system/net/tailscale.h"
+#include "src/system/net/syncthing.h"
 #include "system.h"
 
 #include <dirent.h>
@@ -818,6 +819,7 @@ static void card_databases_detach(void) {
 	}
 	card_attached = false;
 	tailscale_transfer_release_card();
+	syncthing_release_card();
 
 	// Playback first. The playback thread keeps the track's descriptor open for
 	// the whole track -- and with "remember track" a track is loaded and paused
@@ -1051,6 +1053,7 @@ static void log_open_on_card(void) {
 }
 
 void storage_release_for_shutdown(void) {
+	syncthing_shutdown();
 	if (!g_storage_cfg || !g_storage_cfg->manage_mount) {
 		return;
 	}
@@ -1101,6 +1104,7 @@ static void *card_supervisor_thread(void *arg) {
 	for (;;) {
 		sleep(4);
 		storage_recheck_card();
+		syncthing_poll();
 	}
 	return NULL;
 }

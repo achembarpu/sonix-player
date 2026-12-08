@@ -1,6 +1,8 @@
 #ifndef TAILSCALE_H
 #define TAILSCALE_H
 
+#define TAILSCALE_LOOPBACK_SOCKS "127.0.0.1:1055"
+
 #include <stdbool.h>
 #include <stddef.h>
 

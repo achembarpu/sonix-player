@@ -74,6 +74,7 @@ static void assert_identity_removed(void) {
 	assert(access(FIXTURE_STATE "/tailscaled.state", F_OK) != 0);
 	assert(access(FIXTURE_STATE "/tailscaled.state.tmp42", F_OK) != 0);
 	assert(access(FIXTURE_STATE "/tka-profiles", F_OK) != 0);
+	assert(access(FIXTURE_STATE "/certs", F_OK) != 0);
 	assert(access(FIXTURE_STATE "/forget-pending", F_OK) != 0);
 	assert(access(FIXTURE_STATE "/unrelated", F_OK) == 0);
 }

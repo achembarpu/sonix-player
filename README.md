@@ -382,8 +382,10 @@ full `.ts.net` hostnames through the daemon. Sonix still verifies the
 certificate and hostname, and authenticated requests reject redirects.
 Normal Wi-Fi DNS and routing continue to handle other addresses. The daemon
 runs in userspace when Wi-Fi has an address and accepts Sonix requests on a
-private Unix socket. The optional firmware runs without a TUN interface,
-proxy listener, exit node, or subnet router.
+private Unix socket. A loopback-only TCP SOCKS5 listener lets Syncthing and
+other local clients opt into the same userspace network. Missing tailnet
+names or routes fail inside that listener. The optional firmware runs
+without a TUN interface, exit node, or subnet router.
 
 In **Wireless → Wi-Fi Transfer**, enable **Share over Tailscale** and start
 Wi-Fi Transfer. The preference is remembered. The HTTPS page runs while
@@ -407,6 +409,12 @@ can be retained in that image if it fits.
 
 See the [R1 test and verification notes](docs/tailscale-r1.md) for what to check
 on the device before relying on this connection.
+
+### Optional Syncthing on the HiBy R1
+
+Use **Wireless → Syncthing** to receive a NAS library into **Syncthing Music**
+on the microSD card. Install the optional daemon and set the NAS address as
+described in the [R1 Syncthing setup](docs/syncthing-r1.md).
 
 ### Streaming keys
 

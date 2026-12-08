@@ -41,8 +41,12 @@ On the player, use **Wireless → Tailscale** for the daemon and
 state directory is `/usr/data/sonix-tailscale` with mode 0700. The control
 socket has mode 0600 beneath the owner-only `/run/sonix-tailscale` directory.
 The worker uses a compact enrollment status endpoint and starts the daemon
-without inherited player sockets. The daemon enforces outbound-only tailnet
-traffic even when a saved profile allows incoming connections. An unreadable
+without inherited player sockets. When Wi-Fi Transfer is inactive, the daemon
+enforces outbound-only tailnet traffic even when a saved profile allows
+incoming connections. With sharing active, the tailnet policy still
+authorizes peers, and the node's TCP 443 serves only the transfer inbox.
+Clients on the player can use the loopback SOCKS5 listener with explicitly
+configured tailnet destinations. An unreadable
 or corrupt state store blocks daemon startup. Local control replies have
 deadlines so a stalled daemon cannot hold up the worker indefinitely. When
 connected, the supervisor checks every ten seconds in the background. Opening

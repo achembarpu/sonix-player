@@ -1,4 +1,5 @@
 #include "src/system/net/tailscale.h"
+#include "src/system/net/syncthing.h"
 #include "usb.h"
 
 #include "src/system/device/adb.h"
@@ -697,8 +698,10 @@ static void storage_export(void) {
 	// and the player write to the same medium, and the player reads a stale
 	// snapshot of the filesystem.
 	storage_active = true;
-	if (!tailscale_transfer_release_card()) {
-		fprintf(stderr, "usb: tailnet transfer is still stopping; card export abandoned\n");
+	bool transfer_stopped = tailscale_transfer_release_card();
+	bool sync_stopped = syncthing_release_card();
+	if (!transfer_stopped || !sync_stopped) {
+		fprintf(stderr, "usb: wireless file transfers are still stopping; card export abandoned\n");
 		storage_active = false;
 		return;
 	}

@@ -13,7 +13,6 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -21,6 +20,7 @@
 #include <unistd.h>
 
 #include "src/system/core/config.h"
+#include "src/system/core/childfds.h"
 #include "src/system/core/json.h"
 #include "src/system/net/wifi.h"
 
@@ -245,44 +245,6 @@ static bool private_directory(const char *path) {
 	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
-// This runs after fork in a multithreaded process. Use the kernel directory
-// iterator directly so no libc allocation or directory lock is inherited.
-static bool close_inherited_fds(void) {
-	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-	if (dir < 0) {
-		return false;
-	}
-	struct linux_dirent64 {
-		uint64_t inode;
-		int64_t offset;
-		unsigned short length;
-		unsigned char type;
-		char name[];
-	};
-	_Alignas(struct linux_dirent64) char buffer[1024];
-	long count;
-	do {
-		count = syscall(SYS_getdents64, dir, buffer, sizeof(buffer));
-		if (count < 0 && errno == EINTR) {
-			continue;
-		}
-		for (long i = 0; i < count;) {
-			const struct linux_dirent64 *entry = (const void *)(buffer + i);
-			int fd = 0;
-			const char *digit = entry->name;
-			for (; *digit >= '0' && *digit <= '9'; digit++) {
-				fd = fd * 10 + (*digit - '0');
-			}
-			if (!*digit && fd > STDERR_FILENO && fd != dir) {
-				close(fd);
-			}
-			i += entry->length;
-		}
-	} while (count > 0 || (count < 0 && errno == EINTR));
-	close(dir);
-	return count == 0;
-}
-
 static pid_t start_daemon(void) {
 	if (!private_directory(TAILSCALE_STATE_DIR) || !private_directory(TAILSCALE_RUN_DIR)) {
 		return -1;
@@ -295,7 +257,9 @@ static pid_t start_daemon(void) {
 	} else if (errno != ENOENT) {
 		return -1;
 	}
-	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR, "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support", NULL};
+	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR,
+						  "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support",
+						  "--socks5-server=" TAILSCALE_LOOPBACK_SOCKS, NULL};
 	const char *env[] = {"PATH=/usr/bin:/bin", "GOMAXPROCS=1", "GOMEMLIMIT=12MiB", "SSL_CERT_FILE=/etc/ssl/cert.pem", NULL};
 	pid_t parent = getpid();
 	pid_t pid = fork();
@@ -474,7 +438,7 @@ static bool mark_forget(void) {
 	return ok;
 }
 
-// Tailscale keeps Tailnet Lock trust data in its own profile directory.
+// Remove a private daemon directory without following directory symlinks.
 static bool remove_profile_dir(int parent, const char *name) {
 	int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0) {
@@ -518,7 +482,7 @@ static bool forget_identity(void) {
 		close(fd);
 		return false;
 	}
-	bool ok = remove_profile_dir(fd, "tka-profiles");
+	bool ok = remove_profile_dir(fd, "tka-profiles") && remove_profile_dir(fd, "certs");
 	while (ok) {
 		errno = 0;
 		const struct dirent *entry = readdir(dir);
