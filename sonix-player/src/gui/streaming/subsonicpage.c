@@ -207,6 +207,9 @@ static void result_tick(lv_timer_t *timer) {
 			stop_remote_playback();
 			config_set("subsonic", "server", request->profile.server);
 			config_set("subsonic", "user", request->profile.user);
+			if (subsonic_session_can_remember()) {
+				config_set_bool("subsonic", "remember_sign_in", request->remember);
+			}
 			if (!config_save()) {
 				gui_notify_popup("subsonic_settings_failed");
 			}
@@ -368,11 +371,12 @@ static void open_connection(lv_event_t *event) {
 	subsonic_clear(&profile, sizeof(profile));
 	lv_textarea_set_text(fields[2], "");
 	bool can_remember = subsonic_session_can_remember();
+	bool remember = can_remember && (subsonic_session_remembered() ||
+					  config_get_bool("subsonic", "remember_sign_in", true));
 	lv_obj_set_hidden(remember_switch, !can_remember);
 	lv_obj_set_hidden(remember_label, !can_remember);
-	lv_obj_set_state(remember_switch, LV_STATE_CHECKED, subsonic_session_remembered());
-	lv_label_set_text(connection_status, tr(subsonic_session_remembered() ?
-			"subsonic_remember_device" : "subsonic_session_only"));
+	lv_obj_set_state(remember_switch, LV_STATE_CHECKED, remember);
+	lv_label_set_text(connection_status, tr(remember ? "subsonic_remember_device" : "subsonic_session_only"));
 	bool known_server = lv_textarea_get_text(fields[0])[0] != '\0';
 	for (int i = 0; i < 3; i++) {
 		keyboard_show_caret(fields[i], i == (known_server ? 2 : 0));

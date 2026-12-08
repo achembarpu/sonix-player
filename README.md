@@ -189,10 +189,11 @@ The device's buttons are on the keyboard:
 
 In **Streaming → Subsonic → Subsonic connection**, enter the server hostname
 or HTTPS base URL, username, and password. Use the certificate's DNS name.
-Sonix remembers the URL and username. Turn on **Remember sign-in** to save
-the password in a root-only file in internal storage. Signing out or resetting
-the player clears the saved sign-in. With the switch off, enter the password
-again after a restart.
+Sonix remembers the URL and username. **Remember sign-in** is on by default
+and saves the password after a successful connection in a root-only file in
+internal storage. Turn it off when connecting to keep the password only for
+the current session. Sonix remembers that choice. Signing out or resetting
+the player clears the saved sign-in.
 
 If Aurral rejects a local account's token, sign in to Aurral once using the
 local password, then try again on Sonix. An account created through another
