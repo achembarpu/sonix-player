@@ -46,6 +46,8 @@
 #   ./sonix_firmware_packer.sh --strip-elf-symbols PATH
 #                                                    strip unused MIPS ELF symbols with GNU strip
 #   ./sonix_firmware_packer.sh --compress-fonts       losslessly pack bundled fonts
+#   ./sonix_firmware_packer.sh --compress-fonts-brotli
+#                                                    use optional Brotli font packing
 #   ./sonix_firmware_packer.sh --r1-broadcom-only     build only r1-broadcom.upt
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
@@ -56,6 +58,7 @@ set -euo pipefail
 # --- options ---
 STRIP_ELF=
 COMPRESS_FONTS=0
+FONT_CODEC=zopfli
 R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
 while [ $# -gt 0 ]; do
@@ -68,7 +71,8 @@ while [ $# -gt 0 ]; do
 		STRIP_ELF="$2"
 		shift
 		;;
-	--compress-fonts) COMPRESS_FONTS=1 ;;
+	--compress-fonts) COMPRESS_FONTS=1; FONT_CODEC=zopfli ;;
+	--compress-fonts-brotli) COMPRESS_FONTS=1; FONT_CODEC=brotli ;;
 	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
@@ -413,10 +417,16 @@ fi
 [ -f "$PLAYER_BIN" ] || die "sonix_player is not next to this script."
 if [ "$COMPRESS_FONTS" -eq 1 ]; then
 	[ -n "$PACKER_PYTHON" ] || die "--compress-fonts needs Python 3."
-	"$PACKER_PYTHON" -c 'import zopfli.zlib' 2>/dev/null ||
-		die "--compress-fonts needs the Python zopfli package. See README.md."
-	LC_ALL=C grep -aFq 'SONIXFONT1' "$PLAYER_BIN" ||
-		die "Rebuild sonix_player with packed font support before using --compress-fonts."
+	if [ "$FONT_CODEC" = brotli ]; then
+		"$PACKER_PYTHON" -c 'import brotli' 2>/dev/null || die "Brotli font packing needs the Python brotli package."
+		LC_ALL=C grep -aFq 'SONIXFONT2' "$PLAYER_BIN" || die "Rebuild sonix_player with Brotli font support."
+		[ -f "$SCRIPT_DIR/libsonix-brotlidec.so" ] && [ -f "$SCRIPT_DIR/brotli.LICENSE" ] ||
+			die "Build the MIPS decoder with scripts/build-brotli-r1.sh."
+	else
+		"$PACKER_PYTHON" -c 'import zopfli.zlib' 2>/dev/null ||
+			die "--compress-fonts needs the Python zopfli package. See README.md."
+		LC_ALL=C grep -aFq 'SONIXFONT1' "$PLAYER_BIN" || die "Rebuild sonix_player with packed font support."
+	fi
 fi
 
 ASSETS_DIR="$SCRIPT_DIR/assets"
@@ -1099,7 +1109,11 @@ build_one() {
 	fi
 	if [ "$COMPRESS_FONTS" -eq 1 ]; then
 		step "[$MODEL_NAME] compressing bundled fonts"
-		"$PACKER_PYTHON" "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts"
+		"$PACKER_PYTHON" "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts" "$FONT_CODEC"
+		if [ "$FONT_CODEC" = brotli ]; then
+			install -m 755 "$SCRIPT_DIR/libsonix-brotlidec.so" "$SQUASH_DIR/usr/lib/libsonix-brotlidec.so"
+			install -m 644 "$SCRIPT_DIR/brotli.LICENSE" "$SQUASH_DIR/usr/resource/sonix/brotli.LICENSE"
+		fi
 	fi
 
 	ROOTFS_NEW="$OTA_DIR/rootfs.squashfs"

@@ -45,3 +45,5 @@ sonix-packer/sonix_launch
 sonix-player/tmp/
 
 sonix-packer/r1-broadcom.upt
+sonix-packer/libsonix-brotlidec.so
+sonix-packer/brotli.LICENSE

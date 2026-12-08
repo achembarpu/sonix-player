@@ -329,6 +329,11 @@ from the HiBy R1 2.0 base. This profile removes the AIC8800 radio assets.
 Keep the regular `r1.upt` for general release and recovery. Confirm the
 radio before renaming a personal Broadcom build to `r1.upt` for installation.
 
+The experimental `--compress-fonts-brotli` profile uses lossless Brotli pages
+and the same font cache size. After building the target toolchain, run
+`scripts/build-brotli-r1.sh` and install the Python `brotli` package for the
+packer. Existing `--compress-fonts` images use Zopfli and remain readable.
+
 Each model has a complete overlay of its own and nothing is shared.
 
 An overlay mirrors the rootfs from its root, so a file goes to the path it has
