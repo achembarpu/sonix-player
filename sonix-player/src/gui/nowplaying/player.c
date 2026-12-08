@@ -3919,6 +3919,10 @@ static void update_format_label(const device_state_t *state) {
 		lv_label_set_text(format_label, tr("loading"));
 		return;
 	}
+	if (subsonic_play_failed(state->current_file)) {
+		lv_label_set_text(format_label, tr("subsonic_retry_playback"));
+		return;
+	}
 
 	if (state->stream_sample_rate <= 0 || !state->current_file[0]) {
 		lv_label_set_text(format_label, "");

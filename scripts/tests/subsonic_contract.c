@@ -64,8 +64,10 @@ static posted_t take_post(void) {
 	return result;
 }
 
+static bool proxy_track_case;
+
 void device_state_play_list(const char *const *list, int count, int start) {
-	assert(count == 3 && start == 0);
+	assert(count == (proxy_track_case ? 1 : 3) && start == 0);
 	for (int i = 0; i < count; i++) {
 		snprintf(paths[i], sizeof(paths[i]), "%s", list[i]);
 	}
@@ -73,7 +75,8 @@ void device_state_play_list(const char *const *list, int count, int start) {
 }
 
 void device_state_resume_prepared(const char *path, double position) {
-	assert(strcmp(path, paths[resumed + 1]) == 0 && position == 8.5);
+	assert(strcmp(path, paths[proxy_track_case ? 0 : resumed + 1]) == 0);
+	assert(position == (proxy_track_case ? -1 : 8.5));
 	assert(subsonic_play_prepare(path, position));
 	resumed++;
 }
@@ -202,6 +205,31 @@ static void check_sign_in(const char *mode, const char *settings, const subsonic
 	subsonic_clear(&restored, sizeof(restored));
 }
 
+static void check_proxy_track(const subsonic_profile_t *profile, bool truncated) {
+	proxy_track_case = true;
+	assert(subsonic_session_set(profile, false));
+	subsonic_play_init();
+	subsonic_item_t item = {.id = SONG, .suffix = "m4a"};
+	subsonic_list_t list = {.items = &item, .count = 1};
+	assert(subsonic_play_list(&list, 0));
+	posted_t result = take_post();
+	result.call(result.arg);
+	assert(!subsonic_play_waiting());
+	if (truncated) {
+		assert(!resumed && subsonic_play_failed(paths[0]));
+		assert(!strcmp(notice, "subsonic_stream_interrupted"));
+		assert(access(paths[0], F_OK) != 0);
+	} else {
+		assert(resumed == 1 && !subsonic_play_failed(paths[0]));
+		FILE *file = fopen(paths[0], "rb");
+		char data[5];
+		assert(file && fread(data, 1, sizeof(data), file) == sizeof(data) && fgetc(file) == EOF);
+		assert(!memcmp(data, "music", sizeof(data)));
+		fclose(file);
+		subsonic_play_cancel_except(NULL);
+	}
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 7);
 	const char *mode = argv[1], *url = argv[2], *ca = argv[3], *settings = argv[4], *user = argv[6];
@@ -226,6 +254,8 @@ int main(int argc, char **argv) {
 
 	if (!strncmp(mode, "remember-", sizeof("remember-") - 1)) {
 		check_sign_in(mode, settings, &profile);
+	} else if (!strncmp(mode, "proxy-track", sizeof("proxy-track") - 1)) {
+		check_proxy_track(&profile, !strcmp(mode, "proxy-track-short"));
 	} else if (strcmp(mode, "browse") == 0) {
 		browse(&profile);
 	} else if (strcmp(mode, "invalid-id") == 0) {

@@ -109,8 +109,20 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 assert form["id"] == SONG
                 self.server.release_slow.set()
-                mime = "application/octet-stream; charset=binary" if self.path.startswith("/generic-mime/") else "audio/flac"
-                self.send(b"music", mime)
+                if self.path.startswith(("/proxy-track/", "/proxy-track-short/")):
+                    assert self.request_version == "HTTP/1.1"
+                    self.protocol_version = "HTTP/1.1"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mp4")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"2\r\nmu\r\n3;fixture=1\r\nsic\r\n")
+                    if not self.path.startswith("/proxy-track-short/"):
+                        self.wfile.write(b"0\r\nX-Fixture-Trailer: ok\r\n\r\n")
+                else:
+                    mime = "application/octet-stream; charset=binary" if self.path.startswith("/generic-mime/") else "audio/flac"
+                    self.send(b"music", mime)
         elif self.path.endswith("/scrobble.view"):
             song = form["id"]
             item_retry = self.path.startswith("/item-retry/")
@@ -267,6 +279,8 @@ def main():
             run("browse", url)
             run("invalid-id", url + "/invalid-id")
             run("generic-mime", url + "/generic-mime")
+            run("proxy-track", url + "/proxy-track")
+            run("proxy-track-short", url + "/proxy-track-short")
             run("drip", url + "/drip")
             run("cancel-before-headers", url + "/slow-headers")
             run("auth-fail", url, user="other")
