@@ -387,7 +387,10 @@ static pid_t start_daemon(void) {
 	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR,
 						  "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support",
 						  "--socks5-server=" TAILSCALE_LOOPBACK_SOCKS, NULL};
-	const char *env[] = {"PATH=/usr/bin:/bin", "GOMAXPROCS=1", "GOMEMLIMIT=12MiB", "SSL_CERT_FILE=/etc/ssl/cert.pem", NULL};
+	// On the R1, a 12 MiB soft limit can leave Go reclaiming memory while
+	// the retained daemon is bringing Wi-Fi endpoints back. Leave room for
+	// that work without increasing CPU concurrency on the single core.
+	const char *env[] = {"PATH=/usr/bin:/bin", "GOMAXPROCS=1", "GOMEMLIMIT=20MiB", "SSL_CERT_FILE=/etc/ssl/cert.pem", NULL};
 	pid_t parent = getpid();
 	pid_t pid = fork();
 	if (pid == 0) {
