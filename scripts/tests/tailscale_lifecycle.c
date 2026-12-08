@@ -155,10 +155,23 @@ int main(int argc, char **argv) {
 	assert(getsockname(listener, (struct sockaddr *)&address, &size) == 0);
 
 	tailscale_init();
+	touch(FIXTURE_STATE "/status-unavailable");
 	assert(tailscale_set_enabled(true));
-	tailscale_status_t fresh = wait_for(TAILSCALE_SIGN_IN, false);
-	assert(!fresh.has_identity && !fresh.dns_name[0]);
+	wait_for_file(FIXTURE_STATE "/daemon.pid");
 	pid_t first = daemon_pid();
+	const struct timespec startup_poll = {.tv_nsec = 50000000};
+	struct stat startup_misses = {0};
+	for (int i = 0; i < 250 && startup_misses.st_size < 9; i++) {
+		tailscale_network_changed();
+		nanosleep(&startup_poll, NULL);
+		stat(FIXTURE_STATE "/status-errors", &startup_misses);
+	}
+	assert(startup_misses.st_size >= 9 && daemon_pid() == first);
+	assert(unlink(FIXTURE_STATE "/status-unavailable") == 0);
+	tailscale_status_t fresh = wait_for(TAILSCALE_SIGN_IN, false);
+	assert(unlink(FIXTURE_STATE "/status-errors") == 0);
+	assert(!fresh.has_identity && !fresh.dns_name[0]);
+	assert(daemon_pid() == first);
 	close(listener);
 	listener = socket(AF_INET, SOCK_STREAM, 0);
 	assert(listener >= 0 && bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
