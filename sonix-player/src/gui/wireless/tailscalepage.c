@@ -62,6 +62,7 @@ static void tailscale_tick(lv_timer_t *timer) {
 
 static void tailscale_page_unloaded(lv_event_t *event) {
 	(void)event;
+	tailscale_watch_status(false);
 	clear_login_data(displayed_url, sizeof(displayed_url));
 	lv_qrcode_update(tailscale_qr, " ", 1);
 	lv_obj_set_hidden(tailscale_qr, true);
@@ -97,6 +98,12 @@ static void tailscale_forget_clicked(lv_event_t *event) {
 	confirm_show("tailscale_forget", "tailscale_forget_note", "tailscale_forget", tailscale_forget_confirmed, NULL);
 }
 
+static void tailscale_page_opened(lv_event_t *event) {
+	(void)event;
+	tailscale_watch_status(true);
+	tailscale_tick(NULL);
+}
+
 static void tailscale_page_loaded(lv_event_t *event) {
 	gui_config_t *cfg = lv_event_get_user_data(event);
 	lv_obj_remove_event_cb(tailscale_screen, tailscale_page_loaded);
@@ -111,7 +118,8 @@ static void tailscale_page_loaded(lv_event_t *event) {
 	settingsrow_action(rows, "tailscale_forget", tailscale_forget_clicked, NULL);
 	pagetimer_bind(lv_timer_create(tailscale_tick, 500, NULL), tailscale_screen, NULL);
 	lv_obj_add_event_cb(tailscale_screen, tailscale_page_unloaded, LV_EVENT_SCREEN_UNLOADED, NULL);
-	tailscale_tick(NULL);
+	lv_obj_add_event_cb(tailscale_screen, tailscale_page_opened, LV_EVENT_SCREEN_LOADED, NULL);
+	tailscale_page_opened(NULL);
 }
 
 

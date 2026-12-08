@@ -120,9 +120,17 @@ int main(int argc, char **argv) {
 	touch(FIXTURE_STATE "/approved");
 	wait_for(TAILSCALE_CONNECTED, false);
 
+	struct stat polls;
+	assert(stat(FIXTURE_STATE "/status-polls", &polls) == 0);
+	const struct timespec idle = {.tv_sec = 2, .tv_nsec = 100000000};
+	nanosleep(&idle, NULL);
+	struct stat still;
+	assert(stat(FIXTURE_STATE "/status-polls", &still) == 0 && still.st_size == polls.st_size);
+
 	// Hold the worker in a status poll so it cannot observe the intervening
 	// disabled state. A subsequent enable must still replace that daemon.
 	touch(FIXTURE_STATE "/hold-status");
+	tailscale_watch_status(true);
 	const struct timespec delay = {.tv_nsec = 10000000};
 	for (int i = 0; i < 250 && access(FIXTURE_STATE "/status-held", F_OK) != 0; i++) {
 		nanosleep(&delay, NULL);
@@ -135,10 +143,13 @@ int main(int argc, char **argv) {
 	assert_stopped(first);
 	first = daemon_pid();
 
+	tailscale_watch_status(false);
 	network = false;
+	tailscale_network_changed();
 	wait_for(TAILSCALE_WAIT_WIFI, false);
 	assert_stopped(first);
 	network = true;
+	tailscale_network_changed();
 	wait_for(TAILSCALE_CONNECTED, false);
 	pid_t second = daemon_pid();
 	assert(second != first);

@@ -28,6 +28,8 @@ bool tailscale_enabled(void);
 bool tailscale_set_enabled(bool enabled);
 void tailscale_sign_in(void);
 bool tailscale_forget(void);
+void tailscale_network_changed(void);
+void tailscale_watch_status(bool watching);
 void tailscale_get_status(tailscale_status_t *out);
 void tailscale_shutdown(void);
 

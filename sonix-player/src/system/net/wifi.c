@@ -1,4 +1,5 @@
 #include "wifi.h"
+#include "tailscale.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1233,6 +1234,7 @@ static void poll_status(void) {
 	// The switch has the last word: the poll must never report a link on a radio
 	// that has just been turned off.
 	bool was_online = g_status.state == WIFI_STATE_CONNECTED && g_status.ip[0] != '\0';
+	bool address_changed = strcmp(g_status.ip, status.ip) != 0 && g_enabled;
 	if (!g_enabled) {
 		memset(&g_status, 0, sizeof(g_status));
 		g_status.state = WIFI_STATE_OFF;
@@ -1241,6 +1243,10 @@ static void poll_status(void) {
 	}
 	bool now_online = g_status.state == WIFI_STATE_CONNECTED && g_status.ip[0] != '\0';
 	pthread_mutex_unlock(&lock);
+
+	if (address_changed || now_online != was_online) {
+		tailscale_network_changed();
+	}
 
 	// A fresh association is the moment to ask the network for the time. The
 	// stock player does the same, running ntpdate against 0.pool.ntp.org and
@@ -1416,6 +1422,7 @@ static void set_enabled(bool on, bool remember) {
 		g_serial++;
 	}
 	pthread_mutex_unlock(&lock);
+	tailscale_network_changed();
 
 	if (remember) {
 		config_set_int("wireless", "wifi", on ? 1 : 0);

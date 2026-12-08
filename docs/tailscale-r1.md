@@ -44,7 +44,9 @@ The worker uses a compact enrollment status endpoint and starts the daemon
 without inherited player sockets. The daemon enforces outbound-only tailnet
 traffic even when a saved profile allows incoming connections. An unreadable
 or corrupt state store blocks daemon startup. Local control replies have
-deadlines so a stalled daemon cannot hold up the worker indefinitely. The
+deadlines so a stalled daemon cannot hold up the worker indefinitely. When
+connected, the supervisor checks every ten seconds in the background. Opening
+Tailscale settings or a Wi-Fi address change wakes it immediately. The
 enrollment URL is shown as a QR code
 and kept in memory. The daemon uses the image's certificate bundle and
 has remote logging disabled. Sonix discards the daemon's standard output

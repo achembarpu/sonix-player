@@ -30,6 +30,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/localapi/v0/sonix-status-v2"
+        with (state / "status-polls").open("a") as polls:
+            polls.write("1")
         fail_once = state / "fail-status-once"
         if fail_once.exists():
             fail_once.unlink()

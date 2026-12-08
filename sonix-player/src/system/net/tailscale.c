@@ -47,6 +47,12 @@ static pthread_cond_t changed;
 static bool condition_ready, enabled, login, forget_pending, forget_requested, stop_requested;
 static bool shutting_down, worker_started;
 static unsigned revision;
+static unsigned wake_serial;
+static bool watching_status;
+
+// A connected daemon handles its own traffic. Only enrollment and the open
+// Settings page need a fresh report every second.
+#define TAILSCALE_IDLE_POLL_SECS 10
 static tailscale_status_t status;
 
 static void init_condition(void) {
@@ -497,6 +503,7 @@ static void *daemon_worker(void *unused) {
 		bool remove_identity = forget_requested;
 		bool sign_in = login;
 		unsigned started_at = revision;
+		unsigned woke_at = wake_serial;
 		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
 
@@ -592,13 +599,15 @@ static void *daemon_worker(void *unused) {
 		if (sign_in && run && revision == started_at && !shutting_down) {
 			login = true;
 		}
-		if (!stopping && revision == started_at && !new_request && !forget_requested && !shutting_down) {
+		if (!stopping && revision == started_at && wake_serial == woke_at && !new_request &&
+			!forget_requested && !shutting_down) {
 			if (!enabled && pid < 0) {
 				pthread_cond_wait(&changed, &lock);
 			} else {
 				struct timespec deadline;
 				clock_gettime(CLOCK_MONOTONIC, &deadline);
-				deadline.tv_sec++;
+				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status;
+				deadline.tv_sec += steady ? TAILSCALE_IDLE_POLL_SECS : 1;
 				pthread_cond_timedwait(&changed, &lock, &deadline);
 			}
 		}
@@ -708,6 +717,28 @@ bool tailscale_forget(void) {
 	}
 	pthread_mutex_unlock(&lock);
 	return queued;
+}
+
+// A revision cancels a dial. A Wi-Fi or page hint only wakes the supervisor
+// so it can check its current state, including the kernel Wi-Fi address.
+static void wake_worker(void) {
+	wake_serial++;
+	if (worker_started) {
+		pthread_cond_signal(&changed);
+	}
+}
+
+void tailscale_network_changed(void) {
+	pthread_mutex_lock(&lock);
+	wake_worker();
+	pthread_mutex_unlock(&lock);
+}
+
+void tailscale_watch_status(bool watching) {
+	pthread_mutex_lock(&lock);
+	watching_status = watching;
+	wake_worker();
+	pthread_mutex_unlock(&lock);
 }
 
 void tailscale_get_status(tailscale_status_t *out) {
