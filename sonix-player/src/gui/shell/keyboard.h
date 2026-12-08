@@ -30,6 +30,9 @@ lv_obj_t *keyboard_obj(keyboard_t *kb);
 void keyboard_set_visible(keyboard_t *kb, bool visible);
 bool keyboard_is_visible(keyboard_t *kb);
 
+// Finish any composed input before reading the active field.
+void keyboard_commit(keyboard_t *kb);
+
 // Points the keys at another textarea.
 void keyboard_set_field(keyboard_t *kb, lv_obj_t *field);
 
