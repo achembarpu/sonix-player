@@ -116,7 +116,6 @@ typedef struct {
 
 	// Sensitive form requests must use HTTPS and never follow a redirect.
 	bool direct_https;
-	bool tailnet; // use the private Tailscale transport instead of system DNS and TCP
 	http_watch_fd_fn watch_fd;
 	void *watch_context;
 
@@ -195,7 +194,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
 // For authenticated file transfers. Direct HTTPS POST, identity encoding,
 // and a positive Content-Length are required. No ICY or redirects.
-bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs, bool tailnet,
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
 						   int *status_out, http_watch_fd_fn watch, void *context);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the

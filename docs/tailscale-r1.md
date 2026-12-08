@@ -35,8 +35,9 @@ the original hostname for SNI and certificate verification.
 Review the daemon source pin and dial change in
 [`scripts/tailscale`](../scripts/tailscale), the process and socket lifecycle
 in [`tailscale.c`](../sonix-player/src/system/net/tailscale.c), and the
-connection selection in [`http.c`](../sonix-player/src/system/net/http.c) and
-[`subsonicpage.c`](../sonix-player/src/gui/streaming/subsonicpage.c). The
+connection selection in [`http.c`](../sonix-player/src/system/net/http.c).
+On the player, use **Wireless → Tailscale** for the daemon and
+**Subsonic → Connection** for music-server credentials. The
 state directory is `/usr/data/sonix-tailscale` with mode 0700. The control
 socket has mode 0600 beneath the owner-only `/run/sonix-tailscale` directory.
 The worker uses a compact enrollment status endpoint and starts the daemon

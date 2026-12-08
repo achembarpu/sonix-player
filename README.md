@@ -370,23 +370,20 @@ scripts/tailscale/build-r1.sh
 sonix-packer/sonix_firmware_packer.sh --tailscale --strip-debug-tools
 ```
 
-In Sonix, open **Subsonic → Tailscale**, turn on **Use Tailscale for Subsonic**,
-wait for Wi-Fi, and choose **Sign in**. Scan the QR code on a phone and authorize
-the player. If the tailnet requires device approval, wait for that approval.
-Then open **Subsonic → Connection**, enter the service's complete HTTPS
-address and your Subsonic credentials, and connect. Use the same address each
-time to retain the association with pending listens. Changing the switch
-disconnects an active `.ts.net` Subsonic session. Reconnect in the Subsonic
-connection page to use the new setting.
+Open **Wireless → Tailscale** and turn on **Use Tailscale**.
+Wait for Wi-Fi, then choose **Sign in**. Scan the QR code on a phone and
+authorize the player. If your tailnet requires device approval, wait for that
+approval. Subsonic setup is under **Subsonic → Connection**. Enter the complete
+HTTPS service address and your Subsonic credentials there. Use the same
+address each time to retain the association with pending listens.
 
-While enabled, new Subsonic sessions for `.ts.net` addresses use Tailscale.
-The daemon consults the tailnet's names and routes. Sonix still verifies the
-HTTPS certificate and hostname and rejects redirects on authenticated
-requests. The device keeps normal Wi-Fi DNS and routing. The daemon runs in
-userspace when Wi-Fi has an address and accepts Sonix requests on a private
-Unix socket. The daemon blocks inbound tailnet connections, including with a
-saved identity. This build has no TUN, application proxy listener, exit-node or
-subnet-routing configuration, or Tailscale service hosting.
+While Tailscale is enabled, Sonix's HTTP client sends HTTPS requests for
+full `.ts.net` hostnames through the daemon. Sonix still verifies the
+certificate and hostname, and authenticated requests reject redirects.
+Normal Wi-Fi DNS and routing continue to handle other addresses. The daemon
+runs in userspace when Wi-Fi has an address and accepts Sonix requests on a
+private Unix socket. It blocks inbound tailnet connections and provides
+no TUN interface, proxy listener, exit-node or subnet-routing configuration.
 
 Turn off the switch to stop the daemon and preserve its identity for the next
 connection. **Remove local Tailscale identity** stops the daemon and removes

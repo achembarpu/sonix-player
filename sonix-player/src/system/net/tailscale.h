@@ -31,6 +31,9 @@ bool tailscale_forget(void);
 void tailscale_get_status(tailscale_status_t *out);
 void tailscale_shutdown(void);
 
+// Selects the device network for an origin using a full tailnet hostname.
+bool tailscale_routes_host(const char *host);
+
 // Returns a private, tailnet-only tunnel to the host. The caller still owns
 // origin TLS, including SNI and hostname verification.
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context);

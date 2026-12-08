@@ -190,7 +190,6 @@ static int request(const subsonic_profile_t *profile, const char *method, const 
 	options.method = "POST";
 	options.body = form;
 	options.direct_https = true;
-	options.tailnet = profile->tailnet;
 	size_t len = 0;
 	bool ok = http_request(url, &options, body, &len, RESPONSE_LIMIT, TIMEOUT_SECS, &error->status);
 	subsonic_clear(form, sizeof(form));
@@ -389,7 +388,7 @@ bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_str
 	size_t used = strlen(form);
 	snprintf(form + used, sizeof(form) - used, "&id=%s&format=raw", encoded);
 	snprintf(url, sizeof(url), "%s/rest/stream.view", profile->server);
-	bool ok = http_stream_post_file(stream, url, form, TIMEOUT_SECS, profile->tailnet, &error->status, watch, context);
+	bool ok = http_stream_post_file(stream, url, form, TIMEOUT_SECS, &error->status, watch, context);
 	subsonic_clear(form, sizeof(form));
 	if (!ok) {
 		if (error->status == 404) {

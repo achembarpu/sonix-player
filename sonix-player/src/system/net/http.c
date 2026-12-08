@@ -371,7 +371,8 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet,
 
 	c->tls = tls_client(c->fd, u->host, err, err_size);
 	if (!c->tls) {
-		fprintf(stderr, "http: TLS to %s failed: %s\n", u->host, (err && err[0]) ? err : "?");
+		fprintf(stderr, "http: TLS to %s failed: %s\n", tailnet ? "tailnet peer" : u->host,
+				(err && err[0]) ? err : "?");
 		if (err && err[0]) {
 			set_last_error("%s", err);
 		}
@@ -839,10 +840,10 @@ static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req) {
 // One request/response, no redirect handling. `location` is filled when the
 // status is a redirect.
 static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *out_len, size_t limit,
-					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
+					 int timeout_secs, bool tailnet, int *status_out, char *location, size_t location_size, char *err,
 					 size_t err_size) {
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, req->tailnet, err, err_size, req->watch_fd, req->watch_context)) {
+	if (!conn_open(&conn, u, timeout_secs, tailnet, err, err_size, req->watch_fd, req->watch_context)) {
 		return false;
 	}
 	if (!send_request(&conn, u, req)) {
@@ -853,7 +854,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	char headers[HTTP_HEADER_BUFFER];
 	char lead[HTTP_HEADER_BUFFER];
 	int lead_len = 0;
-	bool strict = req->direct_https || req->tailnet;
+	bool strict = req->direct_https || tailnet;
 	if (strict) {
 		bound_response(&conn, timeout_secs);
 	}
@@ -872,7 +873,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(req->want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, strict ? "" : u->path, status);
+		fprintf(stderr, "http: %s%s -> status %d\n", tailnet ? "tailnet peer" : u->host, strict ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (status >= 100 && !last_error[0]) {
@@ -935,7 +936,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, strict ? "" : u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", tailnet ? "tailnet peer" : u->host, strict ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -973,14 +974,14 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 
 	clear_last_error();
 
-	if (req->direct_https || req->tailnet) {
+	if (req->direct_https) {
 		url_t u;
 		if (!url_parse(url, &u) || !u.secure) {
 			return false;
 		}
 		int status = 0;
 		char location[1], err[192];
-		bool ok = get_once(&u, req, out, out_len, limit, timeout_secs, &status, location, sizeof(location),
+		bool ok = get_once(&u, req, out, out_len, limit, timeout_secs, tailscale_routes_host(u.host), &status, location, sizeof(location),
 						   err, sizeof(err));
 		if (status_out) {
 			*status_out = status;
@@ -1005,7 +1006,11 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 		int status = 0;
 		char location[2048] = "";
 		char err[192] = "";
-		bool ok = get_once(&u, &hop_req, out, out_len, limit, timeout_secs, &status, location, sizeof(location), err,
+		bool tailnet = tailscale_routes_host(u.host);
+		if (tailnet && !u.secure) {
+			return false;
+		}
+		bool ok = get_once(&u, &hop_req, out, out_len, limit, timeout_secs, tailnet, &status, location, sizeof(location), err,
 						   sizeof(err));
 		if (status_out) {
 			*status_out = status;
@@ -1017,7 +1022,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			snprintf(last_final_url, sizeof(last_final_url), "%s", current);
 			return true;
 		}
-		if (status < 300 || status >= 400 || !location[0]) {
+		if (tailnet || status < 300 || status >= 400 || !location[0]) {
 			return false;
 		}
 
@@ -1069,7 +1074,8 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, false, err, sizeof(err), NULL, NULL)) {
+	bool tailnet = tailscale_routes_host(u.host);
+	if ((tailnet && !u.secure) || !conn_open(&conn, &u, timeout_secs, tailnet, err, sizeof(err), NULL, NULL)) {
 		return false;
 	}
 
@@ -1099,12 +1105,14 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	}
 
 	char headers[HTTP_HEADER_BUFFER];
-	int status = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, false);
+	int status = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, tailnet);
 	*status_out = status;
 
 	if (status >= 300 && status < 400) {
 		location[0] = '\0';
-		header_value(headers, "Location", location, location_size);
+		if (!tailnet) {
+			header_value(headers, "Location", location, location_size);
+		}
 		conn_close(&conn);
 		return false;
 	}
@@ -1178,7 +1186,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	return false;
 }
 
-bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs, bool tailnet,
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
 						   int *status_out, http_watch_fd_fn watch, void *context) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
@@ -1188,7 +1196,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	url_t u;
 	conn_t conn;
 	char err[192];
-	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailnet, err, sizeof(err), watch, context)) {
+	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailscale_routes_host(u.host), err, sizeof(err), watch, context)) {
 		return false;
 	}
 	const http_req_t req = {.method = "POST", .body = form};

@@ -41,6 +41,14 @@ class Fixture(BaseHTTPRequestHandler):
             "status": "ok", "version": "1.16.1", "type": "Aurral", "openSubsonic": True, **payload,
         }}).encode())
 
+    def do_GET(self):
+        assert self.path == "/network-fixture"
+        body = b"network fixture"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         form = {k: v[0] for k, v in parse_qs(
             self.rfile.read(int(self.headers["Content-Length"])).decode(), strict_parsing=True
@@ -307,6 +315,7 @@ def main():
 
         with serve(right_cert, right_key) as (server, url):
             run("browse", url)
+            run("http", url + "/network-fixture", tailnet=True)
             run("invalid-id", url + "/invalid-id")
             run("generic-mime", url + "/generic-mime")
             run("drip", url + "/drip")
@@ -353,6 +362,7 @@ def main():
             run("queue", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port):
                 run("browse", url, ca=service_cert, tailnet=True)
+                run("http", url + "/network-fixture", ca=service_cert, tailnet=True)
                 run("cancel-before-headers", url + "/slow-headers", ca=service_cert, tailnet=True)
                 run("redirect", url + "/redirect", ca=service_cert, tailnet=True)
                 run("tls-fail", url, ca=wrong_cert, tailnet=True)

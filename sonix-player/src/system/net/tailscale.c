@@ -164,9 +164,16 @@ failed:
 	return -1;
 }
 
-int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
+static bool tailnet_hostname(const char *host) {
 	size_t length = strlen(host);
-	if (length <= 7 || strcasecmp(host + length - 7, ".ts.net") || strspn(host, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") != length) {
+	return length > 7 && strcasecmp(host + length - 7, ".ts.net") == 0 &&
+		   strspn(host, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") == length;
+}
+
+bool tailscale_routes_host(const char *host) { return tailnet_hostname(host) && tailscale_enabled(); }
+
+int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
+	if (!tailnet_hostname(host)) {
 		*error = "tailscale_hostname";
 		return -1;
 	}
@@ -619,9 +626,9 @@ static bool start_worker(void) {
 
 void tailscale_init(void) {
 	pthread_mutex_lock(&lock);
-	enabled = config_get_bool("subsonic", "tailscale", false);
+	enabled = config_get_bool("tailscale", "enabled", config_get_bool("subsonic", "tailscale", false));
 	if (access(FORGET_FILE, F_OK) == 0) {
-		config_set_bool("subsonic", "tailscale", false);
+		config_set_bool("tailscale", "enabled", false);
 		config_save();
 		enabled = false;
 		forget_pending = forget_requested = true;
@@ -651,7 +658,7 @@ bool tailscale_set_enabled(bool value) {
 	pthread_mutex_lock(&lock);
 	bool ok = !shutting_down && (!value || (!forget_pending && tailscale_available() && start_worker()));
 	if (ok && value != enabled) {
-		config_set_bool("subsonic", "tailscale", value);
+		config_set_bool("tailscale", "enabled", value);
 		ok = config_save();
 		if (ok) {
 			enabled = value;
@@ -665,7 +672,7 @@ bool tailscale_set_enabled(bool value) {
 				pthread_cond_signal(&changed);
 			}
 		} else {
-			config_set_bool("subsonic", "tailscale", enabled);
+			config_set_bool("tailscale", "enabled", enabled);
 		}
 	}
 	pthread_mutex_unlock(&lock);
@@ -691,7 +698,7 @@ bool tailscale_forget(void) {
 	if (queued) {
 		// Record removal before changing the setting. The marker wins over
 		// an older enabled setting if power fails during either write.
-		config_set_bool("subsonic", "tailscale", false);
+		config_set_bool("tailscale", "enabled", false);
 		config_save();
 		enabled = login = false;
 		forget_pending = forget_requested = true;

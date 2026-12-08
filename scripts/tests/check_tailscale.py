@@ -104,7 +104,7 @@ def main():
                 (state / "forget-pending").touch()
             if mode == "rollback":
                 daemon.unlink()
-            result = subprocess.run([exe, mode, work / "settings.ini"], timeout=25)
+            result = subprocess.run([exe, mode, work / f"settings-{mode}.ini"], timeout=25)
             if result.returncode:
                 raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
         print("PASS listener isolation, enrollment retry, rapid toggle and Wi-Fi restart, "

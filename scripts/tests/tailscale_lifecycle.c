@@ -82,6 +82,8 @@ int main(int argc, char **argv) {
 		tailscale_init();
 		assert(!tailscale_available() && tailscale_settings_visible() && tailscale_enabled());
 		assert(tailscale_set_enabled(false) && !tailscale_enabled());
+		assert(!config_get_bool("tailscale", "enabled", true));
+		assert(config_get_bool("subsonic", "tailscale", false));
 		tailscale_shutdown();
 		return 0;
 	}

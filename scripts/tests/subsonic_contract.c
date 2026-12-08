@@ -9,6 +9,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/net/http.h"
 #include "src/system/net/tailscale.h"
 #include "src/system/net/wifi.h"
 #include "src/system/streaming/subsonic.h"
@@ -212,12 +213,18 @@ int main(int argc, char **argv) {
 	assert(!subsonic_profile_create(&profile, "https://u@localhost", USER, PASSWORD));
 	assert(!subsonic_profile_create(&profile, "https://localhost/a?b=c", USER, PASSWORD));
 	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
-	profile.tailnet = strcmp(argv[7], "1") == 0;
-	config_set_bool("subsonic", "tailscale", profile.tailnet);
+	config_set_bool("tailscale", "enabled", strcmp(argv[7], "1") == 0);
 	tailscale_init();
 	subsonic_error_t error;
 
-	if (strcmp(mode, "browse") == 0) {
+	if (strcmp(mode, "http") == 0) {
+		char *body = NULL;
+		size_t length = 0;
+		int status = 0;
+		assert(http_get_ex(url, NULL, false, &body, &length, 1024, 3, &status));
+		assert(status == 200 && strcmp(body, "network fixture") == 0);
+		free(body);
+	} else if (strcmp(mode, "browse") == 0) {
 		browse(&profile);
 	} else if (strcmp(mode, "cancel-dial") == 0) {
 		cancel_dial(&profile, settings);
