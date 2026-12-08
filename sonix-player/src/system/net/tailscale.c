@@ -1,6 +1,7 @@
 #include "tailscale.h"
 
 #include <dirent.h>
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -8,6 +9,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/prctl.h>
@@ -49,6 +51,7 @@ static bool shutting_down, worker_started;
 static unsigned revision;
 static unsigned wake_serial;
 static bool watching_status;
+static bool has_identity;
 static bool transfer_wanted;
 // Protected by transfer_rpc_lock. Set before sending an enable that could
 // succeed even if its response is lost.
@@ -245,6 +248,52 @@ static bool private_directory(const char *path) {
 	return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
+static bool saved_identity(void) {
+	int fd = open(STATE_FILE, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+		(st.st_mode & 077) || st.st_size <= 0 || st.st_size > 64 * 1024) {
+		close(fd);
+		return false;
+	}
+	FILE *file = fdopen(fd, "r");
+	if (!file) {
+		close(fd);
+		return false;
+	}
+	size_t size = (size_t)st.st_size;
+	char *data = malloc(size + 1);
+	bool found = false;
+	if (data && fread(data, 1, size, file) == size && fgetc(file) == EOF && !ferror(file)) {
+		data[size] = '\0';
+		json_doc_t doc;
+		if (!memchr(data, 0, size) && json_parse(data, &doc)) {
+			int i = json_get_unique(&doc, json_root(&doc), "_profiles");
+			// Tailscale's file store encodes KnownProfilesStateKey as base64.
+			// A saved profile is a nonempty JSON object, beyond the four
+			// characters for the encoded empty map. An unregistered node
+			// may already have a machine key and a state file.
+			if (i >= 0 && doc.toks[i].type == JSON_STRING) {
+				const json_tok_t *value = &doc.toks[i];
+				found = value->end - value->start > 4 && data[value->start] == 'e';
+			}
+			json_free(&doc);
+		}
+	}
+	fclose(file);
+	if (data) {
+		volatile char *secret = data;
+		for (size_t i = 0; i < size; i++) {
+			secret[i] = 0;
+		}
+		free(data);
+	}
+	return found;
+}
+
 static pid_t start_daemon(void) {
 	if (!private_directory(TAILSCALE_STATE_DIR) || !private_directory(TAILSCALE_RUN_DIR)) {
 		return -1;
@@ -381,8 +430,28 @@ static bool read_status(tailscale_status_t *out) {
 		json_free(&doc);
 		return false;
 	}
+	out->has_identity = json_bool(&doc, json_get(&doc, root, "HasIdentity"), false);
 	if (!strcmp(backend, "Running")) {
 		out->state = TAILSCALE_CONNECTED;
+		out->has_identity = true;
+		if (json_str_exact(&doc, json_get(&doc, root, "DNSName"), out->dns_name, sizeof(out->dns_name))) {
+			size_t len = strlen(out->dns_name);
+			if (len && out->dns_name[len - 1] == '.') {
+				out->dns_name[len - 1] = '\0';
+			}
+			if (!tailnet_hostname(out->dns_name)) {
+				out->dns_name[0] = '\0';
+			}
+		}
+		unsigned char ip[16];
+		if (json_str_exact(&doc, json_get(&doc, root, "IPv4"), out->ipv4, sizeof(out->ipv4)) &&
+			inet_pton(AF_INET, out->ipv4, ip) != 1) {
+			out->ipv4[0] = '\0';
+		}
+		if (json_str_exact(&doc, json_get(&doc, root, "IPv6"), out->ipv6, sizeof(out->ipv6)) &&
+			inet_pton(AF_INET6, out->ipv6, ip) != 1) {
+			out->ipv6[0] = '\0';
+		}
 	} else if (!strcmp(backend, "NeedsMachineAuth")) {
 		out->state = TAILSCALE_APPROVAL;
 	} else if (!strcmp(backend, "NeedsLogin") || !strcmp(backend, "Stopped")) {
@@ -530,7 +599,7 @@ static void *daemon_worker(void *unused) {
 		bool wanted = run && !stopping && wifi_get_enabled() && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (stopping && run) {
-			next.state = TAILSCALE_STARTING;
+					next.state = TAILSCALE_SIGNING_IN;
 		}
 		if (pid > 0 && !wanted) {
 			stop_daemon(pid);
@@ -641,8 +710,10 @@ static void *daemon_worker(void *unused) {
 		}
 		if (remove_identity && !forget_requested) {
 			forget_pending = !removed;
+			has_identity = !removed && has_identity;
 			status = (tailscale_status_t){.state = removed ? TAILSCALE_OFF : TAILSCALE_FORGET_FAILED};
 		} else if (revision == started_at && !forget_pending && !shutting_down) {
+			has_identity |= next.has_identity;
 			status = next;
 		}
 		if (shutting_down && pid < 0 && !forget_requested) {
@@ -663,7 +734,13 @@ static void *daemon_worker(void *unused) {
 				struct timespec deadline;
 				clock_gettime(CLOCK_MONOTONIC, &deadline);
 				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status;
-				deadline.tv_sec += steady ? TAILSCALE_IDLE_POLL_SECS : 1;
+				if (login_deadline) {
+					deadline.tv_nsec += 200000000;
+					deadline.tv_sec += deadline.tv_nsec / 1000000000;
+					deadline.tv_nsec %= 1000000000;
+				} else {
+					deadline.tv_sec += steady ? TAILSCALE_IDLE_POLL_SECS : 1;
+				}
 				pthread_cond_timedwait(&changed, &lock, &deadline);
 			}
 		}
@@ -692,6 +769,7 @@ static bool start_worker(void) {
 void tailscale_init(void) {
 	pthread_mutex_lock(&lock);
 	enabled = config_get_bool("tailscale", "enabled", config_get_bool("subsonic", "tailscale", false));
+	has_identity = saved_identity();
 	if (access(FORGET_FILE, F_OK) == 0) {
 		config_set_bool("tailscale", "enabled", false);
 		config_save();
@@ -748,6 +826,7 @@ void tailscale_sign_in(void) {
 	pthread_mutex_lock(&lock);
 	if (worker_started && enabled && (status.state == TAILSCALE_SIGN_IN || status.state == TAILSCALE_SIGN_IN_FAILED)) {
 		login = true;
+		status.state = TAILSCALE_SIGNING_IN;
 		pthread_cond_signal(&changed);
 	}
 	pthread_mutex_unlock(&lock);
@@ -834,6 +913,7 @@ void tailscale_transfer_url(char *out, size_t size) {
 void tailscale_get_status(tailscale_status_t *out) {
 	pthread_mutex_lock(&lock);
 	*out = status;
+	out->has_identity = has_identity;
 	pthread_mutex_unlock(&lock);
 }
 

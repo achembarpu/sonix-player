@@ -8,7 +8,7 @@
 +	if buildfeatures.HasNetstack {
 +		Register("sonix-dial", (*Handler).serveDial)
 +		Register("sonix-status-v2", (*Handler).serveSonixStatus)
-@@ -1322,0 +1323,17 @@
+@@ -1322,0 +1323,13 @@
 +func (h *Handler) serveSonixStatus(w http.ResponseWriter, r *http.Request) {
 +	if !h.PermitWrite {
 +		http.Error(w, "access denied", http.StatusForbidden)
@@ -18,12 +18,8 @@
 +		http.Error(w, "GET required", http.StatusMethodNotAllowed)
 +		return
 +	}
-+	state, url := h.b.SonixStatus()
 +	w.Header().Set("Content-Type", "application/json")
-+	json.NewEncoder(w).Encode(struct {
-+		BackendState string
-+		AuthURL      string
-+	}{state, url})
++	json.NewEncoder(w).Encode(h.b.SonixStatus())
 +}
 +
 @@ -1323,0 +1341,4 @@
@@ -83,12 +79,41 @@
 +
 --- a/ipn/ipnlocal/local.go
 +++ b/ipn/ipnlocal/local.go
-@@ -1546,0 +1547,7 @@
-+// SonixStatus returns the enrollment status without building a netmap report.
-+func (b *LocalBackend) SonixStatus() (state, authURL string) {
+@@ -1546,0 +1547,36 @@
++type SonixDeviceStatus struct {
++	BackendState string
++	AuthURL      string
++	HasIdentity  bool
++	DNSName      string
++	IPv4         string
++	IPv6         string
++}
++
++// SonixStatus reports only the enrollment state and this device's own addresses.
++func (b *LocalBackend) SonixStatus() SonixDeviceStatus {
 +	b.mu.Lock()
 +	defer b.mu.Unlock()
-+	return b.state.String(), b.authURL
++	status := SonixDeviceStatus{
++		BackendState: b.state.String(),
++		AuthURL:      b.authURL,
++		HasIdentity:  b.pm.CurrentProfile().ID() != "",
++	}
++	if nm := b.currentNode().NetMap(); b.state == ipn.Running && nm != nil {
++		status.DNSName = nm.SelfName()
++		addrs := nm.GetAddresses()
++		for i := range addrs.Len() {
++			prefix := addrs.At(i)
++			if !prefix.IsSingleIP() {
++				continue
++			}
++			if addr := prefix.Addr(); addr.Is4() {
++				status.IPv4 = addr.String()
++			} else if addr.Is6() {
++				status.IPv6 = addr.String()
++			}
++		}
++	}
++	return status
 +}
 +
 @@ -3620 +3620 @@
