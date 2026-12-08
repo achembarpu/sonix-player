@@ -33,10 +33,15 @@ static void check_query(const char *query, int tracks, int albums, int artists) 
 	for (size_t i = 0; i < 3; i++) {
 		library_index_t *expected = library_index_open(kinds[i], LIBRARY_FILTER_SEARCH, query, LIBRARY_ORDER_DEFAULT, false);
 		assert(hits[i] && expected && hits[i]->count == counts[i] && hits[i]->count == expected->count);
-		assert(hits[i]->count == 0 || !memcmp(hits[i]->rows, expected->rows, (size_t)hits[i]->count * sizeof(*hits[i]->rows)));
+		assert(hits[i]->count == 0 || !memcmp(hits[i]->rows->ids, expected->rows->ids, (size_t)hits[i]->count * sizeof(hits[i]->rows->ids[0])));
 		assert(!memcmp(hits[i]->buckets, expected->buckets, sizeof(hits[i]->buckets)));
 		library_index_close(expected);
+		library_index_t *copy = library_index_clone(hits[i]);
+		assert(copy && copy->rows == hits[i]->rows && copy->count == hits[i]->count);
+		int32_t first = copy->count ? copy->rows->ids[0] : -1;
 		library_index_close(hits[i]);
+		assert(!copy->count || copy->rows->ids[0] == first);
+		library_index_close(copy);
 	}
 }
 
