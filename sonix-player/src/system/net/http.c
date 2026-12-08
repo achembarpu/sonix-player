@@ -646,6 +646,37 @@ static bool source_read_line(source_t *src, char *out, size_t out_size, bool str
 	}
 }
 
+static bool source_chunk_size(source_t *src, long *length, bool strict) {
+	char line[64];
+	if (!source_read_line(src, line, sizeof(line), strict)) {
+		return false;
+	}
+	char *semi = strchr(line, ';');
+	if (semi) {
+		*semi = '\0';
+	}
+	errno = 0;
+	char *end;
+	*length = strtol(line, &end, 16);
+	return !strict || (!errno && end != line && !*end && *length >= 0 &&
+					   strspn(line, "0123456789abcdefABCDEF") == strlen(line));
+}
+
+static bool source_chunk_trailers(source_t *src) {
+	char trailer[512];
+	size_t total = 0;
+	while (source_read_line(src, trailer, sizeof(trailer), true)) {
+		if (!trailer[0]) {
+			return true;
+		}
+		total += strlen(trailer) + 2;
+		if (total >= HTTP_HEADER_BUFFER) {
+			break;
+		}
+	}
+	return false;
+}
+
 // Transfer-Encoding: chunked. Each chunk is a hex length, CRLF, that many
 // bytes, CRLF; a zero length ends the body.
 //
@@ -653,42 +684,13 @@ static bool source_read_line(source_t *src, char *out, size_t out_size, bool str
 // mirrors may chunk a long reply -- and a long reply is exactly what a list of
 // stations is.
 static bool read_chunked(source_t *src, body_t *b, bool strict) {
-	char line[64];
 	for (;;) {
-		if (!source_read_line(src, line, sizeof(line), strict)) {
-			return false;
-		}
-
-		// The length may carry chunk extensions after a ';'.
-		char *semi = strchr(line, ';');
-		if (semi) {
-			*semi = '\0';
-		}
-		errno = 0;
-		char *end;
-		long len = strtol(line, &end, 16);
-		if (strict && (errno || end == line || *end || len < 0 ||
-					   strspn(line, "0123456789abcdefABCDEF") != strlen(line))) {
+		long len;
+		if (!source_chunk_size(src, &len, strict)) {
 			return false;
 		}
 		if (len <= 0) {
-			if (!strict) {
-				return true;
-			}
-			// A zero chunk and the end of its trailer section delimit a
-			// complete response, even if the buffered JSON parsed earlier.
-			char trailer[512];
-			size_t total = 0;
-			while (source_read_line(src, trailer, sizeof(trailer), true)) {
-				if (!trailer[0]) {
-					return true;
-				}
-				total += strlen(trailer) + 2;
-				if (total >= HTTP_HEADER_BUFFER) {
-					break;
-				}
-			}
-			return false;
+			return !strict || source_chunk_trailers(src);
 		}
 
 		char buf[8192];
@@ -780,7 +782,7 @@ static void host_header_value(const url_t *u, char *out, size_t size) {
 	}
 }
 
-static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req) {
+static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req, bool http11) {
 	const char *method = req->method && req->method[0] ? req->method : "GET";
 	const char *extra_headers = req->extra_headers;
 	size_t body_len = req->body ? (req->body_len ? req->body_len : strlen(req->body)) : 0;
@@ -807,7 +809,7 @@ static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req) {
 
 	char request[4096];
 	int n = snprintf(request, sizeof(request),
-					 "%s %s HTTP/1.0\r\n"
+					 "%s %s HTTP/1.%c\r\n"
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
 					 "Accept: */*\r\n"
@@ -816,7 +818,7 @@ static bool send_request(conn_t *conn, const url_t *u, const http_req_t *req) {
 					 "%s"
 					 "%s"
 					 "\r\n",
-					 method, u->path, host_header, body_headers, extra_headers ? extra_headers : "");
+					 method, u->path, http11 ? '1' : '0', host_header, body_headers, extra_headers ? extra_headers : "");
 	// Compare the length against the buffer, not just against zero: snprintf
 	// truncates but returns what it would have written, so an over-long
 	// request would put bytes from past the end of the stack on the wire. It
@@ -846,7 +848,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	if (!conn_open(&conn, u, timeout_secs, tailnet, err, err_size, req->watch_fd, req->watch_context)) {
 		return false;
 	}
-	if (!send_request(&conn, u, req)) {
+	if (!send_request(&conn, u, req, false)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -1200,7 +1202,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 		return false;
 	}
 	const http_req_t req = {.method = "POST", .body = form};
-	if (!send_request(&conn, &u, &req)) {
+	if (!send_request(&conn, &u, &req, true)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -1210,7 +1212,8 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	size_t bytes = 0;
 	bool chunked, sized;
 	if (*status_out != 200 || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
-		!sized || !bytes || bytes < (size_t)st->lead_len || !recv_timeout(conn.fd, conn.idle_timeout_us)) {
+		(!sized && !chunked) || (sized && (!bytes || bytes < (size_t)st->lead_len)) ||
+		!recv_timeout(conn.fd, conn.idle_timeout_us)) {
 		conn_close(&conn);
 		return false;
 	}
@@ -1220,6 +1223,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	st->watch_fd = watch;
 	st->watch_context = context;
 	st->content_length = bytes;
+	st->chunked = chunked;
 	return true;
 }
 
@@ -1310,9 +1314,43 @@ static bool consume_metadata(http_stream_t *st) {
 	return true;
 }
 
+static int stream_read_chunked(http_stream_t *st, void *buf, int len) {
+	if (st->chunk_done) {
+		return 0;
+	}
+	conn_t conn = stream_conn(st);
+	source_t src = {.conn = &conn, .lead = st->lead, .lead_len = st->lead_len, .lead_pos = st->lead_pos};
+	if (!st->chunk_left) {
+		if (!source_chunk_size(&src, &st->chunk_left, true)) {
+			return -1;
+		}
+		if (!st->chunk_left) {
+			st->chunk_done = source_chunk_trailers(&src);
+			return st->chunk_done ? 0 : -1;
+		}
+	}
+	int want = st->chunk_left < len ? (int)st->chunk_left : len;
+	int n = source_read(&src, buf, (size_t)want);
+	if (n <= 0) {
+		return -1;
+	}
+	st->chunk_left -= n;
+	if (!st->chunk_left) {
+		char crlf[2];
+		if (!source_read_exact(&src, crlf, sizeof(crlf)) || crlf[0] != '\r' || crlf[1] != '\n') {
+			return -1;
+		}
+	}
+	st->lead_pos = (int)src.lead_pos;
+	return n;
+}
+
 int http_stream_read(http_stream_t *st, void *buf, int len) {
 	if (!st || st->fd < 0 || len <= 0) {
 		return -1;
+	}
+	if (st->chunked) {
+		return stream_read_chunked(st, buf, len);
 	}
 
 	// Without ICY metadata every byte on the socket is audio.

@@ -162,6 +162,9 @@ typedef struct {
 	// Content-Length, or 0 when the server does not send it -- always the case
 	// for a radio station, and almost never for a downloaded file.
 	long content_length;
+	// Used by authenticated file downloads through HTTP/1.1 proxies.
+	bool chunked, chunk_done;
+	long chunk_left;
 
 	// Body bytes already read while parsing the headers. The first read has
 	// to hand these back before touching the socket again.

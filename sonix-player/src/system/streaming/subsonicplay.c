@@ -206,6 +206,7 @@ void subsonic_play_decode_failed(const char *path) {
 	bool current_file = strcmp(ready_path, path) == 0;
 	if (current_file) {
 		cancel_locked();
+		snprintf(failed_path, sizeof(failed_path), "%s", path);
 	}
 	pthread_mutex_unlock(&lock);
 	if (current_file) {
@@ -274,8 +275,8 @@ static void post_result(const job_t *job, const char *error) {
 // need data at the end of the file when they open, so give them the complete file.
 static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name) {
 	const char *suffix = strrchr(job->path, '.');
-	bool progressive = strcmp(suffix, ".flac") == 0 || strcmp(suffix, ".mp3") == 0;
 	long total = stream->content_length;
+	bool progressive = total > 0 && (!strcmp(suffix, ".flac") || !strcmp(suffix, ".mp3"));
 	long head = total;
 	if (progressive) {
 		long estimated = job->duration > 0 ? total / job->duration * 3 : 0;
@@ -293,13 +294,22 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 
 	long done = 0;
 	bool announced = false;
+	bool framed_end = false;
 	const char *error = NULL;
-	while (done < total && current(job)) {
+	while ((!total || done < total) && current(job)) {
 		char bytes[32 * 1024];
-		int want = total - done < (long)sizeof(bytes) ? (int)(total - done) : (int)sizeof(bytes);
+		int want = total && total - done < (long)sizeof(bytes) ? (int)(total - done) : (int)sizeof(bytes);
 		int n = http_stream_read(stream, bytes, want);
+		if (!n && stream->chunk_done && done > 0) {
+			framed_end = true;
+			break;
+		}
 		if (n <= 0) {
 			error = tr("subsonic_stream_interrupted");
+			break;
+		}
+		if (n > FILE_LIMIT - done) {
+			error = tr("subsonic_track_large");
 			break;
 		}
 		if (write(fd, bytes, (size_t)n) != n) {
@@ -329,7 +339,7 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 
 	pthread_mutex_lock(&lock);
 	bool still_wanted = job->generation == generation;
-	bool complete = still_wanted && done == total && !error;
+	bool complete = still_wanted && (framed_end || (total > 0 && done == total)) && !error;
 	if (complete) {
 		memcpy(ready_path, job->path, sizeof(ready_path));
 	} else if (still_wanted) {
@@ -384,7 +394,14 @@ static void download(job_t *job) {
 		error = response.text;
 	}
 	streamturn_release();
-	if (error && current(job)) {
+	pthread_mutex_lock(&lock);
+	bool failed = error && job->generation == generation;
+	if (failed) {
+		snprintf(failed_path, sizeof(failed_path), "%s", job->path);
+	}
+	pthread_mutex_unlock(&lock);
+	if (failed) {
+		fprintf(stderr, "subsonic: transfer failed (HTTP %d, API %d)\n", response.status, response.code);
 		post_result(job, error);
 	}
 }
