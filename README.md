@@ -352,6 +352,16 @@ checks it, writes the build stamp into the `build_version` key, and stops if
 either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
 
+### Subsonic connection
+
+Open **Subsonic → Connection** and enter your server hostname or HTTPS base
+URL, username, and password. Sonix supplies HTTPS for a bare hostname and
+adds the API path. Use the same URL and username across sessions so Sonix
+can send queued listens with their original playback times.
+
+Sonix remembers the address and username. The password stays in memory for
+the current session and must be entered again after restarting or disconnecting.
+
 ### Streaming keys
 
 Tidal, Qobuz, Podcast Index and Last.fm need application keys, and they are

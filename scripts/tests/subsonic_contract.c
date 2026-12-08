@@ -178,8 +178,16 @@ int main(int argc, char **argv) {
 	config_set("network", "ca_bundle", ca);
 	subsonic_profile_t profile;
 	assert(!subsonic_profile_create(&profile, "http://localhost", USER, PASSWORD));
+	assert(!subsonic_profile_create(&profile, "http://music.fixture.example", USER, PASSWORD));
+	assert(!subsonic_profile_create(&profile, "music.fixture.example/p?key=value", USER, PASSWORD));
 	assert(!subsonic_profile_create(&profile, "https://u@localhost", USER, PASSWORD));
 	assert(!subsonic_profile_create(&profile, "https://localhost/a?b=c", USER, PASSWORD));
+	subsonic_profile_t full, host;
+	assert(subsonic_profile_create(&full, "https://music.fixture.example:443/library", USER, PASSWORD));
+	assert(subsonic_profile_create(&host, "  MUSIC.fixture.example:443/library/\t", USER, PASSWORD));
+	assert(strcmp(full.server, host.server) == 0 && strcmp(full.account, host.account) == 0);
+	subsonic_clear(&full, sizeof(full));
+	subsonic_clear(&host, sizeof(host));
 	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
 	subsonic_error_t error;
 
