@@ -193,15 +193,13 @@ static void show_connection_status(const char *text, bool busy) {
 	lv_obj_set_style_pad_left(connection_status, busy ? 36 : 0, 0);
 	for (int i = 0; i < 3; i++) {
 		lv_obj_set_state(fields[i], LV_STATE_DISABLED, busy);
-		if (busy) {
-			keyboard_show_caret(fields[i], false);
-		}
 	}
 	lv_obj_set_state(remember_switch, LV_STATE_DISABLED, busy);
 	bool typing = keyboard_is_visible(keyboard);
-	lv_obj_set_hidden(save_row, busy || typing);
+	lv_obj_set_hidden(save_row, busy);
 	lv_obj_set_hidden(disconnect_row, busy || typing || !connected_for_edit);
 	lv_obj_set_height(form, form_height - (typing ? keyboard_height : 0));
+	lv_obj_set_scrollbar_mode(form, typing ? LV_SCROLLBAR_MODE_OFF : LV_SCROLLBAR_MODE_AUTO);
 }
 
 static void result_tick(lv_timer_t *timer) {
@@ -463,12 +461,26 @@ static void load_home(lv_event_t *event) {
 	subsonic_clear(&profile, sizeof(profile));
 }
 
+static void close_keyboard(void) {
+	keyboard_commit(keyboard);
+	keyboard_set_visible(keyboard, false);
+	for (int i = 0; i < 3; i++) {
+		keyboard_show_caret(fields[i], false);
+	}
+}
+
+static void finish_typing(lv_event_t *event) {
+	(void)event;
+	close_keyboard();
+	show_connection_status("", false);
+}
+
 static void authenticate(lv_event_t *event) {
 	(void)event;
 	if (connecting) {
 		return;
 	}
-	keyboard_set_visible(keyboard, false);
+	close_keyboard();
 	request_t *request = calloc(1, sizeof(*request));
 	if (!request) {
 		show_connection_status(tr("subsonic_worker_failed"), false);
@@ -499,6 +511,7 @@ static void field_touched(lv_event_t *event) {
 		return;
 	}
 	lv_obj_t *field = lv_event_get_target(event);
+	keyboard_commit(keyboard);
 	for (int i = 0; i < 3; i++) {
 		keyboard_show_caret(fields[i], fields[i] == field);
 	}
@@ -513,7 +526,7 @@ static void build_connection(gui_config_t *cfg) {
 	form = settingsrow_page(connection, cfg, "Subsonic");
 	form_height = cfg->screen_height - settingsrow_content_top(cfg);
 	connection_title = settingsrow_page_title(connection);
-	lv_obj_set_style_pad_row(form, 10, 0);
+	lv_obj_set_style_pad_row(form, 12, 0);
 	const char *const labels[] = {"subsonic_server", "subsonic_user", "password"};
 	const unsigned limits[] = {sizeof(((subsonic_profile_t *)0)->server) - 1,
 							   sizeof(((subsonic_profile_t *)0)->user) - 1,
@@ -534,7 +547,7 @@ static void build_connection(gui_config_t *cfg) {
 		lv_textarea_set_max_length(field, limits[i]);
 		lv_obj_set_size(field, lv_pct(100), 48);
 		lv_obj_add_style(field, &theme_style_card, 0);
-		lv_obj_add_style(field, &theme_style_card, LV_STATE_DISABLED);
+		lv_obj_set_style_color_filter_opa(field, LV_OPA_TRANSP, LV_STATE_DISABLED);
 		lv_obj_set_style_pad_ver(field, 7, 0);
 		lv_obj_set_style_pad_hor(field, 12, 0);
 		lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
@@ -566,8 +579,8 @@ static void build_connection(gui_config_t *cfg) {
 	disconnect_row = settingsrow_action(form, "disconnect", disconnect, NULL);
 	lv_obj_set_height(disconnect_row, 64);
 	lv_obj_set_style_margin_top(disconnect_row, 22, 0);
-	keyboard_height = cfg->screen_height >= 760 ? 308 : 274;
-	keyboard = keyboard_create(connection, cfg->screen_width, keyboard_height, fields[0], NULL, "ok", authenticate, NULL);
+	keyboard_height = cfg->screen_height >= 760 ? 238 : 224;
+	keyboard = keyboard_create(connection, cfg->screen_width, keyboard_height, fields[0], NULL, "done", finish_typing, NULL);
 	lv_obj_add_event_cb(connection, connection_unloaded, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(connection);
 }
