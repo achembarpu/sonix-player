@@ -1,63 +1,53 @@
 # Syncthing on the HiBy R1
 
-The optional package lives in internal storage. Its index and received files
-live on the microSD card. Sonix starts Syncthing while Wi-Fi and the writable
-card are available, and stops it for USB card export and suspend.
+## Install and pair
 
-## Set up the R1 as a receiver
-
-1. In Syncthing on the NAS, copy the NAS Device ID and choose a folder ID for
-   the music share. Use a send-only folder on the NAS if the R1 should never
-   publish changes back to it. Deletions on the NAS also propagate to the R1.
-2. Obtain the official [Syncthing v2.2.0 MIPS little-endian archive](https://github.com/syncthing/syncthing/releases/tag/v2.2.0)
-   or build the smaller R1 package with `scripts/syncthing/build-r1.sh`.
-   Prepare a fresh local directory using the NAS Device ID, its TCP address,
-   and the shared folder ID. The script checks the official archive checksum
-   and generates a private receiver configuration.
+1. Download the Linux `mipsle` archive from the
+   [official Syncthing releases](https://github.com/syncthing/syncthing/releases).
+   Verify the release's signed checksum list. With the card mounted on your
+   computer, put the package on it using the matching archive digest.
 
    ```sh
-   python3 scripts/syncthing/prepare-r1.py --archive syncthing-linux-mipsle-v2.2.0.tar.gz \
-     --nas-id "$nas_id" --nas-address "$nas_address" --folder-id music ./r1-sync
+   python3 scripts/syncthing/stage-r1.py "$archive" "$archive_sha256" "$card_mount"
    ```
 
-   For a binary built from source, use `--binary` in place of `--archive`.
-   Set the address to `tcp://HOST:22000` with the NAS's LAN address or
-   full tailnet hostname. The R1 initiates the connection. Permit TCP 22000
-   from the R1 at the NAS, or the specific port entered above.
-3. With USB debugging enabled and the card mounted by Sonix, install the two
-   files. The first command checks for a fresh installation. When replacing
-   just the binary later, turn Syncthing off and preserve the configuration
-   and identity files.
+2. On the R1, open **Wireless → Syncthing → Install from microSD**. Approve
+   the install if you trust the card package. Sonix checks the copied
+   executable against its SHA-256 file before installing it.
+3. Open **This player’s Device ID**. Scan the QR or copy the ID into Syncthing
+   on your NAS to add the R1 as a device. Share the music folder with it
+   and copy the NAS Device ID and the shared folder ID from Syncthing there.
+4. Open **Pair NAS** on the R1. Enter the NAS Device ID, the NAS hostname
+   or IP address, and the shared folder ID. A bare address uses TCP port
+   22000. For a different port, enter `host:port` or `[IPv6-address]:port`.
+   Select **Save NAS**.
+5. The R1 receives music into **Syncthing Music** on the card. Scan the
+   folder in Sonix after the first transfer. Keep the player awake and on
+   Wi-Fi for large initial transfers.
 
-   ```sh
-   adb shell 'test ! -e /usr/data/sonix-syncthing && mkdir -m 700 /usr/data/sonix-syncthing &&
-              mkdir -p "/mnt/sd_0/Syncthing Music"'
-   adb push ./r1-sync/syncthing /usr/data/sonix-syncthing/syncthing
-   adb push ./r1-sync/config.xml /usr/data/sonix-syncthing/config.xml
-   adb shell 'chmod 700 /usr/data/sonix-syncthing/syncthing &&
-              chmod 600 /usr/data/sonix-syncthing/config.xml'
-   ```
+To avoid typing the IDs, put a UTF-8 `pairing.txt` in the
+`Syncthing Setup` folder on the card. Use three lines in order: NAS Device
+ID, NAS address, and shared folder ID. Select **Import pairing file** on
+the pairing page and review the fields before saving. Remove the file from
+the card after pairing if you want to keep those details private.
 
-4. Open **Wireless → Syncthing** and turn on **Use Syncthing**. For a NAS
-   tailnet address, turn on **Use Tailscale for sync** and connect under
-   **Wireless → Tailscale**. This mode uses the loopback SOCKS5 listener with
-   TCP over the tailnet and disables direct fallback. In LAN mode, the
-   receiver dials the configured NAS directly.
-5. To see the R1's device ID and transfer status, run
-   `adb forward tcp:8384 tcp:8384` and open
-   [localhost:8384](http://127.0.0.1:8384). Add the R1's device ID at the NAS
-   and share the same folder ID with it. When finished, run
-   `adb forward --remove tcp:8384`.
+## Network and storage
 
-The generated configuration uses one receive-only folder, one peer, one
-copy worker, and one hash worker. Discovery, relays, WAN port mapping,
-telemetry, and auto-updates are disabled. The R1 runs the daemon at reduced
-CPU priority and uses a soft Go memory target of 10 MiB.
-The R1's administration page binds to loopback. Keep the configured sync
-listener on loopback and pair via the known NAS address. Rescan the Sonix
-library after the first sync. Keep the player awake and on Wi-Fi for large
-initial transfers.
+Use a LAN address to connect directly over Wi-Fi. A full `.ts.net`
+hostname or Tailscale IP uses the R1's loopback SOCKS5 transport. For that
+address, enable and sign in to Tailscale under **Wireless → Tailscale**.
+The R1 initiates a TCP connection to the configured port on the NAS. Make
+sure the NAS accepts traffic from the R1 there, including its tailnet policy
+when applicable. Syncthing verifies the NAS's device certificate against the
+Device ID you entered.
 
-The official build is the performance default. The optional source build
-keeps native SQLite and the local web UI, and drops QUIC and self-updates.
-It is smaller and transferred the disposable benchmark more slowly.
+The R1 uses one receive-only folder and one known peer. Discovery, relays,
+WAN port mapping, telemetry, and auto-updates are disabled. The daemon runs
+at reduced CPU priority and uses one copy worker, one hash worker, and a
+soft Go memory target of 10 MiB. The administration API and peer listener
+bind to loopback. Sync stops for suspend and USB card export.
+
+The binary, Syncthing configuration, GUI API key, and device identity stay
+in root-only internal storage. The received music and sync index live on
+the card. The card package can be removed after installation. Deletions
+on the NAS also propagate to the R1.
