@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,7 +13,7 @@
 #include "src/system/net/syncthing.h"
 #include "src/system/net/tailscale.h"
 
-static bool wifi = true, card = true, tailnet = true;
+static bool wifi = true, card = true, tailnet = true, tailnet_online = true;
 
 bool storage_sd_ready(void) { return card; }
 bool storage_sd_writable(void) { return card; }
@@ -25,7 +26,7 @@ bool wifi_interface_address(char *addr, size_t size) {
 }
 bool tailscale_enabled(void) { return tailnet; }
 void tailscale_get_status(tailscale_status_t *out) {
-	*out = (tailscale_status_t){.state = tailnet ? TAILSCALE_CONNECTED : TAILSCALE_OFF};
+	*out = (tailscale_status_t){.state = tailnet_online ? TAILSCALE_CONNECTED : TAILSCALE_STARTING};
 }
 
 static int started(const char *mode) {
@@ -50,22 +51,50 @@ static int started(const char *mode) {
 
 static void check_stopped(int pid) { assert(kill(pid, 0) < 0 && errno == ESRCH); }
 
-int main(void) {
-	config_init(FIXTURE_HOME "/settings.ini");
+static void save_peer(syncthing_peer_t *peer, const char *address) {
+	snprintf(peer->address, sizeof(peer->address), "%s", address);
+	assert(syncthing_setup_request(SYNCTHING_SAVE_PEER, peer));
 	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_OFF);
-	assert(syncthing_set_enabled(true));
+	assert(syncthing_setup_result(NULL) == SYNCTHING_SETUP_DONE);
+}
+
+int main(int argc, char **argv) {
+	assert(argc == 4);
+	assert(config_init(argv[3]) == false);
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_INSTALL);
+	atomic_bool cancel = false;
+	assert(!syncthing_package_install(&cancel));
+	assert(access(FIXTURE_HOME "/syncthing", F_OK) == -1);
+	assert(rename(argv[1], FIXTURE_CARD "/Syncthing Setup/syncthing.sha256") == 0);
+	assert(syncthing_package_install(&cancel));
+	assert(syncthing_package_installed());
+	assert(rename(argv[2], FIXTURE_HOME "/syncthing") == 0);
 	assert(chmod(FIXTURE_HOME "/syncthing", 0777) == 0);
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_INSTALL);
 	assert(chmod(FIXTURE_HOME "/syncthing", 0700) == 0);
-	card = false;
+
+	assert(syncthing_setup_request(SYNCTHING_READ_IDENTITY, NULL));
 	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_CARD);
-	card = true;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_RUNNING);
+	char id[SYNCTHING_ID_SIZE];
+	assert(syncthing_setup_result(id) == SYNCTHING_SETUP_DONE);
+	assert(strlen(id) == SYNCTHING_ID_SIZE - 1);
+	assert(syncthing_status() == SYNCTHING_PAIR);
+	struct stat key;
+	assert(stat(FIXTURE_HOME "/key.pem", &key) == 0 && (key.st_mode & 0777) == 0600);
+	assert(access(FIXTURE_CARD "/key.pem", F_OK) == -1);
+
+	syncthing_peer_t peer = {
+		.id = "BAAAAAA-AAAAAA7-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA",
+		.folder = "fixture",
+	};
+	save_peer(&peer, "nas.local");
 	int direct = started("direct");
+	assert(syncthing_status() == SYNCTHING_RUNNING);
+	syncthing_peer_t config;
+	assert(syncthing_peer_read(&config) && !strcmp(config.address, "tcp://nas.local:22000"));
+
 	wifi = false;
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_WIFI);
@@ -73,20 +102,36 @@ int main(void) {
 	wifi = true;
 	syncthing_poll();
 	direct = started("direct");
-	assert(syncthing_set_via_tailnet(true));
+
 	tailnet = false;
-	syncthing_poll();
+	save_peer(&peer, "nas.fixture.ts.net:22001");
 	assert(syncthing_status() == SYNCTHING_TAILNET);
 	check_stopped(direct);
 	tailnet = true;
 	syncthing_poll();
 	int proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	tailnet_online = false;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_TAILNET);
+	assert(kill(proxy, 0) == 0);
+	tailnet_online = true;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_RUNNING);
+
+	save_peer(&peer, "100.64.0.8");
+	check_stopped(proxy);
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	save_peer(&peer, "[fd7a:115c:a1e0::8]");
+	check_stopped(proxy);
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
 	card = false;
 	assert(syncthing_release_card());
 	check_stopped(proxy);
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_CARD);
-	assert(syncthing_set_enabled(false) && syncthing_via_tailnet());
+	assert(syncthing_set_enabled(false));
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_OFF);
 	syncthing_shutdown();
 	return 0;
 }
