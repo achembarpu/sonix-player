@@ -65,6 +65,8 @@ static char transfer_url[320];
 #define TAILSCALE_IDLE_POLL_SECS 10
 #define TAILSCALE_RECONNECT_MS 60000
 #define TAILSCALE_RECONNECT_POLL_MS 200
+#define TAILSCALE_STARTUP_GRACE_MS 60000
+#define TAILSCALE_MISSING_SOCKET_GRACE_MS 8000
 static tailscale_status_t status;
 
 static void init_condition(void) {
@@ -659,7 +661,8 @@ static bool current_revision(unsigned started_at) {
 static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
-	unsigned retry = 0, starting = 0, share_retry = 0;
+	unsigned retry = 0, share_retry = 0;
+	int64_t status_unavailable_since = 0;
 	bool shared = false, served = false, rebind = false;
 	time_t login_deadline = 0;
 	bool login_failed = false;
@@ -720,7 +723,7 @@ static void *daemon_worker(void *unused) {
 			next.state = wifi_ready ? TAILSCALE_STARTING : TAILSCALE_WAIT_WIFI;
 			if (radio_on && pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
-				starting = 0;
+				status_unavailable_since = 0;
 				served = false;
 				rebind = false;
 				if (pid < 0) {
@@ -739,9 +742,9 @@ static void *daemon_worker(void *unused) {
 				retry--;
 				next.state = wifi_ready ? TAILSCALE_FAILED : TAILSCALE_WAIT_WIFI;
 			} else if (!wifi_ready) {
-				starting = 0;
+				status_unavailable_since = 0;
 			} else if (pid > 0 && read_status(&next)) {
-				starting = 0;
+				status_unavailable_since = 0;
 				served |= next.state == TAILSCALE_CONNECTED;
 				struct timespec now;
 				clock_gettime(CLOCK_MONOTONIC, &now);
@@ -767,15 +770,26 @@ static void *daemon_worker(void *unused) {
 				if (login_failed) {
 					next.state = TAILSCALE_SIGN_IN_FAILED;
 				}
-			// A status request can time out while the daemon is serving
-			// a tunnel. Restart only during startup or after losing the
-			// socket. Process exits are handled separately above.
-			} else if (pid > 0 && (!served || access(TAILSCALE_SOCKET, F_OK) != 0) && ++starting >= 8) {
-				fprintf(stderr, "tailscale: restarting after local status stayed unavailable\n");
-				stop_daemon(pid);
-				pid = -1;
-				retry = 5;
-				next.state = TAILSCALE_FAILED;
+			} else if (pid > 0 && (!served || access(TAILSCALE_SOCKET, F_OK) != 0)) {
+				// The cold daemon can take more than eight polls to load
+				// its state on the R1. Wi-Fi events can also advance those
+				// polls early. Use elapsed time to avoid a restart loop.
+				int64_t now = monotonic_ms();
+				if (!status_unavailable_since) {
+					status_unavailable_since = now;
+				}
+				int grace = served ? TAILSCALE_MISSING_SOCKET_GRACE_MS : TAILSCALE_STARTUP_GRACE_MS;
+				if (now - status_unavailable_since >= grace) {
+					fprintf(stderr, "tailscale: restarting after local status stayed unavailable\n");
+					stop_daemon(pid);
+					pid = -1;
+					retry = 5;
+					next.state = TAILSCALE_FAILED;
+				}
+			} else {
+				// A connected daemon can still serve tunnels when an
+				// individual status call fails and the socket remains.
+				status_unavailable_since = 0;
 			}
 		}
 
