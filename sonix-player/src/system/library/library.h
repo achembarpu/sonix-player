@@ -536,6 +536,12 @@ typedef struct library_index library_index_t;
 // sort. NULL when the list cannot be built.
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc);
+// Builds up to three search indexes on a read-only connection so the UI
+// keeps using the main connection. Pass a zero-initialized array for results.
+typedef bool (*library_search_cancel_t)(void *context);
+typedef enum { LIBRARY_SEARCH_OK, LIBRARY_SEARCH_RETRY, LIBRARY_SEARCH_FAILED } library_search_result_t;
+library_search_result_t library_search_indexes(const char *query, const library_list_t *kinds, library_index_t **results,
+									   size_t count, library_search_cancel_t cancel, void *context);
 void library_index_close(library_index_t *ix);
 
 

@@ -11,15 +11,14 @@
  * to be set before the source is seen.
  */
 
-// Only one connection, used from the UI thread and the scan thread, never at
-// the same moment -- but serialized mode costs little and removes the question.
+// The UI and scanner share the main connection. Search opens its own
+// reader so expensive queries can run without taking the UI database lock.
 #define SQLITE_THREADSAFE 1
 
 // A music index needs none of this, and every omission is binary left behind
 // on a device with ten megabytes free.
 #define SQLITE_OMIT_LOAD_EXTENSION 1
 #define SQLITE_OMIT_DEPRECATED 1
-#define SQLITE_OMIT_PROGRESS_CALLBACK 1
 #define SQLITE_OMIT_AUTHORIZATION 1
 #define SQLITE_OMIT_TRACE 1
 #define SQLITE_OMIT_UTF16 1
