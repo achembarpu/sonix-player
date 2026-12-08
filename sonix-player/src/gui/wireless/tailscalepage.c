@@ -137,7 +137,7 @@ static detail_t detail_line(lv_obj_t *rows, const char *name) {
 	lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
 	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_style_pad_hor(row, 6, 0);
-	lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scrollable(row, false);
 	lv_obj_t *label = lv_label_create(row);
 	lv_obj_add_style(label, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(label, &font_ui_18, 0);
@@ -166,13 +166,13 @@ static void tailscale_page_loaded(lv_event_t *event) {
 	lv_obj_set_flex_align(qr_panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_margin_top(qr_panel, 28, 0);
 	lv_obj_set_style_pad_row(qr_panel, 18, 0);
-	lv_obj_remove_flag(qr_panel, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scrollable(qr_panel, false);
 	lv_obj_t *qr_frame = lv_obj_create(qr_panel);
 	lv_obj_remove_style_all(qr_frame);
 	lv_obj_set_size(qr_frame, 268, 268);
 	lv_obj_set_style_bg_opa(qr_frame, LV_OPA_COVER, 0);
 	lv_obj_set_style_bg_color(qr_frame, lv_color_white(), 0);
-	lv_obj_remove_flag(qr_frame, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scrollable(qr_frame, false);
 	tailscale_qr = lv_qrcode_create(qr_frame);
 	lv_qrcode_set_size(tailscale_qr, 220);
 	lv_qrcode_set_dark_color(tailscale_qr, lv_color_black());
@@ -191,7 +191,7 @@ static void tailscale_page_loaded(lv_event_t *event) {
 	lv_obj_set_flex_flow(identity, LV_FLEX_FLOW_COLUMN);
 	lv_obj_set_style_pad_row(identity, 16, 0);
 	lv_obj_set_style_margin_top(identity, 12, 0);
-	lv_obj_remove_flag(identity, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scrollable(identity, false);
 	node_name = detail_line(identity, tr("tailscale_device_name"));
 	node_ipv4 = detail_line(identity, "IPv4");
 	node_ipv6 = detail_line(identity, "IPv6");
