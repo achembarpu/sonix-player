@@ -130,7 +130,8 @@ static bool worker_running;
 static job_t queue[JOB_QUEUE_LEN];
 static int queue_head, queue_count;
 
-static bool g_enabled;			 // the switch, as the user left it
+static bool g_enabled;			 // effective radio state
+static bool g_parked;			 // powered off temporarily by standby
 static bool g_power_busy;		 // a power job is in flight
 static bool g_scanning;
 static wifi_status_t g_status;
@@ -1403,19 +1404,29 @@ bool wifi_get_enabled(void) {
 	return on;
 }
 
+bool wifi_get_enabled_or_parked(void) {
+	pthread_mutex_lock(&lock);
+	bool wanted = g_enabled || g_parked;
+	pthread_mutex_unlock(&lock);
+	return wanted;
+}
+
 static void set_enabled(bool on, bool remember) {
 	if (!worker_running) {
 		return;
 	}
 
 	pthread_mutex_lock(&lock);
-	if (g_enabled == on) {
+	bool changed = g_enabled != on;
+	bool parked = !remember && !on;
+	if ((!remember && on && !g_parked) || (!changed && g_parked == parked)) {
 		pthread_mutex_unlock(&lock);
 		return;
 	}
 	g_enabled = on;
-	g_power_busy = true;
-	if (!on) {
+	g_parked = parked;
+	g_power_busy |= changed;
+	if (changed && !on) {
 		memset(&g_status, 0, sizeof(g_status));
 		g_status.state = WIFI_STATE_OFF;
 		g_network_count = 0;
@@ -1429,8 +1440,10 @@ static void set_enabled(bool on, bool remember) {
 		config_save();
 	}
 
-	job_t job = {.type = JOB_POWER, .arg_int = on ? 1 : 0};
-	post_job(&job);
+	if (changed) {
+		job_t job = {.type = JOB_POWER, .arg_int = on ? 1 : 0};
+		post_job(&job);
+	}
 }
 
 void wifi_set_enabled(bool on) { set_enabled(on, true); }

@@ -18,8 +18,10 @@
 
 static atomic_bool network = true;
 static atomic_bool radio = true;
+static atomic_bool parked;
 
 bool wifi_get_enabled(void) { return radio; }
+bool wifi_get_enabled_or_parked(void) { return radio || parked; }
 bool wifi_interface_address(char *out, size_t size) {
 	(void)out;
 	(void)size;
@@ -225,16 +227,14 @@ int main(int argc, char **argv) {
 	wait_for(TAILSCALE_CONNECTED, false);
 	assert(daemon_pid() == first);
 
+	parked = true;
 	radio = network = false;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_WAIT_WIFI, false);
-	assert_stopped(first);
-	assert(unlink(FIXTURE_STATE "/daemon.pid") == 0);
+	assert(daemon_pid() == first && kill(first, 0) == 0);
 	radio = true;
+	parked = false;
 	tailscale_network_changed();
-	wait_for_file(FIXTURE_STATE "/daemon.pid");
-	pid_t second = daemon_pid();
-	assert(second != first);
 	wait_for(TAILSCALE_WAIT_WIFI, false);
 
 	pthread_t dial;
@@ -248,11 +248,23 @@ int main(int argc, char **argv) {
 	assert(tunnel >= 0 && close(tunnel) == 0);
 	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);
 	wait_for(TAILSCALE_CONNECTED, false);
+	assert(daemon_pid() == first);
 
 	bool cancelled = false;
 	const char *error;
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, cancel_retry, &cancelled) < 0);
 	assert(cancelled);
+	radio = network = false;
+	tailscale_network_changed();
+	wait_for(TAILSCALE_WAIT_WIFI, false);
+	assert_stopped(first);
+	assert(unlink(FIXTURE_STATE "/daemon.pid") == 0);
+	radio = network = true;
+	tailscale_network_changed();
+	wait_for(TAILSCALE_CONNECTED, false);
+	pid_t second = daemon_pid();
+	assert(second != first);
+
 	assert(tailscale_set_enabled(false));
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL) < 0);
 	assert(strcmp(error, "tailscale_unavailable") == 0);
