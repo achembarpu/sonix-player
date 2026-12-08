@@ -3578,6 +3578,11 @@ static void refresh_now_playing(void) {
 	}
 
 	const char *file = state.current_file;
+	int remote_duration = 0;
+	if (subsonic_play_identity(file, NULL, NULL, &remote_duration) && remote_duration > 0) {
+		current_total_length = remote_duration;
+		set_progress_label(0, current_total_length);
+	}
 	const char *slash = strrchr(file, '/');
 	scrolltext_set(song_title_label, state.metadata.title[0] ? state.metadata.title : (slash ? slash + 1 : file));
 
@@ -3916,7 +3921,7 @@ static void update_format_label(const device_state_t *state) {
 	}
 
 	if (subsonic_play_owns(state->current_file) && subsonic_play_waiting()) {
-		lv_label_set_text(format_label, tr("loading"));
+		lv_label_set_text(format_label, tr("subsonic_buffering"));
 		return;
 	}
 	if (subsonic_play_failed(state->current_file)) {
