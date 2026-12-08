@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -307,6 +308,30 @@ static const char *const SORT_INDEXES[] = {
 
 static sqlite3 *db;
 static pthread_mutex_t db_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t search_reader_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool search_reader_active;
+static atomic_bool search_reader_preempted;
+
+// A reader on cards using a rollback journal can delay a writer's commit.
+// Interrupt our own reader first, then give it time to release the file.
+static int yield_search_reader(void *unused, int attempts) {
+	(void)unused;
+	if (!atomic_load(&search_reader_active) || attempts >= 60) {
+		return 0;
+	}
+	atomic_store(&search_reader_preempted, true);
+	const struct timespec delay = {.tv_nsec = 1000000};
+	nanosleep(&delay, NULL);
+	return 1;
+}
+
+// The caller holds db_lock so a new search cannot open the departing card.
+static void drain_search_reader(void) {
+	atomic_store(&search_reader_preempted, true);
+	pthread_mutex_lock(&search_reader_lock);
+	pthread_mutex_unlock(&search_reader_lock);
+}
+
 
 // Bumped whenever a row's identity can have changed underneath a list that is
 // already open.
@@ -1133,7 +1158,7 @@ static void set_temp_directory(const char *db_path) {
 // True once every row of the media tables carries a key. Read without the lock
 // while a query is being built: the SQL that comes out is right either way, and
 // the worst a stale read can do is order one list by the collation instead.
-static volatile bool sortkeys_ready;
+static atomic_bool sortkeys_ready;
 
 static pthread_t backfill_thread;
 static bool backfill_started;
@@ -1352,6 +1377,8 @@ static bool db_open_file(const char *db_path) {
 		return false;
 	}
 
+	sqlite3_busy_handler(db, yield_search_reader, NULL);
+
 	// Every ORDER BY in the schema names this collation; without it the
 	// queries fail outright rather than sorting badly.
 	sqlite3_create_collation(db, "listorder", SQLITE_UTF8, NULL, library_collate_listorder);
@@ -1444,6 +1471,7 @@ void library_close(void) {
 	sortkeys_ready = false;
 
 	pthread_mutex_lock(&db_lock);
+	drain_search_reader();
 	if (db) {
 		finalize_statements();
 		finalize_known();
@@ -1545,6 +1573,7 @@ static bool replace_damaged(void) {
 	sortkeys_ready = false;
 
 	pthread_mutex_lock(&db_lock);
+	drain_search_reader();
 	finalize_statements();
 	finalize_known();
 	if (db) {
@@ -2917,6 +2946,53 @@ static const char *name_column(library_list_t kind) {
 	}
 }
 
+// Limit unused capacity to 32 KiB without making small searches allocate a
+// large result buffer. A broad search still stores one row ID per result.
+static bool search_grow(library_index_t *ix, int *capacity) {
+	int grow = *capacity ? *capacity / 2 : 128;
+	if (grow > 8192) {
+		grow = 8192;
+	}
+	if (*capacity > INT_MAX - grow || (size_t)(*capacity + grow) > SIZE_MAX / sizeof(*ix->rows)) {
+		return false;
+	}
+	int32_t *rows = realloc(ix->rows, (size_t)(*capacity + grow) * sizeof(*rows));
+	if (!rows) {
+		return false;
+	}
+	ix->rows = rows;
+	*capacity += grow;
+	return true;
+}
+
+// Shared by the ordinary index and the background search connection.
+static int index_read_rows(library_index_t *ix, sqlite3 *reader, const char *sql, const char *bound,
+						   bool keyed, bool grow, int capacity) {
+	sqlite3_stmt *stmt = NULL;
+	int rc = sqlite3_prepare_v2(reader, sql, -1, &stmt, NULL);
+	if (rc != SQLITE_OK) {
+		return rc;
+	}
+	if (bound) {
+		rc = sqlite3_bind_text(stmt, 1, bound, -1, SQLITE_TRANSIENT);
+	}
+	if (rc == SQLITE_OK) {
+		rc = SQLITE_DONE;
+		while ((grow || ix->count < capacity) && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+			if (ix->count == capacity && !search_grow(ix, &capacity)) {
+				rc = SQLITE_NOMEM;
+				break;
+			}
+			ix->rows[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
+			const char *second = (const char *)sqlite3_column_text(stmt, 1);
+			char letter = keyed ? library_index_letter_of_key(second) : library_index_letter(second ? second : "");
+			ix->buckets[library_index_slot(letter)]++;
+		}
+	}
+	sqlite3_finalize(stmt);
+	return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
 library_index_t *library_index_open(library_list_t kind, library_filter_t filter, const char *value,
 									library_order_t order, bool desc) {
 	struct library_index *ix = calloc(1, sizeof(*ix));
@@ -2938,8 +3014,9 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 				   (filter == LIBRARY_FILTER_ARTIST || filter == LIBRARY_FILTER_ALBUM_ARTIST ||
 					filter == LIBRARY_FILTER_GENRE || filter == LIBRARY_FILTER_YEAR)));
 	// A search binds the pattern the value becomes, not the value.
+	bool search = filter == LIBRARY_FILTER_SEARCH;
 	char pattern[2 * 256 + 3];
-	if (filter == LIBRARY_FILTER_SEARCH) {
+	if (search) {
 		if (!search_pattern(value, pattern, sizeof(pattern))) {
 			free(ix);
 			return NULL;
@@ -2965,20 +3042,11 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 	// would land on the wrong rows, with the totals still adding up.
 	bool keyed = list_uses_sortkey(kind);
 	snprintf(rows_select, sizeof(rows_select), "rowid, %s", keyed ? "sortkey" : name_column(kind));
-	list_sql(count_sql, sizeof(count_sql), "COUNT(*)", kind, filter, value, order);
 	list_sql(rows_sql, sizeof(rows_sql), rows_select, kind, filter, value, order);
 	if (!rows_sql[0]) {
 		free(ix);
 		return NULL;
 	}
-	// COUNT(*) has no business sorting: the ORDER BY the builder appended is
-	// dead weight on a query that returns one row, and SQLite would still build
-	// the sorter for it.
-	char *order_by = strstr(count_sql, " ORDER BY ");
-	if (order_by) {
-		*order_by = '\0';
-	}
-
 	pthread_mutex_lock(&db_lock);
 
 	// No database to ask. It happens for real: exporting the card to a computer
@@ -3010,42 +3078,35 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 	exec("PRAGMA cache_size=-2048");
 	uint32_t started_ms = now_ms();
 
-	// The count first, so the row ids land in one allocation of the right size
-	// rather than a dozen doublings with a copy each. Both queries run under
-	// the same lock, so nothing can change between them.
-	int expected = 0;
+	// Keep exact allocations for ordinary browse indexes. Searching skips
+	// the count because it would scan and fold every name a second time.
+	int capacity = 0;
+	bool failed = false;
 	sqlite3_stmt *stmt = NULL;
-	if (db && sqlite3_prepare_v2(db, count_sql, -1, &stmt, NULL) == SQLITE_OK) {
-		if (bound) {
-			sqlite3_bind_text(stmt, 1, value, -1, SQLITE_TRANSIENT);
+	if (!search) {
+		list_sql(count_sql, sizeof(count_sql), "COUNT(*)", kind, filter, value, order);
+		char *order_by = strstr(count_sql, " ORDER BY ");
+		if (order_by) {
+			*order_by = '\0';
 		}
-		if (sqlite3_step(stmt) == SQLITE_ROW) {
-			expected = sqlite3_column_int(stmt, 0);
+		if (sqlite3_prepare_v2(db, count_sql, -1, &stmt, NULL) == SQLITE_OK) {
+			if (bound) {
+				sqlite3_bind_text(stmt, 1, value, -1, SQLITE_TRANSIENT);
+			}
+			if (sqlite3_step(stmt) == SQLITE_ROW) {
+				capacity = sqlite3_column_int(stmt, 0);
+			}
+			sqlite3_finalize(stmt);
 		}
-		sqlite3_finalize(stmt);
+		if (capacity > 0) {
+			ix->rows = malloc((size_t)capacity * sizeof(*ix->rows));
+			failed = !ix->rows;
+		}
 	}
 
-	if (expected > 0) {
-		ix->rows = malloc((size_t)expected * sizeof(*ix->rows));
-		if (!ix->rows) {
-			pthread_mutex_unlock(&db_lock);
-			free(ix);
-			return NULL;
-		}
-	}
-
-	stmt = NULL;
-	if (ix->rows && db && sqlite3_prepare_v2(db, rows_sql, -1, &stmt, NULL) == SQLITE_OK) {
-		if (bound) {
-			sqlite3_bind_text(stmt, 1, value, -1, SQLITE_TRANSIENT);
-		}
-		while (ix->count < expected && sqlite3_step(stmt) == SQLITE_ROW) {
-			ix->rows[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
-			const char *second = (const char *)sqlite3_column_text(stmt, 1);
-			char letter = keyed ? library_index_letter_of_key(second) : library_index_letter(second ? second : "");
-			ix->buckets[library_index_slot(letter)]++;
-		}
-		sqlite3_finalize(stmt);
+	if (!failed && (search || ix->rows)) {
+		int rc = index_read_rows(ix, db, rows_sql, bound ? value : NULL, keyed, search, capacity);
+		failed = search && rc != SQLITE_OK;
 
 		// The counts say where each letter begins, which is only true of a list
 		// ordered by that letter. Favourites run by when they were starred, an
@@ -3083,7 +3144,101 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 		fprintf(stderr, "library: list of %d rows built in %u ms\n", ix->count, elapsed);
 	}
 
+	if (failed) {
+		library_index_close(ix);
+		return NULL;
+	}
 	return ix;
+}
+
+typedef struct {
+	library_search_cancel_t cancel;
+	void *context;
+} search_progress_t;
+
+static int search_progress(void *opaque) {
+	search_progress_t *progress = opaque;
+	return atomic_load(&search_reader_preempted) || (progress->cancel && progress->cancel(progress->context));
+}
+
+library_search_result_t library_search_indexes(const char *query, const library_list_t *kinds, library_index_t **results,
+									   size_t count, library_search_cancel_t cancel, void *context) {
+	char pattern[2 * 256 + 3];
+	if (!search_pattern(query, pattern, sizeof(pattern))) {
+		return LIBRARY_SEARCH_OK;
+	}
+	if (!count || count > 3) {
+		return LIBRARY_SEARCH_FAILED;
+	}
+	char sql[3][PLAYLIST_TABLE_MAX + 256];
+	bool keyed[3];
+	char filename[sizeof(db_file)];
+	pthread_mutex_lock(&db_lock);
+	const char *path = db ? sqlite3_db_filename(db, "main") : NULL;
+	if (!path || !*path) {
+		pthread_mutex_unlock(&db_lock);
+		return LIBRARY_SEARCH_FAILED;
+	}
+	if (pthread_mutex_trylock(&search_reader_lock) != 0) {
+		pthread_mutex_unlock(&db_lock);
+		return LIBRARY_SEARCH_RETRY;
+	}
+	snprintf(filename, sizeof(filename), "%s", path);
+	atomic_store(&search_reader_preempted, false);
+	atomic_store(&search_reader_active, true);
+	int rc = SQLITE_OK;
+	for (size_t i = 0; i < count; i++) {
+		library_index_t *ix = calloc(1, sizeof(*ix));
+		if (!ix) {
+			rc = SQLITE_NOMEM;
+			break;
+		}
+		results[i] = ix;
+		ix->kind = kinds[i];
+		ix->filter = LIBRARY_FILTER_SEARCH;
+		ix->order = LIBRARY_ORDER_DEFAULT;
+		ix->domain = domain_of(ix->kind);
+		ix->generation = generation[ix->domain];
+		snprintf(ix->value, sizeof(ix->value), "%s", query);
+		keyed[i] = list_uses_sortkey(ix->kind);
+		char select[64];
+		snprintf(select, sizeof(select), "rowid, %s", keyed[i] ? "sortkey" : name_column(ix->kind));
+		list_sql(sql[i], sizeof(sql[i]), select, ix->kind, ix->filter, pattern, ix->order);
+	}
+	pthread_mutex_unlock(&db_lock);
+
+	search_progress_t progress = {.cancel = cancel, .context = context};
+	sqlite3 *reader = NULL;
+	if (rc == SQLITE_OK && !search_progress(&progress)) {
+		rc = sqlite3_open_v2(filename, &reader, SQLITE_OPEN_READONLY, NULL);
+	}
+	if (rc == SQLITE_OK && reader) {
+		sqlite3_progress_handler(reader, 1024, search_progress, &progress);
+		rc = sqlite3_create_collation(reader, "listorder", SQLITE_UTF8, NULL, library_collate_listorder);
+		if (rc == SQLITE_OK) {
+			rc = sqlite3_create_function(reader, "foldcase", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
+									 foldcase_sql, NULL, NULL);
+		}
+		if (rc == SQLITE_OK) {
+			rc = sqlite3_exec(reader, "PRAGMA cache_size=-2048", NULL, NULL, NULL);
+		}
+		for (size_t i = 0; rc == SQLITE_OK && i < count && !search_progress(&progress); i++) {
+			rc = index_read_rows(results[i], reader, sql[i], pattern, keyed[i], true, 0);
+			results[i]->buckets_valid = results[i]->count > 0;
+		}
+	}
+	sqlite3_close(reader);
+	bool interrupted = search_progress(&progress);
+	atomic_store(&search_reader_active, false);
+	pthread_mutex_unlock(&search_reader_lock);
+	if (rc == SQLITE_OK && !interrupted) {
+		return LIBRARY_SEARCH_OK;
+	}
+	for (size_t i = 0; i < count; i++) {
+		library_index_close(results[i]);
+		results[i] = NULL;
+	}
+	return interrupted || rc == SQLITE_BUSY || rc == SQLITE_LOCKED ? LIBRARY_SEARCH_RETRY : LIBRARY_SEARCH_FAILED;
 }
 
 int library_index_count(const library_index_t *ix) { return ix ? ix->count : 0; }

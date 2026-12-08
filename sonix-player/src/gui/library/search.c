@@ -1,5 +1,7 @@
 #include "search.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +87,24 @@ static library_index_t *cat_ix[CAT_COUNT];
 static int cat_count[CAT_COUNT];
 static int cat_scroll[CAT_COUNT];
 static category_t current_cat = CAT_TRACKS;
+
+typedef struct {
+	unsigned generation;
+	char query[sizeof(searched)];
+	int scroll[CAT_COUNT];
+	category_t category;
+	int retries;
+	library_search_result_t status;
+	library_index_t *indexes[CAT_COUNT];
+} search_job_t;
+
+static atomic_uint search_generation;
+static pthread_mutex_t search_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t search_requested = PTHREAD_COND_INITIALIZER;
+static search_job_t *queued_search, *finished_search;
+static bool search_worker_started;
+static lv_timer_t *search_timer;
+static bool searching;
 
 typedef struct {
 	lv_obj_t *button;
@@ -634,8 +654,83 @@ static lv_obj_t *pill_create(category_t cat) {
 // Running the query
 // ---------------------------------------------------------------------------
 
+static bool search_canceled(void *opaque) {
+	const search_job_t *job = opaque;
+	return job->generation != atomic_load(&search_generation);
+}
+
+static void search_job_free(search_job_t *job) {
+	if (job) {
+		for (int i = 0; i < CAT_COUNT; i++) {
+			library_index_close(job->indexes[i]);
+		}
+		free(job);
+	}
+}
+
+static void cancel_search(void) {
+	atomic_fetch_add(&search_generation, 1);
+	pthread_mutex_lock(&search_lock);
+	search_job_t *queued = queued_search;
+	search_job_t *finished = finished_search;
+	queued_search = finished_search = NULL;
+	pthread_mutex_unlock(&search_lock);
+	search_job_free(queued);
+	search_job_free(finished);
+	searching = false;
+	lv_timer_pause(search_timer);
+}
+
+static void *search_worker(void *unused) {
+	(void)unused;
+	for (;;) {
+		pthread_mutex_lock(&search_lock);
+		while (!queued_search) {
+			pthread_cond_wait(&search_requested, &search_lock);
+		}
+		search_job_t *job = queued_search;
+		queued_search = NULL;
+		pthread_mutex_unlock(&search_lock);
+
+		if (!search_canceled(job)) {
+			job->status = library_search_indexes(job->query, CAT_KIND, job->indexes, CAT_COUNT, search_canceled, job);
+		}
+
+		pthread_mutex_lock(&search_lock);
+		if (!search_canceled(job)) {
+			finished_search = job;
+			job = NULL;
+		}
+		pthread_mutex_unlock(&search_lock);
+		search_job_free(job);
+	}
+	return NULL;
+}
+
+static bool queue_search(search_job_t *job) {
+	if (!search_worker_started) {
+		pthread_t worker;
+		if (pthread_create(&worker, NULL, search_worker, NULL) != 0) {
+			return false;
+		}
+		pthread_detach(worker);
+		search_worker_started = true;
+	}
+	pthread_mutex_lock(&search_lock);
+	queued_search = job;
+	pthread_cond_signal(&search_requested);
+	pthread_mutex_unlock(&search_lock);
+	return true;
+}
+
+static void show_search_status(const char *text) {
+	lv_label_set_text(empty_label, tr(text));
+	lv_obj_set_hidden(empty_label, false);
+}
+
 // Puts the hits away: no pills, no rows, no handles.
 static void results_clear(void) {
+	cancel_search();
 	for (int i = 0; i < SEARCH_POOL; i++) {
 		row_unbind(&rows[i]);
 	}
@@ -652,49 +747,26 @@ static void results_clear(void) {
 	lv_obj_set_hidden(empty_label, true);
 }
 
-// Asks the library for all three lists. `keep_place` is for the same query
-// asked again because the library changed under it: the category and the
-// scroll positions stay where they were.
-static void run_search(const char *query, bool keep_place) {
-	char wanted[sizeof(searched)];
-	snprintf(wanted, sizeof(wanted), "%s", query ? query : "");
-	int scroll[CAT_COUNT];
-	memcpy(scroll, cat_scroll, sizeof(scroll));
-	category_t was = current_cat;
-
-	results_clear();
-	if (!wanted[0]) {
-		return;
-	}
-	if (!library_is_open()) {
-		gui_notify_no_card();
-		return;
-	}
-
-	snprintf(searched, sizeof(searched), "%s", wanted);
-	int total = 0;
+static void present_search(search_job_t *job) {
+	bool matches = false;
 	for (int i = 0; i < CAT_COUNT; i++) {
-		cat_ix[i] = library_index_open(CAT_KIND[i], LIBRARY_FILTER_SEARCH, wanted, LIBRARY_ORDER_DEFAULT, false);
+		cat_ix[i] = job->indexes[i];
+		job->indexes[i] = NULL;
 		cat_count[i] = library_index_count(cat_ix[i]);
-		total += cat_count[i];
-		if (keep_place) {
-			cat_scroll[i] = scroll[i];
-		}
+		cat_scroll[i] = job->scroll[i];
+		matches |= cat_count[i] > 0;
 
 		char text[16];
 		snprintf(text, sizeof(text), "%d", cat_count[i]);
 		lv_label_set_text(pill_count[i], text);
-		// A category with nothing in it has no pill: there is nothing to see.
 		lv_obj_set_hidden(pill[i], cat_count[i] == 0);
 	}
-
-	if (total == 0) {
-		lv_obj_set_hidden(empty_label, false);
+	if (!matches) {
+		show_search_status("no_results");
 		return;
 	}
 
-	// The category last looked at, while it has hits; else the first that has.
-	category_t cat = was;
+	category_t cat = job->category;
 	if (cat_count[cat] == 0) {
 		for (int i = 0; i < CAT_COUNT; i++) {
 			if (cat_count[i] > 0) {
@@ -703,9 +775,86 @@ static void run_search(const char *query, bool keep_place) {
 			}
 		}
 	}
+	lv_obj_set_hidden(empty_label, true);
 	lv_obj_set_hidden(pills, false);
 	lv_obj_set_hidden(results, false);
 	show_category(cat);
+}
+
+static void search_tick(lv_timer_t *timer) {
+	pthread_mutex_lock(&search_lock);
+	search_job_t *job = finished_search;
+	finished_search = NULL;
+	pthread_mutex_unlock(&search_lock);
+	if (!job) {
+		return;
+	}
+	if (job->status == LIBRARY_SEARCH_OK) {
+		for (int i = 0; i < CAT_COUNT; i++) {
+			if (job->indexes[i] && library_index_stale(job->indexes[i])) {
+				job->status = LIBRARY_SEARCH_RETRY;
+				break;
+			}
+		}
+	}
+	if (job->status == LIBRARY_SEARCH_RETRY && job->retries++ < 3 && library_is_open()) {
+		for (int i = 0; i < CAT_COUNT; i++) {
+			library_index_close(job->indexes[i]);
+			job->indexes[i] = NULL;
+		}
+		if (queue_search(job)) {
+			return;
+		}
+	}
+	searching = false;
+	lv_timer_pause(timer);
+	if (job->status == LIBRARY_SEARCH_OK) {
+		present_search(job);
+	} else if (library_is_open()) {
+		show_search_status("library_search_failed");
+	} else {
+		results_clear();
+		gui_notify_no_card();
+	}
+	search_job_free(job);
+}
+
+// A rescan preserves the selected category and scroll positions.
+static void run_search(const char *query, bool keep_place) {
+	char wanted[sizeof(searched)];
+	snprintf(wanted, sizeof(wanted), "%s", query ? query : "");
+	int scroll[CAT_COUNT];
+	memcpy(scroll, cat_scroll, sizeof(scroll));
+	category_t was = current_cat;
+	results_clear();
+	if (!wanted[0]) {
+		return;
+	}
+	if (!library_is_open()) {
+		gui_notify_no_card();
+		return;
+	}
+	search_job_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		show_search_status("library_search_failed");
+		return;
+	}
+	job->generation = atomic_load(&search_generation);
+	job->category = was;
+	if (keep_place) {
+		memcpy(job->scroll, scroll, sizeof(scroll));
+	}
+	snprintf(job->query, sizeof(job->query), "%s", wanted);
+	if (!queue_search(job)) {
+		search_job_free(job);
+		show_search_status("library_search_failed");
+		return;
+	}
+	snprintf(searched, sizeof(searched), "%s", wanted);
+	show_search_status("loading");
+	searching = true;
+	lv_timer_reset(search_timer);
+	lv_timer_resume(search_timer);
 }
 
 // The caret's own look: accent-coloured and a little thicker than LVGL's
@@ -806,6 +955,9 @@ static void screen_loaded_cb(lv_event_t *e) {
 
 static void screen_unloaded_cb(lv_event_t *e) {
 	(void)e;
+	if (searching) {
+		results_clear();
+	}
 	if (art_drop_timer) {
 		lv_timer_reset(art_drop_timer);
 		lv_timer_resume(art_drop_timer);
@@ -823,6 +975,8 @@ static void refresh_theme(void) {
 void search_open(void) { switch_screen(search_screen); }
 
 void search_init(gui_config_t *cfg) {
+	search_timer = lv_timer_create(search_tick, 50, NULL);
+	lv_timer_pause(search_timer);
 	search_screen = lv_obj_create(NULL);
 	lv_obj_add_style(search_screen, &theme_style_screen, 0);
 	settingsrow_title(search_screen, cfg, "search_2");
