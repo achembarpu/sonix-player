@@ -149,9 +149,15 @@ bool subsonic_play_identity(const char *path, char id[SUBSONIC_ID_SIZE], char ac
 	pthread_mutex_lock(&lock);
 	const subsonic_item_t *item = lookup(path);
 	if (item) {
-		memcpy(id, item->id, sizeof(item->id));
-		memcpy(account, queue_account, sizeof(queue_account));
-		*duration = item->duration;
+		if (id) {
+			memcpy(id, item->id, sizeof(item->id));
+		}
+		if (account) {
+			memcpy(account, queue_account, sizeof(queue_account));
+		}
+		if (duration) {
+			*duration = item->duration;
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	return item != NULL;
