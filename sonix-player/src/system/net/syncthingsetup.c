@@ -14,7 +14,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
@@ -29,6 +28,7 @@
 #define PACKAGE_LIMIT (64 * 1024 * 1024)
 #define CONFIG_LIMIT (32 * 1024)
 #define CLI_SLEEP_MS 25
+#define CLI_TIMEOUT_MS 20000
 
 static bool private_path(const char *path, mode_t mode, bool directory) {
 	struct stat st;
@@ -212,12 +212,14 @@ static bool cli(const char *const *args, char *out, size_t size, const atomic_bo
 	if (child == 0) {
 		int null = open("/dev/null", O_RDWR);
 		if (null < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent ||
-			setpriority(PRIO_PROCESS, 0, 10) || dup2(null, 0) < 0 || dup2(out ? channel[1] : null, 1) < 0 ||
+			dup2(null, 0) < 0 || dup2(out ? channel[1] : null, 1) < 0 ||
 			dup2(null, 2) < 0 || !close_inherited_fds()) {
 			_exit(127);
 		}
+		// Pairing waits for this short foreground command. Under card I/O,
+		// the service's background limits can starve it before it exits.
 		const char *env[] = {"PATH=/usr/bin:/bin", "HOME=" SYNCTHING_HOME, "STNODEFAULTFOLDER=1",
-							 "GOMAXPROCS=1", "GOGC=65", "GOMEMLIMIT=10MiB", NULL};
+							 "GOMAXPROCS=1", "GOMEMLIMIT=20MiB", NULL};
 		umask(077);
 		execve(SYNCTHING_BIN, (char *const *)args, (char *const *)env);
 		_exit(127);
@@ -230,7 +232,7 @@ static bool cli(const char *const *args, char *out, size_t size, const atomic_bo
 	int result = 0;
 	pid_t ended = 0;
 	const struct timespec delay = {.tv_nsec = CLI_SLEEP_MS * 1000000};
-	for (int i = 0; i < 12000 / CLI_SLEEP_MS && !atomic_load(cancel); i++) {
+	for (int i = 0; i < CLI_TIMEOUT_MS / CLI_SLEEP_MS && !atomic_load(cancel); i++) {
 		ended = waitpid(child, &result, WNOHANG);
 		if (ended != 0 && (ended > 0 || errno != EINTR)) {
 			break;
