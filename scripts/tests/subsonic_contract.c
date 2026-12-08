@@ -28,9 +28,10 @@ static char notice[192];
 static int resumed;
 
 const char *tr(const char *text) { return text; }
-bool wifi_get_enabled(void) { return false; }
-bool wifi_get_enabled_or_parked(void) { return false; }
-bool wifi_interface_address(char *out, size_t size) { (void)out; (void)size; return false; }
+static bool fixture_wifi;
+bool wifi_get_enabled(void) { return fixture_wifi; }
+bool wifi_get_enabled_or_parked(void) { return fixture_wifi; }
+bool wifi_interface_address(char *out, size_t size) { (void)out; (void)size; return fixture_wifi; }
 const char *storage_sd_root(void) { return card_root; }
 bool storage_sd_ready(void) { return true; }
 bool storage_sd_writable(void) { return true; }
@@ -284,6 +285,7 @@ int main(int argc, char **argv) {
 	subsonic_clear(&host, sizeof(host));
 	assert(subsonic_profile_create(&profile, url, user, PASSWORD));
 	config_set_bool("tailscale", "enabled", strcmp(argv[7], "1") == 0);
+	fixture_wifi = strcmp(mode, "wake-tls") == 0;
 	tailscale_init();
 	subsonic_error_t error;
 
@@ -306,7 +308,7 @@ int main(int argc, char **argv) {
 		subsonic_list_t list;
 		assert(!subsonic_list(&profile, SUBSONIC_ALBUM_TRACKS, "album:name%3A1", 0, &list, &error, NULL, NULL));
 		assert(!list.items && strcmp(error.text, "subsonic_bad_response") == 0);
-	} else if (strcmp(mode, "generic-mime") == 0) {
+	} else if (strcmp(mode, "generic-mime") == 0 || strcmp(mode, "wake-tls") == 0) {
 		http_stream_t stream;
 		assert(subsonic_stream(&profile, SONG, &stream, &error, NULL, NULL));
 		http_stream_close(&stream);

@@ -240,10 +240,13 @@ int main(int argc, char **argv) {
 	pthread_t dial;
 	int tunnel;
 	assert(pthread_create(&dial, NULL, dial_after_wake, &tunnel) == 0);
-	wait_for_file(FIXTURE_STATE "/dial-failed");
-	touch(FIXTURE_STATE "/dial-ready");
+	const struct timespec settling = {.tv_nsec = 350000000};
+	nanosleep(&settling, NULL);
+	assert(access(FIXTURE_STATE "/dial-failed", F_OK) != 0);
 	network = true;
 	tailscale_network_changed();
+	wait_for_file(FIXTURE_STATE "/dial-failed");
+	touch(FIXTURE_STATE "/dial-ready");
 	assert(pthread_join(dial, NULL) == 0);
 	assert(tunnel >= 0 && close(tunnel) == 0);
 	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);

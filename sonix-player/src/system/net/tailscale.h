@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum {
 	TAILSCALE_OFF,
@@ -49,5 +50,10 @@ bool tailscale_routes_host(const char *host);
 // Returns a private, tailnet-only tunnel to the host. The caller still owns
 // origin TLS, including SNI and hostname verification.
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context);
+
+// Zero outside enrolled Wi-Fi recovery. A retry in one request uses the
+// same CLOCK_MONOTONIC deadline even if later network events extend recovery.
+int64_t tailscale_reconnect_deadline(void);
+bool tailscale_wait_reconnect(int64_t limit, bool (*watch)(int, void *), void *context);
 
 #endif
