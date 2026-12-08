@@ -17,11 +17,13 @@
 #include "src/system/net/tailscale.h"
 
 static atomic_bool network = true;
+static atomic_bool route = true;
 static atomic_bool radio = true;
 static atomic_bool parked;
 
 bool wifi_get_enabled(void) { return radio; }
 bool wifi_get_enabled_or_parked(void) { return radio || parked; }
+bool wifi_has_default_route(void) { return route; }
 bool wifi_interface_address(char *out, size_t size) {
 	(void)out;
 	(void)size;
@@ -226,7 +228,11 @@ int main(int argc, char **argv) {
 	tailscale_network_changed();
 	wait_for(TAILSCALE_CONNECTED, false);
 	assert(daemon_pid() == first);
+	wait_for_file(FIXTURE_STATE "/rebinds");
+	struct stat rebinds;
+	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 1);
 
+	route = false;
 	parked = true;
 	radio = network = false;
 	tailscale_network_changed();
@@ -252,6 +258,14 @@ int main(int argc, char **argv) {
 	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);
 	wait_for(TAILSCALE_CONNECTED, false);
 	assert(daemon_pid() == first);
+	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 1);
+	route = true;
+	tailscale_network_changed();
+	for (int i = 0; i < 10 && rebinds.st_size < 2; i++) {
+		nanosleep(&settling, NULL);
+		assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0);
+	}
+	assert(rebinds.st_size == 2);
 
 	bool cancelled = false;
 	const char *error;

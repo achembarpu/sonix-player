@@ -105,6 +105,7 @@ void wifi_get_status(wifi_status_t *out);
 // supplicant: an ioctl, no fork, and no flapping. True when there is one.
 // This is the right question for "can a server still serve" -- see wifi.c.
 bool wifi_interface_address(char *out, size_t size);
+bool wifi_has_default_route(void);
 
 // Slows the status poll while something is moving bulk data over the radio.
 // Each poll is a fork of the whole player; on one core they come out of the

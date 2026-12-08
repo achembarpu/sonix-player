@@ -78,6 +78,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Upgrade", "ts-dial")
             self.end_headers()
             return
+        if self.path == "/localapi/v0/sonix-network-changed":
+            assert self.headers["Content-Length"] == "0"
+            with (state / "rebinds").open("a") as log:
+                log.write("1")
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path == "/localapi/v0/sonix-transfer":
             on = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["On"]
             if on:
