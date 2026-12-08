@@ -1,0 +1,68 @@
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -360,6 +360,7 @@
+ 	conf             *conffile.Config // latest parsed config, or nil if not in declarative mode
+ 	pm               *profileManager  // mu guards access
+ 	lastFilterInputs *filterInputs
++	sonixTransfer    *sonixTransfer
+ 	httpTestClient   *http.Client      // for controlclient. nil by default, used by tests.
+ 	ccGen            clientGen         // function for producing controlclient; lazily populated
+ 	sshServer        SSHServer         // or nil, initialized lazily.
+@@ -1388,6 +1389,7 @@
+ 	b.em.close()
+ 
+ 	b.mu.Lock()
++	b.stopSonixTransferLocked()
+ 	b.shutdownCalled = true
+ 
+ 	b.stopReconnectTimerLocked()
+@@ -3624,7 +3626,7 @@
+ 		packetFilter []filter.Match
+ 		localNetsB   netipx.IPSetBuilder
+ 		logNetsB     netipx.IPSetBuilder
+-		shieldsUp    = true // Sonix is an outbound-only client, even when loading older profiles.
++		shieldsUp    = b.sonixTransfer == nil || b.sonixTransfer.host != b.sonixTransferHostLocked()
+ 	)
+ 	// Log traffic for Tailscale IPs.
+ 	logNetsB.AddPrefix(tsaddr.CGNATRange())
+@@ -3647,6 +3649,10 @@
+ 			packetFilter = nil
+ 		} else {
+ 			b.health.SetHealthy(invalidPacketFilterWarnable)
++		}
++
++		if !shieldsUp {
++			packetFilter = sonixTransferFilter(packetFilter, addrs)
+ 		}
+ 
+ 		if err := addServiceIPs(&localNetsB, netMap.SelfNode); err != nil {
+@@ -3732,8 +3738,6 @@
+ 		b.logf("[v1] netmap packet filter: %v filters", len(packetFilter))
+ 		filt := filter.New(packetFilter, b.srcIPHasCapForFilter, localNets, logNets, oldFilter, b.logf)
+ 
+-		filt.IngressAllowHooks = b.extHost.Hooks().Filter.IngressAllowHooks
+-		filt.LinkLocalAllowHooks = b.extHost.Hooks().Filter.LinkLocalAllowHooks
+ 		b.setFilter(filt)
+ 	}
+ 	// The filter for a jailed node is the exact same as a ShieldsUp filter.
+@@ -7196,6 +7200,8 @@
+ 		b.updateCertRefreshLoopLocked()
+ 	} else if oldState == ipn.Running {
+ 		// Transitioning away from running.
++		b.stopSonixTransferLocked()
++		b.updateFilterLocked(prefs)
+ 		b.closePeerAPIListenersLocked()
+ 
+ 		b.updateCertRefreshLoopLocked()
+--- a/ipn/ipnlocal/netstack.go
++++ b/ipn/ipnlocal/netstack.go
+@@ -44,6 +44,9 @@
+ 	if !b.isLocalIP(dst.Addr()) {
+ 		return nil, nil
+ 	}
++	if share := b.sonixTransferHandler(dst.Port()); share != nil {
++		return share, opts
++	}
+ 	if dst.Port() == 22 && b.ShouldRunSSH() {
+ 		// Use a higher keepalive idle time for SSH connections, as they are
+ 		// typically long lived and idle connections are more likely to be

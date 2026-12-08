@@ -19,7 +19,12 @@ printf '%s  %s\n' "$source_sha" "$work/source.tgz" | shasum -c -
 tar -xzf "$work/source.tgz" -C "$work"
 cd "$work/tailscale-$version"
 patch -p1 < "$script_dir/private-dial.patch"
-tags=$(go run ./cmd/featuretags --min --add=netstack,nattraversal,tailnetlock)
+patch -p1 < "$script_dir/private-transfer.patch"
+mkdir -p ipn/ipnlocal/sonixtransfer
+cp "$script_dir/transfer/"*.go ipn/ipnlocal/sonixtransfer/
+cp "$script_dir/sonix_transfer.go" ipn/ipnlocal/
+cp "$script_dir/sonix_transfer_api.go" ipn/localapi/
+tags=$(go run ./cmd/featuretags --min --add=netstack,nattraversal,tailnetlock,acme)
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -buildvcs=false \
     -tags="$tags" -ldflags="-s -w -X tailscale.com/version.shortStamp=$version -X tailscale.com/version.longStamp=$version" \
     -o "$work/tailscaled" ./cmd/tailscaled

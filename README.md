@@ -353,7 +353,7 @@ checks it, writes the build stamp into the `build_version` key, and stops if
 either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
 
-### Optional Tailscale for Subsonic on the HiBy R1
+### Optional Tailscale on the HiBy R1
 
 Build the player as above and build the pinned userspace daemon with Go 1.27.4.
 From the repository root, copy the target player and launcher next to the firmware
@@ -362,8 +362,8 @@ existing `--strip-debug-tools` option to fit the daemon in the rootfs partition.
 With both flags, the packer also removes the stock NTP daemon, the unused
 Bluetooth OBEX daemon and its calendar libraries, and the BlueZ test scripts.
 Sonix uses `ntpdate` for time sync and BlueZ with BlueALSA for Bluetooth audio.
-The reviewed image uses 256 KiB LZO blocks and has 588 KiB of root filesystem
-headroom. The packer prints the free bytes for each build.
+The packer reports root filesystem headroom for each build. Use
+`--r1-broadcom-only` only with a Broadcom-equipped R1.
 
 ```sh
 scripts/tailscale/build-r1.sh
@@ -382,8 +382,18 @@ full `.ts.net` hostnames through the daemon. Sonix still verifies the
 certificate and hostname, and authenticated requests reject redirects.
 Normal Wi-Fi DNS and routing continue to handle other addresses. The daemon
 runs in userspace when Wi-Fi has an address and accepts Sonix requests on a
-private Unix socket. It blocks inbound tailnet connections and provides
-no TUN interface, proxy listener, exit-node or subnet-routing configuration.
+private Unix socket. The optional firmware runs without a TUN interface,
+proxy listener, exit node, or subnet router.
+
+In **Wireless → Wi-Fi Transfer**, enable **Share over Tailscale** and start
+Wi-Fi Transfer. The preference is remembered. The HTTPS page runs while
+Wi-Fi Transfer is open, the card is available, and Tailscale is connected.
+Open the R1's own HTTPS tailnet address shown on the page. Enable MagicDNS
+and HTTPS certificates in the tailnet, and grant the intended peers access
+to TCP 443 on the R1. Those peers can upload new files and download files
+from the card's `Sonix Transfer` folder. Standard LAN Wi-Fi Transfer has its
+own page and file controls. Enabling HTTPS can publish the node's full
+hostname in public certificate transparency logs.
 
 Turn off the switch to stop the daemon and preserve its identity for the next
 connection. **Remove local Tailscale identity** stops the daemon and removes

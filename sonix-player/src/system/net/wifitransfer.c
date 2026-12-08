@@ -1,4 +1,7 @@
 #include "wifitransfer.h"
+#include "tailscale.h"
+#include "src/system/core/config.h"
+#include "src/system/device/system.h"
 
 #include "src/system/core/respath.h"
 
@@ -726,8 +729,10 @@ static bool start_server(void) {
 static void apply(bool on) {
 	pthread_mutex_lock(&lock);
 	if (on) {
-		start_server();
+		bool running = start_server();
+		tailscale_transfer_set_active(running && storage_sd_ready() && wifitransfer_tailnet_preferred());
 	} else {
+		tailscale_transfer_release_card();
 		stop_server();
 	}
 	pthread_mutex_unlock(&lock);
@@ -749,6 +754,9 @@ bool wifitransfer_available(void) { return exists(THTTPD_BIN) && (exists(WEB_DIR
 static uint32_t running_cache_generation;
 
 void wifitransfer_set_enabled(bool on) {
+	if (!on) {
+		tailscale_transfer_set_active(false);
+	}
 	g_enabled = on;
 	running_cache_generation++;
 
@@ -832,6 +840,19 @@ void wifitransfer_address(char *out, int size) {
 
 	// Also without a port, for the same reason.
 	snprintf(out, (size_t)size, "http://%s", ip);
+}
+
+bool wifitransfer_tailnet_preferred(void) { return config_get_bool("wireless", "transfer_on_tailnet", false); }
+
+bool wifitransfer_set_tailnet_preferred(bool prefer) {
+	bool before = wifitransfer_tailnet_preferred();
+	config_set_bool("wireless", "transfer_on_tailnet", prefer);
+	if (!config_save()) {
+		config_set_bool("wireless", "transfer_on_tailnet", before);
+		return false;
+	}
+	tailscale_transfer_set_active(prefer && storage_sd_ready() && wifitransfer_get_enabled() && wifitransfer_running());
+	return true;
 }
 
 void wifitransfer_watchdog(void) {

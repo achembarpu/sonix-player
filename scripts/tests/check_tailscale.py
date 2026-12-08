@@ -59,6 +59,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global login_pending
+        if self.path == "/localapi/v0/sonix-transfer":
+            on = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["On"]
+            if on:
+                (state / "transfer-live").touch()
+            else:
+                (state / "transfer-live").unlink(missing_ok=True)
+            lost = state / "transfer-lost-response"
+            body = json.dumps({"URL": "https://r1.fixture.ts.net" if on else ""}).encode()
+            self.send_response(200)
+            if lost.exists() and on:
+                lost.unlink()
+                self.end_headers()
+                return
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/localapi/v0/start":
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {
                 "UpdatePrefs": {"WantRunning": True, "ShieldsUp": True},
@@ -110,7 +127,8 @@ def main():
             if result.returncode:
                 raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
         print("PASS listener isolation, enrollment retry, rapid toggle and Wi-Fi restart, "
-              "identity removal with a settings write failure, interrupted removal, shutdown and rollback")
+              "transfer rollback and card release, identity removal with a settings write failure, "
+              "interrupted removal, shutdown and rollback")
 
 
 if __name__ == "__main__":

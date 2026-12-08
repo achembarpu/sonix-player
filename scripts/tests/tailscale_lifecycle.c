@@ -56,6 +56,20 @@ static void assert_stopped(pid_t pid) {
 	assert(kill(pid, 0) < 0 && errno == ESRCH);
 }
 
+static void wait_for_share(bool active) {
+	const struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 250; i++) {
+		char url[320];
+		tailscale_transfer_url(url, sizeof(url));
+		bool live = access(FIXTURE_STATE "/transfer-live", F_OK) == 0;
+		if (live == active && !strcmp(url, active ? "https://r1.fixture.ts.net" : "")) {
+			return;
+		}
+		nanosleep(&delay, NULL);
+	}
+	assert(false);
+}
+
 static void assert_identity_removed(void) {
 	assert(access(FIXTURE_STATE "/tailscaled.state", F_OK) != 0);
 	assert(access(FIXTURE_STATE "/tailscaled.state.tmp42", F_OK) != 0);
@@ -126,6 +140,21 @@ int main(int argc, char **argv) {
 	nanosleep(&idle, NULL);
 	struct stat still;
 	assert(stat(FIXTURE_STATE "/status-polls", &still) == 0 && still.st_size == polls.st_size);
+
+	tailscale_transfer_set_active(true);
+	wait_for_share(true);
+	assert(tailscale_transfer_release_card());
+	wait_for_share(false);
+
+	touch(FIXTURE_STATE "/transfer-lost-response");
+	tailscale_transfer_set_active(true);
+	for (int i = 0; i < 250 && access(FIXTURE_STATE "/transfer-lost-response", F_OK) == 0; i++) {
+		const struct timespec delay = {.tv_nsec = 10000000};
+		nanosleep(&delay, NULL);
+	}
+	assert(access(FIXTURE_STATE "/transfer-lost-response", F_OK) != 0);
+	wait_for_share(false);
+	tailscale_transfer_set_active(false);
 
 	// Hold the worker in a status poll so it cannot observe the intervening
 	// disabled state. A subsequent enable must still replace that daemon.

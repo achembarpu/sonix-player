@@ -2,6 +2,7 @@
 #define TAILSCALE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 typedef enum {
 	TAILSCALE_OFF,
@@ -30,6 +31,9 @@ void tailscale_sign_in(void);
 bool tailscale_forget(void);
 void tailscale_network_changed(void);
 void tailscale_watch_status(bool watching);
+void tailscale_transfer_set_active(bool active);
+bool tailscale_transfer_release_card(void);
+void tailscale_transfer_url(char *out, size_t size);
 void tailscale_get_status(tailscale_status_t *out);
 void tailscale_shutdown(void);
 

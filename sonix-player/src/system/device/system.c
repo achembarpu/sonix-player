@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 #include "system.h"
 
 #include <dirent.h>
@@ -816,6 +817,7 @@ static void card_databases_detach(void) {
 		return;
 	}
 	card_attached = false;
+	tailscale_transfer_release_card();
 
 	// Playback first. The playback thread keeps the track's descriptor open for
 	// the whole track -- and with "remember track" a track is loaded and paused

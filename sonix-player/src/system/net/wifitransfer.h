@@ -79,6 +79,9 @@ void wifitransfer_address(char *out, int size);
 // Puts the server back if it has gone away. The stock player does this every
 // 15 seconds while its transfer page is open; call it on the same sort of
 // cadence. Does nothing when the feature is off.
+bool wifitransfer_tailnet_preferred(void);
+bool wifitransfer_set_tailnet_preferred(bool prefer);
+
 void wifitransfer_watchdog(void);
 
 #endif /* WIFITRANSFER_H */

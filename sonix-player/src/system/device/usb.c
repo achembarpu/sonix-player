@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 #include "usb.h"
 
 #include "src/system/device/adb.h"
@@ -696,6 +697,11 @@ static void storage_export(void) {
 	// and the player write to the same medium, and the player reads a stale
 	// snapshot of the filesystem.
 	storage_active = true;
+	if (!tailscale_transfer_release_card()) {
+		fprintf(stderr, "usb: tailnet transfer is still stopping; card export abandoned\n");
+		storage_active = false;
+		return;
+	}
 
 	// Playback reads from the card; the library and the audiobook index hold
 	// open databases on it; the log usually *is* on it -- and an open
