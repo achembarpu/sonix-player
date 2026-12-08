@@ -82,6 +82,13 @@ static void assert_identity_removed(void) {
 int main(int argc, char **argv) {
 	assert(argc == 3);
 	config_init(argv[2]);
+	if (!strcmp(argv[1], "disabled-saved")) {
+		tailscale_init();
+		tailscale_status_t saved = wait_for(TAILSCALE_OFF, false);
+		assert(saved.has_identity && !saved.dns_name[0] && !saved.ipv4[0] && !saved.ipv6[0]);
+		tailscale_shutdown();
+		return 0;
+	}
 	if (!strcmp(argv[1], "interrupted-forget")) {
 		config_set_bool("subsonic", "tailscale", true);
 		tailscale_init();
@@ -114,7 +121,8 @@ int main(int argc, char **argv) {
 
 	tailscale_init();
 	assert(tailscale_set_enabled(true));
-	wait_for(TAILSCALE_SIGN_IN, false);
+	tailscale_status_t fresh = wait_for(TAILSCALE_SIGN_IN, false);
+	assert(!fresh.has_identity && !fresh.dns_name[0]);
 	pid_t first = daemon_pid();
 	close(listener);
 	listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -130,10 +138,13 @@ int main(int argc, char **argv) {
 	tailscale_sign_in();
 	tailscale_status_t sign_in = wait_for(TAILSCALE_SIGN_IN, true);
 	assert(strcmp(sign_in.auth_url, "https://login.tailscale.com/a/fixture-only") == 0);
+	assert(!sign_in.has_identity);
 	struct stat attempts;
 	assert(stat(FIXTURE_STATE "/login-attempts", &attempts) == 0 && attempts.st_size == 2);
 	touch(FIXTURE_STATE "/approved");
-	wait_for(TAILSCALE_CONNECTED, false);
+	tailscale_status_t connected = wait_for(TAILSCALE_CONNECTED, false);
+	assert(connected.has_identity && !strcmp(connected.dns_name, "r1.fixture.ts.net"));
+	assert(!strcmp(connected.ipv4, "100.64.0.10") && !strcmp(connected.ipv6, "fd7a:115c:a1e0::10"));
 
 	struct stat polls;
 	assert(stat(FIXTURE_STATE "/status-polls", &polls) == 0);

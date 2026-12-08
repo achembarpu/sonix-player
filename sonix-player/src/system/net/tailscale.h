@@ -11,6 +11,7 @@ typedef enum {
 	TAILSCALE_WAIT_WIFI,
 	TAILSCALE_STARTING,
 	TAILSCALE_SIGN_IN,
+	TAILSCALE_SIGNING_IN,
 	TAILSCALE_SIGN_IN_FAILED,
 	TAILSCALE_APPROVAL,
 	TAILSCALE_CONNECTED,
@@ -21,6 +22,9 @@ typedef enum {
 
 typedef struct {
 	tailscale_state_t state;
+	bool has_identity;
+	char dns_name[254];
+	char ipv4[16], ipv6[46];
 	char auth_url[512];
 } tailscale_status_t;
 

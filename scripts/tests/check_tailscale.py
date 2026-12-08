@@ -2,6 +2,7 @@
 """Exercise the Linux Sonix daemon supervisor without a real tailnet."""
 
 from pathlib import Path
+import base64
 import os
 import subprocess
 import tempfile
@@ -51,6 +52,10 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps({
             "BackendState": "Running" if authorized else "Starting" if login_pending or starting else "NeedsLogin",
             "AuthURL": "https://login.tailscale.com/a/fixture-only" if login_pending and not authorized else "",
+            "HasIdentity": authorized,
+            "DNSName": "r1.fixture.ts.net." if authorized else "",
+            "IPv4": "100.64.0.10" if authorized else "",
+            "IPv6": "fd7a:115c:a1e0::10" if authorized else "",
         }).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -110,6 +115,14 @@ def main():
              "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-o", exe],
             cwd=REPO / "sonix-player", check=True,
         )
+        state.mkdir(mode=0o700)
+        store = state / "tailscaled.state"
+        keys = base64.b64encode(b'{"beef":{"ID":"beef"}}').decode()
+        store.write_text('{"_profiles":"' + keys + '"}')
+        store.chmod(0o600)
+        subprocess.run([exe, "disabled-saved", work / "settings-disabled.ini"], check=True, timeout=5)
+        store.unlink()
+        state.rmdir()
         for mode in ("lifecycle", "interrupted-forget", "rollback"):
             if mode != "rollback":
                 (state / "tka-profiles" / "fixture").mkdir(parents=True, mode=0o700)

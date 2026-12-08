@@ -1,22 +1,37 @@
 #include "tailscalepage.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "src/gui/shell/confirm.h"
+#include "src/gui/shell/icons.h"
 #include "src/gui/shell/pagetimer.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/spinner.h"
 #include "src/gui/shell/switcher.h"
 #include "src/system/core/lang.h"
 #include "src/system/net/tailscale.h"
 
 lv_obj_t *tailscale_screen;
-static lv_obj_t *tailscale_label, *tailscale_switch, *tailscale_qr, *tailscale_login;
+static lv_obj_t *tailscale_label, *tailscale_switch, *tailscale_qr, *qr_panel, *tailscale_login;
+static lv_obj_t *tailscale_forget_row, *node_name, *node_ipv4, *node_ipv6, *pending_spinner;
 static char displayed_url[sizeof(((tailscale_status_t *)0)->auth_url)];
 
 static void clear_login_data(void *data, size_t size) {
 	volatile unsigned char *p = data;
 	while (size--) {
 		*p++ = 0;
+	}
+}
+
+static void set_line(lv_obj_t *obj, const char *label, const char *value) {
+	lv_obj_set_hidden(obj, !*value);
+	if (*value) {
+		char text[330];
+		snprintf(text, sizeof(text), "%s\n%s", label, value);
+		if (strcmp(lv_label_get_text(obj), text)) {
+			lv_label_set_text(obj, text);
+		}
 	}
 }
 
@@ -27,6 +42,7 @@ static void tailscale_tick(lv_timer_t *timer) {
 		[TAILSCALE_WAIT_WIFI] = "tailscale_wait_wifi",
 		[TAILSCALE_STARTING] = "tailscale_starting",
 		[TAILSCALE_SIGN_IN] = "tailscale_sign_in_needed",
+		[TAILSCALE_SIGNING_IN] = "tailscale_signing_in",
 		[TAILSCALE_SIGN_IN_FAILED] = "tailscale_sign_in_failed",
 		[TAILSCALE_APPROVAL] = "tailscale_wait_approval",
 		[TAILSCALE_CONNECTED] = "tailscale_connected",
@@ -52,8 +68,17 @@ static void tailscale_tick(lv_timer_t *timer) {
 			lv_qrcode_update(tailscale_qr, " ", 1);
 		}
 	}
-	lv_obj_set_hidden(tailscale_qr, !displayed_url[0]);
-	const char *label = tr(displayed_url[0] ? "tailscale_scan" : labels[current.state]);
+	bool have_qr = displayed_url[0] != 0;
+	bool signing_in = current.state == TAILSCALE_SIGNING_IN;
+	lv_obj_set_hidden(qr_panel, !have_qr);
+	lv_obj_set_hidden(tailscale_label, have_qr);
+	lv_obj_set_hidden(pending_spinner, !signing_in);
+	lv_obj_set_hidden(tailscale_forget_row, (!current.has_identity && current.state != TAILSCALE_FORGET_FAILED) ||
+					  can_sign_in || signing_in || have_qr || current.state == TAILSCALE_FORGETTING);
+	set_line(node_name, tr("tailscale_device_name"), current.dns_name);
+	set_line(node_ipv4, "IPv4", current.ipv4);
+	set_line(node_ipv6, "IPv6", current.ipv6);
+	const char *label = tr(labels[current.state]);
 	if (strcmp(lv_label_get_text(tailscale_label), label) != 0) {
 		lv_label_set_text(tailscale_label, label);
 	}
@@ -65,7 +90,7 @@ static void tailscale_page_unloaded(lv_event_t *event) {
 	tailscale_watch_status(false);
 	clear_login_data(displayed_url, sizeof(displayed_url));
 	lv_qrcode_update(tailscale_qr, " ", 1);
-	lv_obj_set_hidden(tailscale_qr, true);
+	lv_obj_set_hidden(qr_panel, true);
 }
 
 static void tailscale_toggle(lv_event_t *event) {
@@ -83,6 +108,7 @@ static void tailscale_toggle(lv_event_t *event) {
 static void tailscale_login_clicked(lv_event_t *event) {
 	(void)event;
 	tailscale_sign_in();
+	tailscale_tick(NULL);
 }
 
 static void tailscale_forget_confirmed(void *user) {
@@ -104,6 +130,13 @@ static void tailscale_page_opened(lv_event_t *event) {
 	tailscale_tick(NULL);
 }
 
+static lv_obj_t *detail_line(lv_obj_t *rows) {
+	lv_obj_t *line = settingsrow_heading(rows, "");
+	lv_obj_set_width(line, lv_pct(100));
+	lv_label_set_long_mode(line, LV_LABEL_LONG_WRAP);
+	return line;
+}
+
 static void tailscale_page_loaded(lv_event_t *event) {
 	gui_config_t *cfg = lv_event_get_user_data(event);
 	lv_obj_remove_event_cb(tailscale_screen, tailscale_page_loaded);
@@ -111,12 +144,28 @@ static void tailscale_page_loaded(lv_event_t *event) {
 	settingsrow_toggle(rows, "tailscale_use", &tailscale_switch, tailscale_toggle);
 	tailscale_label = settingsrow_heading(rows, "");
 	tailscale_login = settingsrow_action(rows, "sign_in", tailscale_login_clicked, NULL);
-	tailscale_qr = lv_qrcode_create(rows);
+	pending_spinner = spinner_create(rows, &icon_loader_big);
+	qr_panel = lv_obj_create(rows);
+	lv_obj_remove_style_all(qr_panel);
+	lv_obj_set_size(qr_panel, lv_pct(100), LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(qr_panel, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_flex_align(qr_panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_row(qr_panel, 10, 0);
+	lv_obj_remove_flag(qr_panel, LV_OBJ_FLAG_SCROLLABLE);
+	tailscale_qr = lv_qrcode_create(qr_panel);
 	lv_qrcode_set_size(tailscale_qr, 220);
 	lv_qrcode_set_dark_color(tailscale_qr, lv_color_black());
 	lv_qrcode_set_light_color(tailscale_qr, lv_color_white());
-	settingsrow_action(rows, "tailscale_forget", tailscale_forget_clicked, NULL);
-	pagetimer_bind(lv_timer_create(tailscale_tick, 500, NULL), tailscale_screen, NULL);
+	lv_obj_t *scan = lv_label_create(qr_panel);
+	lv_label_set_text(scan, tr("tailscale_scan"));
+	lv_obj_set_width(scan, lv_pct(100));
+	lv_label_set_long_mode(scan, LV_LABEL_LONG_WRAP);
+	lv_obj_set_style_text_align(scan, LV_TEXT_ALIGN_CENTER, 0);
+	node_name = detail_line(rows);
+	node_ipv4 = detail_line(rows);
+	node_ipv6 = detail_line(rows);
+	tailscale_forget_row = settingsrow_action(rows, "tailscale_forget", tailscale_forget_clicked, NULL);
+	pagetimer_bind(lv_timer_create(tailscale_tick, 200, NULL), tailscale_screen, NULL);
 	lv_obj_add_event_cb(tailscale_screen, tailscale_page_unloaded, LV_EVENT_SCREEN_UNLOADED, NULL);
 	lv_obj_add_event_cb(tailscale_screen, tailscale_page_opened, LV_EVENT_SCREEN_LOADED, NULL);
 	tailscale_page_opened(NULL);
