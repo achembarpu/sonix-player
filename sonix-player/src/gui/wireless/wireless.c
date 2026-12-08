@@ -17,17 +17,22 @@ lv_obj_t *wireless_screen;
 
 void wireless_init(gui_config_t *cfg) {
 	tailscalepage_init(cfg);
-	const grid_entry_t entries[] = {
+	grid_entry_t entries[] = {
 		{"wi_fi", &icon_menu_wifi_settings, &wifisettings_screen, NULL},
 		{"bluetooth", &icon_menu_bluetooth, &btsettings_screen, NULL},
+		{"Tailscale", &icon_menu_tailscale, &tailscale_screen, NULL},
 		{"airplay", &icon_menu_airplay, &airplay_screen, NULL},
 		{"transfer", &icon_menu_wifi_transfer, &wifitransfer_screen, NULL},
 		{"sonixlink", &icon_menu_sonixlink, &sonixlink_screen, NULL},
 		{"dlna", &icon_menu_dlna, &dlna_screen, NULL},
-		{"Tailscale", &icon_menu_tailscale, &tailscale_screen, NULL},
 	};
 
-	int count = sizeof(entries) / sizeof(*entries) - (tailscale_screen == NULL);
+	int count = 0;
+	for (size_t i = 0; i < sizeof(entries) / sizeof(*entries); i++) {
+		if (*entries[i].target) {
+			entries[count++] = entries[i];
+		}
+	}
 	lv_obj_t *grid = gridpage_build(wireless_screen, cfg, entries, count, 2, 3, true);
 	if (tailscale_screen) {
 		gridpage_set_scrolling(grid);
