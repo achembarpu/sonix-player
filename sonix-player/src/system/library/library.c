@@ -2590,6 +2590,13 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 // written down as.
 // ---------------------------------------------------------------------------
 
+// Filled by the builder and immutable once published. The queue and the UI
+// keep their own handles but can refer to the same ordered row IDs.
+typedef struct {
+	atomic_uint references;
+	int32_t ids[];
+} library_rows_t;
+
 struct library_index {
 	// What it was built from, kept so a queue made out of a handle can be
 	// written down as the question instead of the two hundred thousand rows of
@@ -2603,7 +2610,7 @@ struct library_index {
 	gen_domain_t domain;
 	unsigned generation;
 
-	int32_t *rows;
+	library_rows_t *rows;
 	int count;
 
 	int buckets[LIBRARY_INDEX_BUCKETS];
@@ -2946,6 +2953,22 @@ static const char *name_column(library_list_t kind) {
 	}
 }
 
+static bool index_reserve(library_index_t *ix, int capacity) {
+	if ((size_t)capacity > (SIZE_MAX - sizeof(library_rows_t)) / sizeof(int32_t)) {
+		return false;
+	}
+	bool first = ix->rows == NULL;
+	library_rows_t *rows = realloc(ix->rows, sizeof(*rows) + (size_t)capacity * sizeof(rows->ids[0]));
+	if (!rows) {
+		return false;
+	}
+	if (first) {
+		atomic_init(&rows->references, 1);
+	}
+	ix->rows = rows;
+	return true;
+}
+
 // Limit unused capacity to 32 KiB without making small searches allocate a
 // large result buffer. A broad search still stores one row ID per result.
 static bool search_grow(library_index_t *ix, int *capacity) {
@@ -2953,14 +2976,9 @@ static bool search_grow(library_index_t *ix, int *capacity) {
 	if (grow > 8192) {
 		grow = 8192;
 	}
-	if (*capacity > INT_MAX - grow || (size_t)(*capacity + grow) > SIZE_MAX / sizeof(*ix->rows)) {
+	if (*capacity > INT_MAX - grow || !index_reserve(ix, *capacity + grow)) {
 		return false;
 	}
-	int32_t *rows = realloc(ix->rows, (size_t)(*capacity + grow) * sizeof(*rows));
-	if (!rows) {
-		return false;
-	}
-	ix->rows = rows;
 	*capacity += grow;
 	return true;
 }
@@ -2983,7 +3001,7 @@ static int index_read_rows(library_index_t *ix, sqlite3 *reader, const char *sql
 				rc = SQLITE_NOMEM;
 				break;
 			}
-			ix->rows[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
+			ix->rows->ids[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
 			const char *second = (const char *)sqlite3_column_text(stmt, 1);
 			char letter = keyed ? library_index_letter_of_key(second) : library_index_letter(second ? second : "");
 			ix->buckets[library_index_slot(letter)]++;
@@ -3099,8 +3117,7 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 			sqlite3_finalize(stmt);
 		}
 		if (capacity > 0) {
-			ix->rows = malloc((size_t)capacity * sizeof(*ix->rows));
-			failed = !ix->rows;
+			failed = !index_reserve(ix, capacity);
 		}
 	}
 
@@ -3296,7 +3313,7 @@ int library_index_window(const library_index_t *ix, int offset, int count, libra
 	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
 		for (int i = 0; i < count; i++) {
 			sqlite3_reset(stmt);
-			sqlite3_bind_int64(stmt, 1, ix->rows[row_slot(ix, offset + i)]);
+			sqlite3_bind_int64(stmt, 1, ix->rows->ids[row_slot(ix, offset + i)]);
 			if (sqlite3_step(stmt) != SQLITE_ROW) {
 				// The row went while the window was being read. The window is
 				// positional, so it gets a blank rather than the next row
@@ -3331,14 +3348,8 @@ library_index_t *library_index_clone(const library_index_t *ix) {
 		return NULL;
 	}
 	*copy = *ix;
-	copy->rows = NULL;
-	if (ix->count > 0) {
-		copy->rows = malloc((size_t)ix->count * sizeof(*copy->rows));
-		if (!copy->rows) {
-			free(copy);
-			return NULL;
-		}
-		memcpy(copy->rows, ix->rows, (size_t)ix->count * sizeof(*copy->rows));
+	if (copy->rows) {
+		atomic_fetch_add_explicit(&copy->rows->references, 1, memory_order_relaxed);
 	}
 	return copy;
 }
@@ -3370,7 +3381,7 @@ static int position_of_row(const struct library_index *ix, int32_t rowid) {
 		return -1;
 	}
 	for (int i = 0; i < ix->count; i++) {
-		if (ix->rows[i] == rowid) {
+		if (ix->rows->ids[i] == rowid) {
 			return ix->desc ? ix->count - 1 - i : i;
 		}
 	}
@@ -3474,7 +3485,9 @@ void library_index_close(library_index_t *ix) {
 	if (!ix) {
 		return;
 	}
-	free(ix->rows);
+	if (ix->rows && atomic_fetch_sub_explicit(&ix->rows->references, 1, memory_order_acq_rel) == 1) {
+		free(ix->rows);
+	}
 	free(ix);
 }
 
