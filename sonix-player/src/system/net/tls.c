@@ -347,11 +347,13 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size, bool 
 		}
 	}
 
+	bool timeout = (code == SSL_ERROR_SYSCALL || code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE) &&
+		(errno == EAGAIN || errno == EWOULDBLOCK);
 	if (interrupted) {
-		*interrupted = code == SSL_ERROR_SYSCALL || code == SSL_ERROR_ZERO_RETURN;
+		*interrupted = timeout || code == SSL_ERROR_SYSCALL || code == SSL_ERROR_ZERO_RETURN;
 	}
 
-	if (code == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	if (timeout) {
 		snprintf(err, err_size, "%s", tr("tls_timeout"));
 		return;
 	}
