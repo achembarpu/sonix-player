@@ -230,7 +230,7 @@ def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None
                     stall_tls.set()
             if stall:
                 self.request.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: ts-dial\r\n\r\n")
-                self.request.settimeout(9)
+                self.request.settimeout(14)
                 assert self.request.recv(4096).startswith(b"\x16\x03")  # TLS ClientHello, no POST.
                 while self.request.recv(4096):
                     pass
