@@ -52,6 +52,7 @@ static unsigned revision;
 static unsigned wake_serial;
 static bool watching_status;
 static bool has_identity;
+static int64_t reconnect_until;
 static bool transfer_wanted;
 // Protected by transfer_rpc_lock. Set before sending an enable that could
 // succeed even if its response is lost.
@@ -59,9 +60,11 @@ static bool transfer_may_be_live;
 static pthread_mutex_t transfer_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static char transfer_url[320];
 
-// A connected daemon handles its own traffic. Only enrollment and the open
-// Settings page need a fresh report every second.
+// A connected daemon handles its own traffic. Poll more frequently during
+// enrollment or while the Settings page is open.
 #define TAILSCALE_IDLE_POLL_SECS 10
+#define TAILSCALE_RECONNECT_MS 15000
+#define TAILSCALE_RECONNECT_POLL_MS 200
 static tailscale_status_t status;
 
 static void init_condition(void) {
@@ -187,6 +190,27 @@ static bool tailnet_hostname(const char *host) {
 
 bool tailscale_routes_host(const char *host) { return tailnet_hostname(host) && tailscale_enabled(); }
 
+static bool wait_for_retry(int64_t remaining, bool (*watch)(int, void *), void *context) {
+	// Publish a temporary socket so existing request cancellation can wake a
+	// wait before the real tunnel exists.
+	int sockets[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
+		return false;
+	}
+	bool retry = false;
+	if (!watch || watch(sockets[0], context)) {
+		struct pollfd pending = {.fd = sockets[0], .events = POLLIN};
+		int delay = remaining < TAILSCALE_RECONNECT_POLL_MS ? (int)remaining : TAILSCALE_RECONNECT_POLL_MS;
+		retry = poll(&pending, 1, delay) == 0;
+		if (watch) {
+			watch(-1, context);
+		}
+	}
+	close(sockets[0]);
+	close(sockets[1]);
+	return retry;
+}
+
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
 	if (!tailnet_hostname(host)) {
 		*error = "tailscale_hostname";
@@ -195,6 +219,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 	pthread_mutex_lock(&lock);
 	bool allowed = enabled && !forget_pending && !stop_requested && !shutting_down;
 	unsigned started_at = revision;
+	int64_t retry_deadline = has_identity && reconnect_until > monotonic_ms() ? reconnect_until : 0;
 	pthread_mutex_unlock(&lock);
 	if (!allowed) {
 		*error = "tailscale_unavailable";
@@ -211,22 +236,39 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		*error = "tailscale_hostname";
 		return -1;
 	}
-	int code;
-	int fd = local_request(request, timeout, monotonic_ms() + (int64_t)timeout * 1000, &code, watch, context);
-	pthread_mutex_lock(&lock);
-	bool unchanged = revision == started_at && !shutting_down;
-	pthread_mutex_unlock(&lock);
-	if (fd >= 0 && code == 101 && unchanged) {
-		return fd;
-	}
-	if (fd >= 0) {
-		if (watch) {
-			watch(-1, context);
+	int code = 0;
+	for (;;) {
+		int64_t deadline = monotonic_ms() + (int64_t)timeout * 1000;
+		if (retry_deadline && retry_deadline < deadline) {
+			deadline = retry_deadline;
 		}
-		close(fd);
-	}
-	if (!unchanged) {
-		code = 0;
+		int fd = local_request(request, timeout, deadline, &code, watch, context);
+		pthread_mutex_lock(&lock);
+		bool unchanged = revision == started_at && !stop_requested && !shutting_down;
+		if (!retry_deadline && has_identity) {
+			retry_deadline = reconnect_until;
+		}
+		pthread_mutex_unlock(&lock);
+		if (fd >= 0 && code == 101 && unchanged) {
+			return fd;
+		}
+		if (fd >= 0) {
+			if (watch) {
+				watch(-1, context);
+			}
+			close(fd);
+		}
+		if (!unchanged) {
+			code = 0;
+			break;
+		}
+		int64_t remaining = retry_deadline - monotonic_ms();
+		// Only the LocalAPI request is retried. No origin TLS connection or
+		// authenticated request has been sent yet.
+		if ((code && code != 502 && code != 503) || remaining <= 0 ||
+			!wait_for_retry(remaining, watch, context)) {
+			break;
+		}
 	}
 	*error = code ? "tailscale_service_unreachable" : "tailscale_unavailable";
 	return -1;
@@ -594,12 +636,13 @@ static void *daemon_worker(void *unused) {
 		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
 
-		// A supplicant poll can briefly report SCANNING while the interface
-		// is still carrying audio. Use the same kernel check as LAN services.
-		bool wanted = run && !stopping && wifi_get_enabled() && wifi_interface_address(NULL, 0);
+		// Load the daemon and saved identity while Wi-Fi reassociates. A
+		// missing address with the radio still on need not restart it.
+		bool wanted = run && !stopping && wifi_get_enabled();
+		bool wifi_ready = wanted && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (stopping && run) {
-					next.state = TAILSCALE_SIGNING_IN;
+			next.state = TAILSCALE_STARTING;
 		}
 		if (pid > 0 && !wanted) {
 			stop_daemon(pid);
@@ -621,7 +664,7 @@ static void *daemon_worker(void *unused) {
 		}
 
 		if (wanted) {
-			next.state = TAILSCALE_STARTING;
+			next.state = wifi_ready ? TAILSCALE_STARTING : TAILSCALE_WAIT_WIFI;
 			if (pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
 				starting = 0;
@@ -631,7 +674,9 @@ static void *daemon_worker(void *unused) {
 			}
 			if (retry > 0) {
 				retry--;
-				next.state = TAILSCALE_FAILED;
+				next.state = wifi_ready ? TAILSCALE_FAILED : TAILSCALE_WAIT_WIFI;
+			} else if (!wifi_ready) {
+				starting = 0;
 			} else if (pid > 0 && read_status(&next)) {
 				starting = 0;
 				struct timespec now;
@@ -652,7 +697,7 @@ static void *daemon_worker(void *unused) {
 					if (login_failed) {
 						login_deadline = 0;
 					} else {
-						next.state = TAILSCALE_STARTING;
+						next.state = TAILSCALE_SIGNING_IN;
 					}
 				}
 				if (login_failed) {
@@ -864,7 +909,9 @@ static void wake_worker(void) {
 }
 
 void tailscale_network_changed(void) {
+	bool wifi_on = wifi_get_enabled();
 	pthread_mutex_lock(&lock);
+	reconnect_until = enabled && wifi_on ? monotonic_ms() + TAILSCALE_RECONNECT_MS : 0;
 	wake_worker();
 	pthread_mutex_unlock(&lock);
 }
