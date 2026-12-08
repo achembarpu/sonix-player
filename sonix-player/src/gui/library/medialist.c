@@ -5135,9 +5135,12 @@ void medialist_open(const char *title, library_list_t kind, library_filter_t fil
 void medialist_open_paths(const char *title, const char *const *paths, const char *const *names,
 						  const char *const *artists, int count, const char *playlist) {
 	panel_t *p = &panel_tracks;
+	reorder_stop(p);
 	selection_stop(p);
+	p->back_count = 0;
 	p->kind = LIBRARY_LIST_TRACKS;
 	p->filter = LIBRARY_FILTER_NONE;
+	p->filter_value[0] = '\0';
 	p->from_paths = true;
 	snprintf(p->playlist, sizeof(p->playlist), "%s", playlist ? playlist : "");
 
@@ -5153,6 +5156,7 @@ void medialist_open_paths(const char *title, const char *const *paths, const cha
 	// built it put it in -- so the buttons that reorder the list stay away.
 	// circle-play is not one of them: it orders the queue, not the list.
 	show_corner(p->play_btn, true);
+	show_corner(p->reorder_btn, false);
 	show_corner(p->sort_btn, false);
 	show_corner(p->album_btn, false);
 	show_corner(p->reverse_btn, false);

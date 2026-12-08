@@ -4,9 +4,12 @@
 #include "src/system/library/cue.h"
 #include "src/system/library/library.h"
 #include "src/system/library/metadata.h"
+#include "src/system/net/syncthingsetup.h"
 #include "src/system/playback/playlist.h"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
@@ -748,6 +751,207 @@ static bool has_playlist_extension(const char *file_name) {
 		return true;
 	}
 	return len >= 6 && strcasecmp(file_name + len - 5, ".m3u8") == 0;
+}
+
+#define SYNCED_PLAYLIST_DIR "_sonix_playlists"
+#define SYNCED_PLAYLIST_MAX_ENTRIES 5000
+
+bool playlists_synced_music_root(char *out, size_t size) {
+	return card_root[0] && (size_t)snprintf(out, size, "%s/" SYNCTHING_MUSIC_DIR, card_root) < size;
+}
+
+static int synced_directory(const char *root) {
+	int music = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+	if (music < 0) {
+		return -1;
+	}
+	int folder = openat(music, SYNCED_PLAYLIST_DIR, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+	close(music);
+	return folder;
+}
+
+static bool synced_file_name(const char *name) {
+	return name[0] != '.' && !strchr(name, '/') && has_playlist_extension(name);
+}
+
+int playlists_synced_for_each(playlists_name_cb_t cb, void *user) {
+	char root[512];
+	if (!cb || !playlists_synced_music_root(root, sizeof(root))) {
+		return 0;
+	}
+
+	int folder = synced_directory(root);
+	if (folder < 0) {
+		return 0;
+	}
+	DIR *dir = fdopendir(folder);
+	if (!dir) {
+		close(folder);
+		return 0;
+	}
+
+	struct dirent *entry;
+	int count = 0;
+	while ((entry = readdir(dir)) != NULL) {
+		struct stat st;
+		if (!synced_file_name(entry->d_name) || fstatat(folder, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+			!S_ISREG(st.st_mode)) {
+			continue;
+		}
+		if (!cb(entry->d_name, user)) {
+			break;
+		}
+		count++;
+	}
+	closedir(dir);
+	return count;
+}
+
+static FILE *synced_playlist_open(const char *root, const char *filename) {
+	if (!synced_file_name(filename)) {
+		return NULL;
+	}
+	int folder = synced_directory(root);
+	if (folder < 0) {
+		return NULL;
+	}
+	int fd = openat(folder, filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+	close(folder);
+	if (fd < 0) {
+		return NULL;
+	}
+	struct stat st;
+	FILE *file = NULL;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+		file = fdopen(fd, "r");
+	}
+	if (!file) {
+		close(fd);
+	}
+	return file;
+}
+
+// The card mount itself can have an alias. Resolve that parent only; the
+// Syncthing folder must be a real child of it.
+static bool synced_canonical_root(const char *root, char *out, size_t size) {
+	char card[512];
+	size_t root_len = strlen(root);
+	const char suffix[] = "/" SYNCTHING_MUSIC_DIR;
+	if (root_len <= sizeof(suffix) - 1 || root_len >= sizeof(card) ||
+		strcmp(root + root_len - (sizeof(suffix) - 1), suffix) != 0) {
+		return false;
+	}
+	memcpy(card, root, root_len - (sizeof(suffix) - 1));
+	card[root_len - (sizeof(suffix) - 1)] = '\0';
+	char *canonical = realpath(card, NULL);
+	if (!canonical) {
+		return false;
+	}
+	bool fits = (size_t)snprintf(out, size, "%s%s", canonical, suffix) < size;
+	free(canonical);
+	return fits;
+}
+
+// The exporter writes paths relative to its sibling music folders. Comparing
+// the canonical path to that exact destination rejects symlink aliases and
+// extra traversal components, including ones that would stay on the card.
+static bool synced_track_path(const char *root, const char *canonical, const char *entry, char *out, size_t size) {
+	if (strncmp(entry, "../", 3) != 0 || !entry[3]) {
+		return false;
+	}
+	const char *relative = entry + 3;
+	if ((size_t)snprintf(out, size, "%s/%s", root, relative) >= size || !playlist_is_playable_file(out)) {
+		return false;
+	}
+	char *resolved = realpath(out, NULL);
+	if (!resolved) {
+		return false;
+	}
+	size_t root_len = strlen(canonical);
+	struct stat st;
+	bool valid = strncmp(resolved, canonical, root_len) == 0 && resolved[root_len] == '/' &&
+				 strcmp(resolved + root_len + 1, relative) == 0 && stat(resolved, &st) == 0 && S_ISREG(st.st_mode);
+	free(resolved);
+	return valid;
+}
+
+// Unlike the legacy importer, the managed reader must never try to play a
+// truncated path. Discard lines that do not fit or contain an embedded NUL.
+static bool synced_read_line(FILE *file, char *line, size_t size) {
+	int c;
+	size_t len = 0;
+	bool usable = true;
+	while ((c = getc_unlocked(file)) != EOF && c != '\n') {
+		if (c == 0 || len + 1 >= size) {
+			usable = false;
+		} else if (usable) {
+			line[len++] = (char)c;
+		}
+	}
+	line[usable ? len : 0] = '\0';
+	strip_eol(line);
+	return c != EOF || len > 0;
+}
+
+void playlists_synced_clear(playlists_synced_tracks_t *tracks) {
+	playlists_free_list(tracks->paths, tracks->count);
+	playlists_free_list(tracks->titles, tracks->count);
+	playlists_free_list(tracks->artists, tracks->count);
+	*tracks = (playlists_synced_tracks_t){0};
+}
+
+void playlists_synced_load(const char *root, const char *filename, playlists_synced_tracks_t *tracks) {
+	*tracks = (playlists_synced_tracks_t){0};
+	FILE *file = synced_playlist_open(root, filename);
+	if (!file) {
+		return;
+	}
+
+	char canonical[PATH_MAX];
+	if (!synced_canonical_root(root, canonical, sizeof(canonical))) {
+		fclose(file);
+		return;
+	}
+	tracks->paths = calloc(SYNCED_PLAYLIST_MAX_ENTRIES, sizeof(*tracks->paths));
+	tracks->titles = calloc(SYNCED_PLAYLIST_MAX_ENTRIES, sizeof(*tracks->titles));
+	tracks->artists = calloc(SYNCED_PLAYLIST_MAX_ENTRIES, sizeof(*tracks->artists));
+	if (!tracks->paths || !tracks->titles || !tracks->artists) {
+		playlists_synced_clear(tracks);
+		fclose(file);
+		return;
+	}
+
+	char line[1024], path[512], pending_title[512] = "";
+	uint32_t tags_started_ms = 0;
+	bool tags_budget_spent = false;
+	for (int seen = 0; seen < SYNCED_PLAYLIST_MAX_ENTRIES && synced_read_line(file, line, sizeof(line));) {
+		if (line[0] == '#' || !line[0]) {
+			if (strncmp(line, "#EXTINF:", 8) == 0) {
+				const char *comma = strchr(line + 8, ',');
+				copy_capped(pending_title, sizeof(pending_title), comma ? comma + 1 : "");
+			}
+			continue;
+		}
+		seen++;
+
+		if (synced_track_path(root, canonical, line, path, sizeof(path))) {
+			char title[512], artist[512];
+			name_entry(path, pending_title, title, sizeof(title), artist, sizeof(artist), &tags_started_ms, &tags_budget_spent);
+			char *owned_path = strdup(path);
+			char *owned_title = strdup(title);
+			if (!owned_path || !owned_title) {
+				free(owned_path);
+				free(owned_title);
+				break;
+			}
+			int slot = tracks->count++;
+			tracks->paths[slot] = owned_path;
+			tracks->titles[slot] = owned_title;
+			tracks->artists[slot] = artist[0] ? strdup(artist) : NULL;
+		}
+		pending_title[0] = '\0';
+	}
+	fclose(file);
 }
 
 // The playlist name a file name becomes: the stem, with what a card cannot
