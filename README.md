@@ -406,15 +406,14 @@ other local clients opt into the same userspace network. Missing tailnet
 names or routes fail inside that listener. The optional firmware runs
 without a TUN interface, exit node, or subnet router.
 
-In **Wireless → Wi-Fi Transfer**, enable **Share over Tailscale** and start
-Wi-Fi Transfer. The preference is remembered. The HTTPS page runs while
-Wi-Fi Transfer is open, the card is available, and Tailscale is connected.
-Open the R1's own HTTPS tailnet address shown on the page. Enable MagicDNS
-and HTTPS certificates in the tailnet, and grant the intended peers access
-to TCP 443 on the R1. Those peers can upload new files and download files
-from the card's `Sonix Transfer` folder. Standard LAN Wi-Fi Transfer has its
-own page and file controls. Enabling HTTPS can publish the node's full
-hostname in public certificate transparency logs.
+In **Wireless → Wi-Fi Transfer**, choose **Use Tailscale address** before
+starting the session. Sonix remembers the choice and opens one route per
+session. Open the R1's own HTTPS tailnet address shown on the page for the
+same Wi-Fi Transfer browser view and its microSD file controls. Turn
+**Wi-Fi Transfer** off before changing the route. Enable MagicDNS and HTTPS
+certificates in the tailnet and grant the intended peers access to TCP 443
+on the R1. Enabling HTTPS can publish the node's full hostname in public
+certificate transparency logs.
 
 Turn off the switch to stop the daemon and preserve its identity for the next
 connection. **Remove local Tailscale identity** stops the daemon and removes
@@ -434,6 +433,7 @@ on the device before relying on this connection.
 Use **Wireless → Syncthing** to receive a NAS library into **Syncthing Music**
 on the microSD card. Install the optional daemon and set the NAS address as
 described in the [R1 Syncthing setup](docs/syncthing-r1.md).
+
 ### Subsonic connection
 
 Open **Subsonic → Connection** and enter your server hostname or HTTPS base

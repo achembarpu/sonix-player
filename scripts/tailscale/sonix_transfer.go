@@ -25,6 +25,7 @@ import (
 
 const sonixTransferPort = 443
 const sonixTransferMount = "/mnt/sd_0"
+const sonixTransferPage = "/run/sonix-wifitransfer/index.html" // rendered by the player
 
 // The control plane still determines who can connect. Narrow even a broad
 // tailnet grant to the node's own addresses and the one temporary TCP port.
@@ -149,17 +150,13 @@ func (b *LocalBackend) SetSonixTransfer(on bool) (string, error) {
 	if !sonixTransferCardMounted() {
 		return "", errors.New("transfer needs a mounted microSD card")
 	}
-	path := sonixTransferMount + "/Sonix Transfer"
-	if err := os.Mkdir(path, 0755); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", errors.New("could not create the transfer inbox")
+	page, err := os.ReadFile(sonixTransferPage)
+	if err != nil || len(page) == 0 || len(page) > 256*1024 {
+		return "", errors.New("transfer page unavailable")
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() {
-		return "", errors.New("invalid transfer inbox")
-	}
-	share, err := sonixtransfer.Open(path, host)
+	share, err := sonixtransfer.Open(sonixTransferMount, host, page)
 	if err != nil {
-		return "", errors.New("could not open the transfer inbox")
+		return "", errors.New("could not open the transfer card")
 	}
 	listener := &sonixTransferListener{connections: make(chan net.Conn), closed: make(chan struct{})}
 	server := &http.Server{

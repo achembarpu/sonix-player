@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
@@ -19,7 +20,6 @@
 #include <unistd.h>
 
 #include "src/system/net/mdns.h"
-#include "src/system/device/system.h"
 #include "src/system/font/packed_font.h"
 #include "src/system/net/webcgi.h"
 #include "src/system/net/webpage.h"
@@ -47,6 +47,7 @@
 #define WEB_SRC "/usr/share/web"	   // read-only, as shipped
 #define WEB_PARENT "/usr/data/share"   // where the stock script puts its copy
 #define WEB_DIR WEB_PARENT "/web"
+#define TAILNET_WEB_DIR "/run/sonix-wifitransfer"
 
 // The two colour literals the template carries, and what a replacement must
 // look like. Kept next to each other because they are one contract with
@@ -66,8 +67,10 @@
 #define CGI_CARD_ROOT "/data/mnt/sd_0"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static bool g_enabled;
+static atomic_bool g_enabled;
 static bool g_card_bound;
+typedef enum { TRANSFER_OFF, TRANSFER_LAN, TRANSFER_TAILNET } transfer_backend_t;
+static transfer_backend_t backend;
 
 // ---------------------------------------------------------------------------
 // running things
@@ -741,20 +744,53 @@ static bool start_server(void) {
 	return up;
 }
 
-static void apply(bool on) {
-	pthread_mutex_lock(&lock);
-	if (on) {
-		bool running = start_server();
-		tailscale_transfer_set_active(running && storage_sd_ready() && wifitransfer_tailnet_preferred());
-	} else {
-		tailscale_transfer_release_card();
-		stop_server();
+static bool prepare_tailnet_page(void) {
+	struct stat dir;
+	if (mkdir(TAILNET_WEB_DIR, 0700) != 0 && errno != EEXIST) {
+		return false;
 	}
+	return lstat(TAILNET_WEB_DIR, &dir) == 0 && S_ISDIR(dir.st_mode) &&
+		   dir.st_uid == geteuid() && (dir.st_mode & 0777) == 0700 && install_page(TAILNET_WEB_DIR);
+}
+
+static void apply(void) {
+	pthread_mutex_lock(&lock);
+	transfer_backend_t wanted = !g_enabled ? TRANSFER_OFF :
+								wifitransfer_tailnet_preferred() ? TRANSFER_TAILNET : TRANSFER_LAN;
+	if (backend != wanted) {
+		if (!tailscale_transfer_release_card()) {
+			goto done;
+		}
+		if (backend == TRANSFER_LAN || (wanted == TRANSFER_TAILNET && process_running("thttpd"))) {
+			stop_server();
+		}
+		if (wanted == TRANSFER_TAILNET) {
+			// Give the stopped server time to exit before opening the new port.
+			for (int i = 0; i < 10 && process_running("thttpd"); i++) {
+				usleep(50000);
+			}
+			if (process_running("thttpd")) {
+				goto done;
+			}
+		}
+		if (wanted == TRANSFER_TAILNET && !prepare_tailnet_page()) {
+			backend = TRANSFER_OFF;
+			goto done;
+		}
+		backend = wanted;
+	}
+	if (g_enabled && backend == TRANSFER_LAN) {
+		start_server();
+	} else if (backend == TRANSFER_TAILNET) {
+		tailscale_transfer_set_active(g_enabled && storage_sd_ready());
+	}
+done:
 	pthread_mutex_unlock(&lock);
 }
 
 static void *apply_thread(void *arg) {
-	apply(arg != NULL);
+	(void)arg;
+	apply();
 	return NULL;
 }
 
@@ -762,26 +798,29 @@ static void *apply_thread(void *arg) {
 // public
 // ---------------------------------------------------------------------------
 
-bool wifitransfer_available(void) { return exists(THTTPD_BIN) && (exists(WEB_DIR) || exists(WEB_SRC)); }
+bool wifitransfer_available(void) {
+	return wifitransfer_tailnet_preferred() ? tailscale_available() :
+		   exists(THTTPD_BIN) && (exists(WEB_DIR) || exists(WEB_SRC));
+}
 
 // Bumped by every change of intent, so the cached answer below is thrown away
 // rather than outliving the toggle by up to a second.
 static uint32_t running_cache_generation;
 
 void wifitransfer_set_enabled(bool on) {
+	g_enabled = on;
 	if (!on) {
 		tailscale_transfer_set_active(false);
 	}
-	g_enabled = on;
 	running_cache_generation++;
 
-	if (!wifitransfer_available()) {
+	if (on && !wifitransfer_available()) {
 		return;
 	}
 
 	pthread_t thread;
-	if (pthread_create(&thread, NULL, apply_thread, on ? (void *)1 : NULL) != 0) {
-		apply(on); // no thread to be had: do it here rather than not at all
+	if (pthread_create(&thread, NULL, apply_thread, NULL) != 0) {
+		apply(); // no thread to be had: do it here rather than not at all
 		return;
 	}
 	pthread_detach(thread);
@@ -799,6 +838,14 @@ bool wifitransfer_get_enabled(void) { return g_enabled; }
 #define WT_RUNNING_CACHE_MS 1000
 
 bool wifitransfer_running(void) {
+	if (!g_enabled) {
+		return false;
+	}
+	if (wifitransfer_tailnet_preferred()) {
+		char url[320];
+		tailscale_transfer_url(url, sizeof(url));
+		return url[0] != '\0';
+	}
 	static bool cached;
 	static uint32_t cached_at;
 	static bool have;
@@ -824,6 +871,11 @@ void wifitransfer_url(char *out, int size) {
 	}
 	out[0] = '\0';
 
+	if (wifitransfer_tailnet_preferred()) {
+		tailscale_transfer_url(out, (size_t)size);
+		return;
+	}
+
 	if (!mdns_running()) {
 		return;
 	}
@@ -844,6 +896,9 @@ void wifitransfer_address(char *out, int size) {
 		return;
 	}
 	out[0] = '\0';
+	if (wifitransfer_tailnet_preferred()) {
+		return;
+	}
 
 	// The kernel's answer rather than the supplicant's, for the same reason the
 	// page's own link test uses it: a status poll that lands mid-scan comes back
@@ -860,18 +915,20 @@ void wifitransfer_address(char *out, int size) {
 bool wifitransfer_tailnet_preferred(void) { return config_get_bool("wireless", "transfer_on_tailnet", false); }
 
 bool wifitransfer_set_tailnet_preferred(bool prefer) {
+	if (g_enabled) {
+		return false;
+	}
 	bool before = wifitransfer_tailnet_preferred();
 	config_set_bool("wireless", "transfer_on_tailnet", prefer);
 	if (!config_save()) {
 		config_set_bool("wireless", "transfer_on_tailnet", before);
 		return false;
 	}
-	tailscale_transfer_set_active(prefer && storage_sd_ready() && wifitransfer_get_enabled() && wifitransfer_running());
 	return true;
 }
 
 void wifitransfer_watchdog(void) {
-	if (!g_enabled || !wifitransfer_available() || process_running("thttpd")) {
+	if (!g_enabled || !wifitransfer_available() || wifitransfer_running()) {
 		return;
 	}
 
