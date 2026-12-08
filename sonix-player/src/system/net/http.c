@@ -347,7 +347,12 @@ static bool conn_open_ex(conn_t *c, const url_t *u, int timeout_secs, bool tailn
 
 	if (tailnet) {
 		const char *error;
-		c->fd = tailscale_dial(u->host, u->port, timeout_secs, &error, watch, context);
+		// LocalAPI and the peer TLS handshake can each need more time on
+		// the R1 than a direct HTTPS connection. Tailscale still bounds
+		// the recovery window and uses the original hostname.
+		const int tunnel_timeout = 12;
+		int connect_timeout = timeout_secs < tunnel_timeout ? tunnel_timeout : timeout_secs;
+		c->fd = tailscale_dial(u->host, u->port, connect_timeout, &error, watch, context);
 		if (c->fd < 0) {
 			set_last_error("%s", tr(error));
 			return false;
