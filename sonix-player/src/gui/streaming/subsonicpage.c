@@ -574,7 +574,7 @@ static void build_connection(gui_config_t *cfg) {
 	lv_obj_align(connection_status, LV_ALIGN_LEFT_MID, 0, 0);
 	connection_spinner = spinner_create(feedback, &icon_loader_big);
 	lv_image_set_scale(connection_spinner, 128);
-	lv_obj_add_flag(connection_spinner, LV_OBJ_FLAG_FLOATING);
+	lv_obj_set_floating(connection_spinner, true);
 	lv_obj_align(connection_spinner, LV_ALIGN_LEFT_MID, -13, 0);
 	disconnect_row = settingsrow_action(form, "disconnect", disconnect, NULL);
 	lv_obj_set_height(disconnect_row, 64);
