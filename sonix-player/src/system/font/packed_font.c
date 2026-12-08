@@ -1,5 +1,6 @@
 #include "packed_font.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -9,11 +10,32 @@
 
 // Matches pack_fonts.py. The magic also lets the packer reject older players.
 static const char magic[] = "SONIXFONT1";
+static const char brotli_magic[] = "SONIXFONT2";
+
+typedef enum { FONT_PLAIN, FONT_ZLIB, FONT_BROTLI } font_format_t;
+
+// The decoder is only mapped on builds that pack Brotli assets. The other
+// images and existing Zopfli/DEFLATE assets keep their own decoding path.
+typedef int (*brotli_decode_t)(size_t, const uint8_t *, size_t *, uint8_t *);
+static brotli_decode_t brotli_decode;
+static pthread_once_t brotli_once = PTHREAD_ONCE_INIT;
+
+static void open_brotli(void) {
+	void *library = dlopen("libsonix-brotlidec.so", RTLD_NOW | RTLD_LOCAL);
+	if (library) {
+		brotli_decode = (brotli_decode_t)dlsym(library, "BrotliDecoderDecompress");
+		if (!brotli_decode) {
+			dlclose(library);
+		}
+	}
+}
+
 enum { PAGE_SIZE = 64 * 1024, CACHE_PAGES = 4, MAX_FONT_SIZE = 64 * 1024 * 1024 };
 
 typedef struct {
 	FT_StreamRec stream;
 	FILE *file;
+	font_format_t format;
 	uint32_t offsets[];
 } packed_font_t;
 
@@ -31,9 +53,30 @@ static font_page_t cache[CACHE_PAGES];
 static unsigned char compressed[PAGE_SIZE];
 static uint64_t cache_clock;
 
-static bool read_magic(FILE *file) {
+static font_format_t read_magic(FILE *file) {
 	char header[sizeof(magic)] = {0};
-	return fread(header, 1, sizeof(header) - 1, file) == sizeof(header) - 1 && strcmp(header, magic) == 0;
+	if (fread(header, 1, sizeof(header) - 1, file) == sizeof(header) - 1) {
+		if (strcmp(header, magic) == 0) {
+			return FONT_ZLIB;
+		}
+		if (strcmp(header, brotli_magic) == 0) {
+			return FONT_BROTLI;
+		}
+	}
+	return FONT_PLAIN;
+}
+
+static bool decode_page(font_format_t format, unsigned char *out, size_t length, const unsigned char *in, size_t stored) {
+	if (format == FONT_BROTLI) {
+		// The packer requests a 64 KiB window. Brotli's small-window header
+		// is one zero bit for 16, or 0001 plus a 3-bit code for windows 10–15.
+		if ((in[0] & 1) && ((in[0] & 15) != 1 || ((in[0] >> 4) & 7) < 2)) {
+			return false;
+		}
+		size_t decoded = length;
+		return brotli_decode(stored, in, &decoded, out) == 1 && decoded == length; // BROTLI_DECODER_RESULT_SUCCESS
+	}
+	return tinfl_decompress_mem_to_mem(out, length, in, stored, TINFL_FLAG_PARSE_ZLIB_HEADER) == length;
 }
 
 static bool read_u32(FILE *file, uint32_t *value) {
@@ -71,8 +114,7 @@ static const unsigned char *get_page(packed_font_t *font, uint32_t page) {
 	if (fseeko(font->file, start, SEEK_SET) != 0 || fread(buffer, 1, stored, font->file) != stored) {
 		return NULL;
 	}
-	if (stored != length && tinfl_decompress_mem_to_mem(oldest->data, length, buffer, stored,
-													 TINFL_FLAG_PARSE_ZLIB_HEADER) != length) {
+	if (stored != length && !decode_page(font->format, oldest->data, length, buffer, stored)) {
 		return NULL;
 	}
 	oldest->font = font;
@@ -127,7 +169,14 @@ static void font_close(FT_Stream stream) {
 }
 
 // Consumes the file, with its cursor immediately after the magic.
-static packed_font_t *font_open(FILE *file) {
+static packed_font_t *font_open(FILE *file, font_format_t format) {
+	if (format == FONT_BROTLI) {
+		pthread_once(&brotli_once, open_brotli);
+		if (!brotli_decode) {
+			fclose(file);
+			return NULL;
+		}
+	}
 	uint32_t size;
 	if (!read_u32(file, &size) || size == 0 || size > MAX_FONT_SIZE) {
 		fclose(file);
@@ -140,6 +189,7 @@ static packed_font_t *font_open(FILE *file) {
 		return NULL;
 	}
 	font->file = file;
+	font->format = format;
 	font->stream.size = size;
 	font->stream.descriptor.pointer = font;
 	font->stream.read = font_read;
@@ -169,11 +219,12 @@ FT_Error sonix_font_new_face(FT_Library library, const char *path, FT_Long index
 	if (!file) {
 		return FT_Err_Cannot_Open_Resource;
 	}
-	if (!read_magic(file)) {
+	font_format_t format = read_magic(file);
+	if (format == FONT_PLAIN) {
 		fclose(file);
 		return FT_New_Face(library, path, index, face);
 	}
-	packed_font_t *font = font_open(file);
+	packed_font_t *font = font_open(file, format);
 	if (!font) {
 		return FT_Err_Invalid_File_Format;
 	}
@@ -187,7 +238,7 @@ bool packed_font_available(const char *path) {
 	if (!file) {
 		return false;
 	}
-	bool available = read_magic(file);
+	bool available = read_magic(file) != FONT_PLAIN;
 	fclose(file);
 	return available;
 }
@@ -199,11 +250,12 @@ int packed_font_send_cgi(const char *path, const char *content_type) {
 	if (!file) {
 		return -1;
 	}
-	if (!read_magic(file)) {
+	font_format_t format = read_magic(file);
+	if (format == FONT_PLAIN) {
 		fclose(file);
 		return -1;
 	}
-	packed_font_t *font = font_open(file);
+	packed_font_t *font = font_open(file, format);
 	if (!font) {
 		return -1;
 	}
