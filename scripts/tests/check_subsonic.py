@@ -203,7 +203,7 @@ def serve(cert, key, port=0):
 
 
 @contextmanager
-def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None, reply=None):
+def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None, stall_tls=None, reply=None):
     gate = threading.Lock()
 
     class Tunnel(BaseRequestHandler):
@@ -223,6 +223,17 @@ def tailnet_bridge(path, hostname, backend_port, *, route=True, stall_first=None
             if stall:
                 self.request.settimeout(4)
                 assert self.request.recv(1) == b""
+                return
+            with gate:
+                stall = stall_tls is not None and not stall_tls.is_set()
+                if stall:
+                    stall_tls.set()
+            if stall:
+                self.request.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: ts-dial\r\n\r\n")
+                self.request.settimeout(9)
+                assert self.request.recv(4096).startswith(b"\x16\x03")  # TLS ClientHello, no POST.
+                while self.request.recv(4096):
+                    pass
                 return
             if reply:
                 try:
@@ -359,6 +370,16 @@ def main():
                 run("tailnet-drip", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port, stall_first=Path(f"{settings}.stalled")):
                 run("cancel-dial", url, ca=service_cert, tailnet=True)
+            state_dir = work / "state"
+            state_dir.mkdir(exist_ok=True)
+            saved_identity = state_dir / "tailscaled.state"
+            saved_identity.write_text('{"_profiles": "eyJ4Ijp7fX0="}')
+            saved_identity.chmod(0o600)
+            tls_stalled = threading.Event()
+            with tailnet_bridge(control, hostname, port, stall_tls=tls_stalled):
+                run("wake-tls", url, ca=service_cert, tailnet=True)
+            assert tls_stalled.is_set()
+            saved_identity.unlink()
             run("queue", url, ca=service_cert, tailnet=True)
             with tailnet_bridge(control, hostname, port):
                 run("browse", url, ca=service_cert, tailnet=True)

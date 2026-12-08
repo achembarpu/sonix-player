@@ -63,8 +63,7 @@ static char transfer_url[320];
 // A connected daemon handles its own traffic. Poll more frequently during
 // enrollment or while the Settings page is open.
 #define TAILSCALE_IDLE_POLL_SECS 10
-#define TAILSCALE_RECONNECT_MS 20000
-#define TAILSCALE_RECONNECT_LIMIT_MS 30000
+#define TAILSCALE_RECONNECT_MS 60000
 #define TAILSCALE_RECONNECT_POLL_MS 200
 static tailscale_status_t status;
 
@@ -212,6 +211,23 @@ static bool wait_for_retry(int64_t remaining, bool (*watch)(int, void *), void *
 	return retry;
 }
 
+int64_t tailscale_reconnect_deadline(void) {
+	pthread_mutex_lock(&lock);
+	int64_t deadline = enabled && has_identity && !stop_requested && !forget_pending && !shutting_down ?
+		reconnect_until : 0;
+	pthread_mutex_unlock(&lock);
+	return deadline;
+}
+
+bool tailscale_wait_reconnect(int64_t limit, bool (*watch)(int, void *), void *context) {
+	int64_t deadline = tailscale_reconnect_deadline();
+	if (deadline > limit) {
+		deadline = limit;
+	}
+	int64_t remaining = deadline - monotonic_ms();
+	return remaining > 0 && wait_for_retry(remaining, watch, context);
+}
+
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
 	if (!tailnet_hostname(host)) {
 		*error = "tailscale_hostname";
@@ -223,7 +239,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 	int64_t now = monotonic_ms();
 	int64_t retry_deadline = has_identity && reconnect_until > now ? reconnect_until : 0;
 	pthread_mutex_unlock(&lock);
-	int64_t retry_limit = now + TAILSCALE_RECONNECT_LIMIT_MS;
+	int64_t retry_limit = now + TAILSCALE_RECONNECT_MS;
 	if (!allowed) {
 		*error = "tailscale_unavailable";
 		return -1;
@@ -240,6 +256,15 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		return -1;
 	}
 	int code = 0;
+	// Cold radio wake precedes IP acquisition. Send the first LocalAPI
+	// request as soon as the kernel has an address instead of spending a
+	// tunnel timeout on an interface that is still coming up.
+	while (retry_deadline && !wifi_interface_address(NULL, 0)) {
+		if (!tailscale_wait_reconnect(retry_limit, watch, context)) {
+			*error = "tailscale_unavailable";
+			return -1;
+		}
+	}
 	for (;;) {
 		int64_t deadline = monotonic_ms() + (int64_t)timeout * 1000;
 		if (retry_deadline && retry_deadline < deadline) {

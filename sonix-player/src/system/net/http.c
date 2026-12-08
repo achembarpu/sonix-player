@@ -338,8 +338,8 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
-					  http_watch_fd_fn watch, void *context) {
+static bool conn_open_ex(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
+					  http_watch_fd_fn watch, void *context, bool *interrupted) {
 	*c = (conn_t){.fd = -1, .watch_fd = watch, .watch_context = context};
 	if (err && err_size) {
 		err[0] = 0;
@@ -369,7 +369,7 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet,
 		return true;
 	}
 
-	c->tls = tls_client(c->fd, u->host, err, err_size);
+	c->tls = tls_client_ex(c->fd, u->host, err, err_size, interrupted);
 	if (!c->tls) {
 		fprintf(stderr, "http: TLS to %s failed: %s\n", tailnet ? "tailnet peer" : u->host,
 				(err && err[0]) ? err : "?");
@@ -380,6 +380,11 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet,
 		return false;
 	}
 	return true;
+}
+
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
+					  http_watch_fd_fn watch, void *context) {
+	return conn_open_ex(c, u, timeout_secs, tailnet, err, err_size, watch, context, NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,8 +1201,23 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	url_t u;
 	conn_t conn;
 	char err[192];
-	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, tailscale_routes_host(u.host), err, sizeof(err), watch, context)) {
+	if (!url_parse(url, &u) || !u.secure) {
 		return false;
+	}
+	bool tailnet = tailscale_routes_host(u.host);
+	int64_t retry_limit = tailnet ? tailscale_reconnect_deadline() : 0;
+	for (;;) {
+		bool interrupted = false;
+		if (conn_open_ex(&conn, &u, timeout_secs, tailnet, err, sizeof(err), watch, context, &interrupted)) {
+			clear_last_error();
+			break;
+		}
+		// During wake a TCP upgrade can succeed while the origin TLS
+		// handshake still stalls. Retry only before sending credentials
+		// or a POST. Always verify the original hostname on every attempt.
+		if (!tailnet || !interrupted || !tailscale_wait_reconnect(retry_limit, watch, context)) {
+			return false;
+		}
 	}
 	const http_req_t req = {.method = "POST", .body = form};
 	if (!send_request(&conn, &u, &req)) {
