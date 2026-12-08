@@ -2,12 +2,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -15,8 +17,9 @@
 #include "src/system/net/tailscale.h"
 
 static atomic_bool network = true;
+static atomic_bool radio = true;
 
-bool wifi_get_enabled(void) { return true; }
+bool wifi_get_enabled(void) { return radio; }
 bool wifi_interface_address(char *out, size_t size) {
 	(void)out;
 	(void)size;
@@ -50,6 +53,34 @@ static void touch(const char *path) {
 	int fd = open(path, O_WRONLY | O_CREAT, 0600);
 	assert(fd >= 0);
 	assert(close(fd) == 0);
+}
+
+static void wait_for_file(const char *path) {
+	const struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; i < 250 && access(path, F_OK) != 0; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(access(path, F_OK) == 0);
+}
+
+static bool cancel_retry(int fd, void *context) {
+	if (fd >= 0) {
+		struct sockaddr_un peer = {0};
+		socklen_t size = sizeof(peer);
+		assert(getpeername(fd, (struct sockaddr *)&peer, &size) == 0);
+		if (!peer.sun_path[0]) {
+			// A retry wait publishes an anonymous socketpair endpoint.
+			*(bool *)context = true;
+			assert(shutdown(fd, SHUT_RDWR) == 0);
+		}
+	}
+	return true;
+}
+
+static void *dial_after_wake(void *result) {
+	const char *error;
+	*(int *)result = tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL);
+	return NULL;
 }
 
 static void assert_stopped(pid_t pid) {
@@ -188,15 +219,41 @@ int main(int argc, char **argv) {
 	network = false;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_WAIT_WIFI, false);
-	assert_stopped(first);
+	assert(daemon_pid() == first && kill(first, 0) == 0);
 	network = true;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_CONNECTED, false);
+	assert(daemon_pid() == first);
+
+	radio = network = false;
+	tailscale_network_changed();
+	wait_for(TAILSCALE_WAIT_WIFI, false);
+	assert_stopped(first);
+	assert(unlink(FIXTURE_STATE "/daemon.pid") == 0);
+	radio = true;
+	tailscale_network_changed();
+	wait_for_file(FIXTURE_STATE "/daemon.pid");
 	pid_t second = daemon_pid();
 	assert(second != first);
+	wait_for(TAILSCALE_WAIT_WIFI, false);
 
-	assert(tailscale_set_enabled(false));
+	pthread_t dial;
+	int tunnel;
+	assert(pthread_create(&dial, NULL, dial_after_wake, &tunnel) == 0);
+	wait_for_file(FIXTURE_STATE "/dial-failed");
+	touch(FIXTURE_STATE "/dial-ready");
+	network = true;
+	tailscale_network_changed();
+	assert(pthread_join(dial, NULL) == 0);
+	assert(tunnel >= 0 && close(tunnel) == 0);
+	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);
+	wait_for(TAILSCALE_CONNECTED, false);
+
+	bool cancelled = false;
 	const char *error;
+	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, cancel_retry, &cancelled) < 0);
+	assert(cancelled);
+	assert(tailscale_set_enabled(false));
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, NULL, NULL) < 0);
 	assert(strcmp(error, "tailscale_unavailable") == 0);
 

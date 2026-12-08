@@ -64,6 +64,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global login_pending
+        if self.path == "/localapi/v0/sonix-dial":
+            ready = (state / "dial-ready").exists()
+            if not ready:
+                (state / "dial-failed").touch()
+            self.send_response(101 if ready else 503)
+            if ready:
+                self.send_header("Upgrade", "ts-dial")
+            self.end_headers()
+            return
         if self.path == "/localapi/v0/sonix-transfer":
             on = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["On"]
             if on:
@@ -140,7 +149,7 @@ def main():
             result = subprocess.run([exe, mode, work / f"settings-{mode}.ini"], timeout=25)
             if result.returncode:
                 raise RuntimeError(f"Tailscale lifecycle check failed in {mode}")
-        print("PASS listener isolation, enrollment retry, rapid toggle and Wi-Fi restart, "
+        print("PASS listener isolation, enrollment retry, rapid toggle, Wi-Fi wake and cancellable tunnel retry, "
               "transfer rollback and card release, identity removal with a settings write failure, "
               "interrupted removal, shutdown and rollback")
 
