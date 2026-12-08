@@ -506,7 +506,8 @@ static void build_connection(gui_config_t *cfg) {
 	lv_label_set_text(remember_label, tr("subsonic_remember_signin"));
 	lv_obj_set_width(remember_label, width - 84);
 	lv_obj_add_style(remember_label, &theme_style_text, 0);
-	lv_obj_align(remember_label, LV_ALIGN_TOP_LEFT, cfg->padding, top + 191);
+	lv_obj_set_style_text_font(remember_label, &font_ui_22, 0);
+	lv_obj_align(remember_label, LV_ALIGN_TOP_LEFT, cfg->padding, top + 187);
 	remember_switch = settingsrow_switch(connection, remember_toggled);
 	lv_obj_align(remember_switch, LV_ALIGN_TOP_RIGHT, -cfg->padding, top + 182);
 	connection_status = lv_label_create(connection);
