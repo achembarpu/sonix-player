@@ -48,7 +48,7 @@ static void check_query(const char *query, int tracks, int albums, int artists) 
 int main(int argc, char **argv) {
 	assert(argc == 2 && sqlite3_open(argv[1], &db) == SQLITE_OK);
 	assert(sqlite3_create_collation(db, "listorder", SQLITE_UTF8, NULL, library_collate_listorder) == SQLITE_OK);
-	assert(sqlite3_create_function(db, "foldcase", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, foldcase_sql, NULL, NULL) == SQLITE_OK);
+	assert(sqlite3_create_function(db, "folded_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, folded_contains_sql, NULL, NULL) == SQLITE_OK);
 	assert(sqlite3_create_function(db, "sortkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sortkey_sql, NULL, NULL) == SQLITE_OK);
 	sortkeys_ready = true;
 	assert(exec("CREATE TABLE MEDIA_TABLE(name TEXT, sortkey TEXT);"
@@ -59,11 +59,16 @@ int main(int argc, char **argv) {
 				" ELSE printf('Studio %d', 160001 - i) END FROM n)"
 				" INSERT INTO MEDIA_TABLE SELECT name, sortkey(name) FROM titles;"
 				"INSERT INTO ALBUM_GROUP_TABLE VALUES('Björk', sortkey('Björk'));"
-				"INSERT INTO ARTIST_TABLE VALUES('Björk', sortkey('Björk'));"));
+				"INSERT INTO ARTIST_TABLE VALUES('Björk', sortkey('Björk'));"
+				"INSERT INTO ARTIST_TABLE VALUES('Кино', sortkey('Кино'));"
+				"INSERT INTO ARTIST_TABLE VALUES('音楽', sortkey('音楽'));"));
 	check_query("BJoRK", 16000, 1, 1);
 	check_query("%_", 16000, 0, 0);
 	check_query("Studio", 128000, 0, 0);
 	check_query("absent", 0, 0, 0);
+	check_query("кино", 0, 0, 1);
+	check_query("楽", 0, 0, 1);
+	check_query("_", 16000, 0, 0);
 
 	pthread_t worker;
 	assert(pthread_create(&worker, NULL, run_search, NULL) == 0);
