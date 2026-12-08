@@ -844,7 +844,13 @@ static size_t fold_text(const char *text, char *out, size_t out_size) {
 	int pos = 0;
 	size_t at = 0;
 
-	for (;;) {
+	while (pos < length && at + 1 < out_size) {
+		unsigned char byte = (unsigned char)text[pos];
+		if (byte < 0x80) {
+			out[at++] = byte >= 'A' && byte <= 'Z' ? (char)(byte + ('a' - 'A')) : (char)byte;
+			pos++;
+			continue;
+		}
 		uint32_t code = utf8_next(text, length, &pos);
 		if (code == 0) {
 			break;
@@ -862,22 +868,15 @@ static size_t fold_text(const char *text, char *out, size_t out_size) {
 	return at;
 }
 
-// foldcase(x) inside SQL, which is what makes the search case-insensitive.
-//
-// SQLite's LIKE folds case for ASCII and for ASCII only, so on its own "кино"
-// does not match "Кино" and "BJORK" does not match "Björk". The COLLATE
-// NOCASE on the columns does not help: LIKE ignores collations. So both sides
-// are folded instead, the row here and the query in library_search(), and LIKE
-// is left comparing two strings that have already had the question of case
-// taken out of them.
-//
-// It costs a call per row on a scan that was already reading every row: the
-// pattern starts with a wildcard, so no index could serve it either way.
-static void foldcase_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-	const char *text = argc > 0 ? (const char *)sqlite3_value_text(argv[0]) : NULL;
+// A search term is literal. Fold a title once and return the match directly
+// instead of handing SQLite a copy of the folded title for LIKE to scan.
+static void folded_contains_sql(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+	(void)argc;
+	const char *needle = (const char *)sqlite3_value_text(argv[1]);
+	const char *title = (const char *)sqlite3_value_text(argv[0]);
 	char folded[LIBRARY_SORT_KEY_MAX];
-	fold_text(text, folded, sizeof(folded));
-	sqlite3_result_text(ctx, folded, -1, SQLITE_TRANSIENT);
+	fold_text(title, folded, sizeof(folded));
+	sqlite3_result_int(ctx, needle && *needle && strstr(folded, needle) != NULL);
 }
 
 // Whose an album is, as a short key: what tells apart two records with the same
@@ -1388,7 +1387,7 @@ static bool db_open_file(const char *db_path) {
 	sqlite3_create_function(db, "sortkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sortkey_sql, NULL, NULL);
 
 	// And the folding on its own, which the search matches through.
-	sqlite3_create_function(db, "foldcase", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, foldcase_sql, NULL,
+	sqlite3_create_function(db, "folded_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, folded_contains_sql, NULL,
 							NULL);
 
 	// And whose an album is, for telling apart two records with one name.
@@ -2590,6 +2589,13 @@ int library_for_each_ordered(library_list_t kind, library_filter_t filter, const
 // written down as.
 // ---------------------------------------------------------------------------
 
+// Filled by the builder and immutable once published. The queue and the UI
+// keep their own handles but can refer to the same ordered row IDs.
+typedef struct {
+	atomic_uint references;
+	int32_t ids[];
+} library_rows_t;
+
 struct library_index {
 	// What it was built from, kept so a queue made out of a handle can be
 	// written down as the question instead of the two hundred thousand rows of
@@ -2603,7 +2609,7 @@ struct library_index {
 	gen_domain_t domain;
 	unsigned generation;
 
-	int32_t *rows;
+	library_rows_t *rows;
 	int count;
 
 	int buckets[LIBRARY_INDEX_BUCKETS];
@@ -2665,34 +2671,11 @@ static bool playlist_table(const char *name, char *out, size_t out_size) {
 
 // The ordered query behind a list, as SQL. `select` is what to ask for, so the
 // same builder serves both the row-id pass and the streaming reader.
-// The LIKE pattern a query becomes: folded the way foldcase() folds the rows,
-// wrapped in wildcards, and with LIKE's own two wildcards escaped -- a query is
-// a piece of a name, so a user typing "_" means an underscore and not "any
-// character". False for a query that folds to nothing.
-static bool search_pattern(const char *query, char *out, size_t size) {
-	char folded[256];
-	if (!query || size < 3 || fold_text(query, folded, sizeof(folded)) == 0) {
-		return false;
-	}
-	size_t at = 0;
-	out[at++] = '%';
-	for (size_t i = 0; folded[i] && at + 3 < size; i++) {
-		if (folded[i] == '%' || folded[i] == '_' || folded[i] == '\\') {
-			out[at++] = '\\';
-		}
-		out[at++] = folded[i];
-	}
-	out[at++] = '%';
-	out[at] = '\0';
-	return true;
-}
-
 static void list_sql(char *sql, size_t size, const char *select, library_list_t kind, library_filter_t filter,
 					 const char *value, library_order_t order) {
 	const char *col = filter_column(filter);
 
-	// A search: the names that contain the query, in list order, with the
-	// pattern bound as ?1. Tracks, albums and artists only.
+	// A search: the names that contain the folded query, bound as ?1. Tracks, albums and artists only.
 	if (filter == LIBRARY_FILTER_SEARCH) {
 		static const struct {
 			library_list_t kind;
@@ -2713,12 +2696,12 @@ static void list_sql(char *sql, size_t size, const char *select, library_list_t 
 				// index first visits the table out of order for every row.
 				// Scan the table in order and sort just the matches.
 				snprintf(sql, size,
-						 "SELECT %s FROM %s NOT INDEXED WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\'"
+						 "SELECT %s FROM %s NOT INDEXED WHERE %s <> '' AND folded_contains(%s, ?1)"
 						 " ORDER BY sortkey, rowid",
 						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].column);
 			} else {
 				snprintf(sql, size,
-						 "SELECT %s FROM %s WHERE %s <> '' AND foldcase(%s) LIKE ?1 ESCAPE '\\'"
+						 "SELECT %s FROM %s WHERE %s <> '' AND folded_contains(%s, ?1)"
 						 " ORDER BY %s COLLATE listorder",
 						 select, SEARCHED[i].table, SEARCHED[i].column, SEARCHED[i].column, SEARCHED[i].column);
 			}
@@ -2946,6 +2929,22 @@ static const char *name_column(library_list_t kind) {
 	}
 }
 
+static bool index_reserve(library_index_t *ix, int capacity) {
+	if ((size_t)capacity > (SIZE_MAX - sizeof(library_rows_t)) / sizeof(int32_t)) {
+		return false;
+	}
+	bool first = ix->rows == NULL;
+	library_rows_t *rows = realloc(ix->rows, sizeof(*rows) + (size_t)capacity * sizeof(rows->ids[0]));
+	if (!rows) {
+		return false;
+	}
+	if (first) {
+		atomic_init(&rows->references, 1);
+	}
+	ix->rows = rows;
+	return true;
+}
+
 // Limit unused capacity to 32 KiB without making small searches allocate a
 // large result buffer. A broad search still stores one row ID per result.
 static bool search_grow(library_index_t *ix, int *capacity) {
@@ -2953,14 +2952,9 @@ static bool search_grow(library_index_t *ix, int *capacity) {
 	if (grow > 8192) {
 		grow = 8192;
 	}
-	if (*capacity > INT_MAX - grow || (size_t)(*capacity + grow) > SIZE_MAX / sizeof(*ix->rows)) {
+	if (*capacity > INT_MAX - grow || !index_reserve(ix, *capacity + grow)) {
 		return false;
 	}
-	int32_t *rows = realloc(ix->rows, (size_t)(*capacity + grow) * sizeof(*rows));
-	if (!rows) {
-		return false;
-	}
-	ix->rows = rows;
 	*capacity += grow;
 	return true;
 }
@@ -2983,7 +2977,7 @@ static int index_read_rows(library_index_t *ix, sqlite3 *reader, const char *sql
 				rc = SQLITE_NOMEM;
 				break;
 			}
-			ix->rows[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
+			ix->rows->ids[ix->count++] = (int32_t)sqlite3_column_int64(stmt, 0);
 			const char *second = (const char *)sqlite3_column_text(stmt, 1);
 			char letter = keyed ? library_index_letter_of_key(second) : library_index_letter(second ? second : "");
 			ix->buckets[library_index_slot(letter)]++;
@@ -3013,11 +3007,11 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 				  (kind == LIBRARY_LIST_ALBUMS &&
 				   (filter == LIBRARY_FILTER_ARTIST || filter == LIBRARY_FILTER_ALBUM_ARTIST ||
 					filter == LIBRARY_FILTER_GENRE || filter == LIBRARY_FILTER_YEAR)));
-	// A search binds the pattern the value becomes, not the value.
+	// Searches bind the folded query.
 	bool search = filter == LIBRARY_FILTER_SEARCH;
-	char pattern[2 * 256 + 3];
+	char pattern[256];
 	if (search) {
-		if (!search_pattern(value, pattern, sizeof(pattern))) {
+		if (!fold_text(value, pattern, sizeof(pattern))) {
 			free(ix);
 			return NULL;
 		}
@@ -3099,8 +3093,7 @@ library_index_t *library_index_open(library_list_t kind, library_filter_t filter
 			sqlite3_finalize(stmt);
 		}
 		if (capacity > 0) {
-			ix->rows = malloc((size_t)capacity * sizeof(*ix->rows));
-			failed = !ix->rows;
+			failed = !index_reserve(ix, capacity);
 		}
 	}
 
@@ -3163,8 +3156,8 @@ static int search_progress(void *opaque) {
 
 library_search_result_t library_search_indexes(const char *query, const library_list_t *kinds, library_index_t **results,
 									   size_t count, library_search_cancel_t cancel, void *context) {
-	char pattern[2 * 256 + 3];
-	if (!search_pattern(query, pattern, sizeof(pattern))) {
+	char pattern[256];
+	if (!fold_text(query, pattern, sizeof(pattern))) {
 		return LIBRARY_SEARCH_OK;
 	}
 	if (!count || count > 3) {
@@ -3216,8 +3209,8 @@ library_search_result_t library_search_indexes(const char *query, const library_
 		sqlite3_progress_handler(reader, 1024, search_progress, &progress);
 		rc = sqlite3_create_collation(reader, "listorder", SQLITE_UTF8, NULL, library_collate_listorder);
 		if (rc == SQLITE_OK) {
-			rc = sqlite3_create_function(reader, "foldcase", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
-									 foldcase_sql, NULL, NULL);
+			rc = sqlite3_create_function(reader, "folded_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL,
+									 folded_contains_sql, NULL, NULL);
 		}
 		if (rc == SQLITE_OK) {
 			rc = sqlite3_exec(reader, "PRAGMA cache_size=-2048", NULL, NULL, NULL);
@@ -3296,7 +3289,7 @@ int library_index_window(const library_index_t *ix, int offset, int count, libra
 	if (db && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
 		for (int i = 0; i < count; i++) {
 			sqlite3_reset(stmt);
-			sqlite3_bind_int64(stmt, 1, ix->rows[row_slot(ix, offset + i)]);
+			sqlite3_bind_int64(stmt, 1, ix->rows->ids[row_slot(ix, offset + i)]);
 			if (sqlite3_step(stmt) != SQLITE_ROW) {
 				// The row went while the window was being read. The window is
 				// positional, so it gets a blank rather than the next row
@@ -3331,14 +3324,8 @@ library_index_t *library_index_clone(const library_index_t *ix) {
 		return NULL;
 	}
 	*copy = *ix;
-	copy->rows = NULL;
-	if (ix->count > 0) {
-		copy->rows = malloc((size_t)ix->count * sizeof(*copy->rows));
-		if (!copy->rows) {
-			free(copy);
-			return NULL;
-		}
-		memcpy(copy->rows, ix->rows, (size_t)ix->count * sizeof(*copy->rows));
+	if (copy->rows) {
+		atomic_fetch_add_explicit(&copy->rows->references, 1, memory_order_relaxed);
 	}
 	return copy;
 }
@@ -3370,7 +3357,7 @@ static int position_of_row(const struct library_index *ix, int32_t rowid) {
 		return -1;
 	}
 	for (int i = 0; i < ix->count; i++) {
-		if (ix->rows[i] == rowid) {
+		if (ix->rows->ids[i] == rowid) {
 			return ix->desc ? ix->count - 1 - i : i;
 		}
 	}
@@ -3474,7 +3461,9 @@ void library_index_close(library_index_t *ix) {
 	if (!ix) {
 		return;
 	}
-	free(ix->rows);
+	if (ix->rows && atomic_fetch_sub_explicit(&ix->rows->references, 1, memory_order_acq_rel) == 1) {
+		free(ix->rows);
+	}
 	free(ix);
 }
 
@@ -8197,8 +8186,8 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 		return 0;
 	}
 
-	char like[2 * 256 + 3];
-	if (!search_pattern(query, like, sizeof(like))) {
+	char term[256];
+	if (!fold_text(query, term, sizeof(term))) {
 		return 0;
 	}
 
@@ -8208,10 +8197,10 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 	if (db) {
 		sqlite3_stmt *stmt = NULL;
 		if (sqlite3_prepare_v2(db,
-							   "SELECT name, path FROM MEDIA_TABLE WHERE foldcase(name) LIKE ? ESCAPE '\\'"
+							   "SELECT name, path FROM MEDIA_TABLE WHERE folded_contains(name, ?)"
 							   " ORDER BY name LIMIT ?",
 							   -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_text(stmt, 1, like, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_text(stmt, 1, term, -1, SQLITE_TRANSIENT);
 			sqlite3_bind_int(stmt, 2, per_category);
 			while (sqlite3_step(stmt) == SQLITE_ROW) {
 				const char *name = (const char *)sqlite3_column_text(stmt, 0);
@@ -8225,10 +8214,9 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 		// can load its artwork the same way the album list does.
 		if (sqlite3_prepare_v2(db,
 							   "SELECT " ALBUM_GROUP_VALUE ", " ALBUM_GROUP_FIRST("m.path")
-							   " FROM ALBUM_GROUP_TABLE g WHERE foldcase(album) LIKE ?"
-							   " ESCAPE '\\' ORDER BY album LIMIT ?",
+							   " FROM ALBUM_GROUP_TABLE g WHERE folded_contains(album, ?) ORDER BY album LIMIT ?",
 							   -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_text(stmt, 1, like, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_text(stmt, 1, term, -1, SQLITE_TRANSIENT);
 			sqlite3_bind_int(stmt, 2, per_category);
 			while (sqlite3_step(stmt) == SQLITE_ROW) {
 				const char *name = (const char *)sqlite3_column_text(stmt, 0);
@@ -8241,10 +8229,10 @@ int library_search(const char *query, int per_category, library_search_cb_t cb, 
 			sqlite3_finalize(stmt);
 		}
 		if (sqlite3_prepare_v2(db,
-							   "SELECT artist FROM ARTIST_TABLE WHERE foldcase(artist) LIKE ? ESCAPE '\\'"
+							   "SELECT artist FROM ARTIST_TABLE WHERE folded_contains(artist, ?)"
 							   " ORDER BY artist LIMIT ?",
 							   -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_text(stmt, 1, like, -1, SQLITE_TRANSIENT);
+			sqlite3_bind_text(stmt, 1, term, -1, SQLITE_TRANSIENT);
 			sqlite3_bind_int(stmt, 2, per_category);
 			while (sqlite3_step(stmt) == SQLITE_ROW) {
 				const char *name = (const char *)sqlite3_column_text(stmt, 0);
