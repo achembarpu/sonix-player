@@ -435,7 +435,6 @@ static void authenticate(lv_event_t *event) {
 		lv_label_set_text(connection_status, tr("subsonic_credentials"));
 		return;
 	}
-	lv_textarea_set_text(fields[2], "");
 	request->generation = ++connection_generation;
 	connecting = submit(request);
 	keyboard_set_visible(keyboard, !connecting);

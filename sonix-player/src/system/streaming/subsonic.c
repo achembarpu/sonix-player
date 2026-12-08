@@ -28,17 +28,26 @@ void subsonic_clear(void *data, size_t size) {
 
 bool subsonic_profile_create(subsonic_profile_t *out, const char *server, const char *user, const char *password) {
 	memset(out, 0, sizeof(*out));
+	while (*server == ' ' || *server == '\t') {
+		server++;
+	}
 	size_t len = strlen(server);
-	if (len >= sizeof(out->server) || strncasecmp(server, "https://", 8) != 0 || !*user ||
+	while (len && (server[len - 1] == ' ' || server[len - 1] == '\t')) {
+		len--;
+	}
+	const size_t scheme_len = sizeof("https://") - 1;
+	const bool has_scheme = strncasecmp(server, "https://", scheme_len) == 0;
+	if (len <= (has_scheme ? scheme_len : 0) || len + (has_scheme ? 0 : scheme_len) >= sizeof(out->server) || !*user ||
 		strlen(user) >= sizeof(out->user) || isspace((unsigned char)*user) ||
 		isspace((unsigned char)user[strlen(user) - 1]) || strpbrk(user, "\r\n") || !*password ||
 		strlen(password) >= sizeof(out->password)) {
 		return false;
 	}
-	const char *host = server + 8;
+	const char *host = server + (has_scheme ? scheme_len : 0);
+	const char *end = server + len;
 	const char *p = host;
 	bool dns_name = false;
-	while (ascii_alnum(*p) || *p == '-' || *p == '.') {
+	while (p < end && (ascii_alnum(*p) || *p == '-' || *p == '.')) {
 		dns_name |= (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z');
 		p++;
 	}
@@ -46,30 +55,29 @@ bool subsonic_profile_create(subsonic_profile_t *out, const char *server, const 
 		return false;
 	}
 	const char *host_end = p;
-	if (*p == ':') {
+	if (p < end && *p == ':') {
 		unsigned port = 0;
 		const char *digits = ++p;
-		while (*p >= '0' && *p <= '9' && port <= 65535) {
+		while (p < end && *p >= '0' && *p <= '9' && port <= 65535) {
 			port = port * 10 + (unsigned)(*p++ - '0');
 		}
 		if (p == digits || port == 0 || port > 65535) {
 			return false;
 		}
 	}
-	if (*p && *p != '/') {
+	if (p < end && *p != '/') {
 		return false;
 	}
-	for (; *p; p++) {
+	for (; p < end; p++) {
 		if (!ascii_alnum(*p) && !strchr("/-._~", *p)) {
 			return false;
 		}
 	}
-	while (len > 8 && server[len - 1] == '/') {
-		len--;
+	while (end > host_end && end[-1] == '/') {
+		end--;
 	}
-	snprintf(out->server, sizeof(out->server), "%.*s", (int)len, server);
-	memcpy(out->server, "https://", 8);
-	for (size_t i = 8; i < (size_t)(host_end - server); i++) {
+	snprintf(out->server, sizeof(out->server), "https://%.*s", (int)(end - host), host);
+	for (size_t i = scheme_len; i < scheme_len + (size_t)(host_end - host); i++) {
 		out->server[i] = (char)tolower((unsigned char)out->server[i]);
 	}
 	snprintf(out->user, sizeof(out->user), "%s", user);

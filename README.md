@@ -434,6 +434,15 @@ on the device before relying on this connection.
 Use **Wireless → Syncthing** to receive a NAS library into **Syncthing Music**
 on the microSD card. Install the optional daemon and set the NAS address as
 described in the [R1 Syncthing setup](docs/syncthing-r1.md).
+### Subsonic connection
+
+Open **Subsonic → Connection** and enter your server hostname or HTTPS base
+URL, username, and password. Sonix supplies HTTPS for a bare hostname and
+adds the API path. Use the same URL and username across sessions so Sonix
+can send queued listens with their original playback times.
+
+Sonix remembers the address and username. The password stays in memory for
+the current session and must be entered again after restarting or disconnecting.
 
 ### Streaming keys
 
