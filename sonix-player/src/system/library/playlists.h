@@ -41,6 +41,21 @@ const char *playlists_dir(void);
 typedef bool (*playlists_name_cb_t)(const char *name, void *user);
 int playlists_for_each(playlists_name_cb_t cb, void *user);
 
+// Read-only playlist files maintained by the sync source. The directory
+// callback supplies each filename with its extension, and the loader resolves
+// the tracks against the managed music root captured when opening the list.
+typedef struct {
+	char **paths;
+	char **titles;
+	char **artists;
+	int count;
+} playlists_synced_tracks_t;
+
+bool playlists_synced_music_root(char *out, size_t size);
+int playlists_synced_for_each(playlists_name_cb_t cb, void *user);
+void playlists_synced_load(const char *root, const char *filename, playlists_synced_tracks_t *tracks);
+void playlists_synced_clear(playlists_synced_tracks_t *tracks);
+
 // True if a playlist by that name already exists.
 bool playlists_exists(const char *name);
 

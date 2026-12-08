@@ -1,6 +1,7 @@
 #include "playlistpage.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -330,6 +331,75 @@ static void row_clicked_cb(lv_event_t *e) {
 	}
 }
 
+typedef struct {
+	char root[512];
+	char filename[256];
+	unsigned generation;
+	playlists_synced_tracks_t tracks;
+} synced_open_t;
+
+static atomic_bool synced_loading;
+static unsigned synced_generation;
+
+static void synced_open_clear(synced_open_t *job) {
+	playlists_synced_clear(&job->tracks);
+	free(job);
+}
+
+static void synced_open_ready(void *arg) {
+	synced_open_t *job = arg;
+	synced_loading = false;
+	if (job->generation == synced_generation && lv_screen_active() == playlistpage_screen && !picking &&
+		!switcher_back_drag_active()) {
+		if (job->tracks.count > 0) {
+			*strrchr(job->filename, '.') = '\0';
+			medialist_open_paths(job->filename, (const char *const *)job->tracks.paths,
+								 (const char *const *)job->tracks.titles, (const char *const *)job->tracks.artists,
+								 job->tracks.count, NULL);
+		} else {
+			gui_notify_popup("playlist_empty_playlist");
+		}
+	}
+	synced_open_clear(job);
+}
+
+static void *synced_open_worker(void *arg) {
+	synced_open_t *job = arg;
+	thread_be_background("plsync");
+	playlists_synced_load(job->root, job->filename, &job->tracks);
+	if (!gui_post(synced_open_ready, job)) {
+		synced_open_clear(job);
+		synced_loading = false;
+	}
+	return NULL;
+}
+
+static void synced_row_clicked_cb(lv_event_t *e) {
+	if (picking || synced_loading || player_sheet_drag_active() || switcher_back_drag_active()) {
+		return;
+	}
+
+	const char *filename = lv_event_get_user_data(e);
+	synced_open_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return;
+	}
+	if (!playlists_synced_music_root(job->root, sizeof(job->root)) || strlen(filename) >= sizeof(job->filename)) {
+		free(job);
+		return;
+	}
+	strcpy(job->filename, filename);
+	job->generation = synced_generation;
+	synced_loading = true;
+	pthread_t thread;
+	if (pthread_create(&thread, NULL, synced_open_worker, job) == 0) {
+		pthread_detach(thread);
+	} else {
+		synced_loading = false;
+		free(job);
+	}
+}
+
 // The row's own name string, freed with the row.
 static void row_delete_cb(lv_event_t *e) { free(lv_event_get_user_data(e)); }
 
@@ -428,8 +498,8 @@ static void menu_btn_cb(lv_event_t *e) {
 // the one on screen. A uuid attached to the row cannot slide.
 // Returns the subtitle label, for a caller that has to correct it later.
 static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_dsc_t *glyph, long qobuz_id,
-						 const char *tidal_uuid) {
-	char *owned = strdup(name);
+						 const char *tidal_uuid, const char *synced_file) {
+	char *owned = strdup(synced_file ? synced_file : name);
 	if (!owned) {
 		return NULL;
 	}
@@ -462,7 +532,7 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 		lv_obj_add_event_cb(row, tidal_row_clicked_cb, LV_EVENT_CLICKED, uuid);
 		lv_obj_add_event_cb(row, row_delete_cb, LV_EVENT_DELETE, uuid);
 	} else {
-		lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, owned);
+		lv_obj_add_event_cb(row, synced_file ? synced_row_clicked_cb : row_clicked_cb, LV_EVENT_CLICKED, owned);
 	}
 	lv_obj_add_event_cb(row, row_delete_cb, LV_EVENT_DELETE, owned);
 
@@ -499,8 +569,8 @@ static lv_obj_t *add_row(const char *name, const char *subtitle, const lv_image_
 		lv_obj_set_style_text_font(sub, &font_ui_16, 0);
 	}
 
-	if (qobuz_id > 0 || uuid) {
-		return sub; // no ellipsis: account playlists cannot be deleted from here
+	if (qobuz_id > 0 || uuid || synced_file) {
+		return sub; // only the editable local playlists have a menu
 	}
 
 	// The ellipsis on the right edge, as on every track row.
@@ -597,9 +667,17 @@ static bool collect_row_cb(const char *name, void *user) {
 	char subtitle[48];
 	int tracks = playlists_count_tracks(name);
 	snprintf(subtitle, sizeof(subtitle), tr(tracks == 1 ? "playlist_track_2" : "playlist_tracks"), tracks);
-	add_row(name, subtitle, &icon_list_music, 0, NULL);
+	add_row(name, subtitle, &icon_list_music, 0, NULL, NULL);
 
 	(*count)++;
+	return true;
+}
+
+static bool collect_synced_row(const char *filename, void *user) {
+	(void)user;
+	char title[256];
+	snprintf(title, sizeof(title), "%.*s", (int)(strrchr(filename, '.') - filename), filename);
+	add_row(title, tr("playlist_synced"), &icon_list_music, 0, NULL, filename);
 	return true;
 }
 
@@ -1251,7 +1329,7 @@ static void rebuild_rows(void) {
 			char subtitle[48];
 			snprintf(subtitle, sizeof(subtitle), tr(got[i].track_count == 1 ? "playlist_track_2" : "playlist_tracks"),
 					 got[i].track_count);
-			add_row(got[i].name, subtitle, &icon_list_music, got[i].id, NULL);
+			add_row(got[i].name, subtitle, &icon_list_music, got[i].id, NULL, NULL);
 			count++;
 		}
 		// Nothing has arrived yet: ask for it, and the callback calls this
@@ -1266,7 +1344,7 @@ static void rebuild_rows(void) {
 			char subtitle[48];
 			snprintf(subtitle, sizeof(subtitle), tr(got[i].track_count == 1 ? "playlist_track_2" : "playlist_tracks"),
 					 got[i].track_count);
-			add_row(got[i].name, subtitle, &icon_list_music, 0, got[i].id);
+			add_row(got[i].name, subtitle, &icon_list_music, 0, got[i].id, NULL);
 			count++;
 		}
 		if (!tidalsync_playlists_known()) {
@@ -1274,6 +1352,9 @@ static void rebuild_rows(void) {
 		}
 	} else {
 		playlists_for_each(collect_row_cb, &count);
+		if (!picking) {
+			count += playlists_synced_for_each(collect_synced_row, NULL);
+		}
 	}
 
 	if (count == 0) {
@@ -1293,7 +1374,6 @@ void playlistpage_open(void) {
 	name_layer_hide();
 	import_layer_hide();
 	lv_obj_set_hidden(import_btn, false);
-	rebuild_rows();
 	switch_screen(playlistpage_screen);
 }
 
@@ -1354,9 +1434,14 @@ void playlistpage_add_tracks(const char *const *paths, int count) {
 
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
-	if (rows_revision != library_revision(LIBRARY_LIST_PLAYLIST)) {
+	if (!picking || rows_revision != library_revision(LIBRARY_LIST_PLAYLIST)) {
 		rebuild_rows();
 	}
+}
+
+static void screen_unloaded_cb(lv_event_t *e) {
+	(void)e;
+	synced_generation++;
 }
 
 void playlistpage_init(gui_config_t *cfg) {
@@ -1524,6 +1609,7 @@ void playlistpage_init(gui_config_t *cfg) {
 	lv_obj_set_flex_flow(import_body, LV_FLEX_FLOW_COLUMN);
 
 	lv_obj_add_event_cb(playlistpage_screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(playlistpage_screen, screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(playlistpage_screen);
 	player_sheet_attach_drag(playlistpage_screen, true);
 }
