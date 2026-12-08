@@ -323,6 +323,12 @@ It builds one image for each stock firmware it finds. With only one of the two
 `.upt` files next to it, it builds that player's image and says it skipped the
 other.
 
+For a HiBy R1 confirmed to have Broadcom BCM43430 (SDIO `02d0:a9a6`),
+`sonix_firmware_packer.sh --r1-broadcom-only` builds `r1-broadcom.upt`
+from the HiBy R1 2.0 base. This profile removes the AIC8800 radio assets.
+Keep the regular `r1.upt` for general release and recovery. Confirm the
+radio before renaming a personal Broadcom build to `r1.upt` for installation.
+
 Each model has a complete overlay of its own and nothing is shared.
 
 An overlay mirrors the rootfs from its root, so a file goes to the path it has

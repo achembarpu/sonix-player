@@ -46,6 +46,7 @@
 #   ./sonix_firmware_packer.sh --strip-elf-symbols PATH
 #                                                    strip unused MIPS ELF symbols with GNU strip
 #   ./sonix_firmware_packer.sh --compress-fonts       losslessly pack bundled fonts
+#   ./sonix_firmware_packer.sh --r1-broadcom-only     build only r1-broadcom.upt
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
@@ -55,6 +56,7 @@ set -euo pipefail
 # --- options ---
 STRIP_ELF=
 COMPRESS_FONTS=0
+R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--compress-fonts) COMPRESS_FONTS=1 ;;
+	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
@@ -424,6 +427,11 @@ ASSETS_DIR="$SCRIPT_DIR/assets"
 BUILDABLE=""
 for entry in "${MODELS[@]}"; do
 	IFS='|' read -r m_dir m_src m_out m_name <<< "$entry"
+	if [ "$R1_BROADCOM_ONLY" = 1 ]; then
+		[ "$m_dir" = R1 ] || continue
+		m_out=r1-broadcom.upt
+		entry="$m_dir|$m_src|$m_out|$m_name"
+	fi
 	if [ ! -d "$ASSETS_DIR/$m_dir" ]; then
 		warn "assets/$m_dir is missing: $m_name will be skipped."
 		continue
@@ -610,6 +618,24 @@ trim_r1_aic_alternatives() {
 
 	remove_stock_paths "$fw/fmacfw_8800d80_h_u02_ipc.bin" "$fw/fmacfw_8800d80_u02_ipc.bin" \
 		"$fw/fmacfwbt_8800d80_h_u02.bin" "$fw/fmacfwbt_8800d80_u02.bin"
+}
+
+# The BCM43430 configuration still needs both Broadcom module firmware
+# variants and the similarly named soc_aic.ko I2S audio driver.
+trim_r1_broadcom_only() {
+	local source="$1"
+	[ "$(get_md5 "$source")" = c9577de224859fc76272ca340ed6eb82 ] ||
+		die "--r1-broadcom-only needs the audited HiBy R1 2.0 stock image."
+	local required
+	for required in module_driver/soc_aic.ko module_driver/brcmfmac.ko \
+		lib/firmware/wifi_bcm/cyw43438-7.46.58.35.bin lib/firmware/wifi_bcm/fw_bcm43438a1.bin; do
+		[ -f "$SQUASH_DIR/$required" ] || die "--r1-broadcom-only needs $required in the staged R1 image."
+	done
+	remove_stock_paths lib/firmware/aic8800d40_sdio_fw \
+		module_driver/aic8800_bsp.ko module_driver/aic8800_bsp.r1 \
+		module_driver/aic8800_btlpm.ko module_driver/aic8800_fdrv.ko module_driver/aic8800_fdrv.load \
+		usr/bin/aic_radio.sh usr/bin/bt_enable_aic.sh etc/init.d/S52wifi_aic_init_config
+	[ ! -e "$SQUASH_DIR/lib/firmware/aic8800d40_sdio_fw" ] || die "AIC8800 radio assets remain in the Broadcom image."
 }
 
 # Strip only MIPS ELF executables and shared objects in the staged filesystem.
@@ -996,8 +1022,14 @@ build_one() {
 	if [ "$MODEL_DIR" = R1 ] && [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
 		step "[$MODEL_NAME] removing extra R1 diagnostic tools and libraries"
 		remove_stock_paths "${R1_EXTRA_DEBUG_TOOLS[@]}"
-		step "[$MODEL_NAME] checking for unused AIC firmware variants"
-		trim_r1_aic_alternatives "$SOURCE_UPT"
+		if [ "$R1_BROADCOM_ONLY" = 0 ]; then
+			step "[$MODEL_NAME] checking for unused AIC firmware variants"
+			trim_r1_aic_alternatives "$SOURCE_UPT"
+		fi
+	fi
+	if [ "$R1_BROADCOM_ONLY" = 1 ]; then
+		step "[$MODEL_NAME] removing AIC8800 radio assets for BCM43430"
+		trim_r1_broadcom_only "$SOURCE_UPT"
 	fi
 	say ""
 
