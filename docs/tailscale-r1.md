@@ -43,8 +43,10 @@ socket has mode 0600 beneath the owner-only `/run/sonix-tailscale` directory.
 The worker uses a compact enrollment status endpoint and starts the daemon
 without inherited player sockets. When Wi-Fi Transfer is inactive, the daemon
 enforces outbound-only tailnet traffic even when a saved profile allows
-incoming connections. With sharing active, the tailnet policy still
-authorizes peers, and the node's TCP 443 serves only the transfer inbox.
+incoming connections. With the Tailscale route selected and Wi-Fi Transfer
+active, the tailnet policy authorizes peers, and the node's TCP 443 serves
+the same Sonix browser page with microSD-only file operations. Sonix stops
+the LAN listener before opening the tailnet route.
 Clients on the player can use the loopback SOCKS5 listener with explicitly
 configured tailnet destinations. An unreadable
 or corrupt state store blocks daemon startup. Local control replies have
