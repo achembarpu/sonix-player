@@ -1914,7 +1914,6 @@ int main(int argc, char **argv) {
 #else
 	bool first_start = config_init_device("/usr/data/device_config.ini", config_file);
 #endif
-	subsonic_session_init(config_path());
 	subsonic_play_init();
 
 	// A start by the cable is the charging screen alone, until the power key is
@@ -2240,6 +2239,7 @@ int main(int argc, char **argv) {
 	// they are built, and read before this they all say off, 0 minutes.
 	sleeptimer_init();
 
+	subsonic_session_init(config_path());
 	boot_mark("building UI", boot_started);
 	gui_init(&gui_cfg);
 	boot_mark("UI built", boot_started);

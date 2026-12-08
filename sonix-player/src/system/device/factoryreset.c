@@ -185,7 +185,7 @@ void factoryreset_run(void) {
 		subsonic_play_card_ready(storage_sd_root());
 	}
 	if (!subsonic_session_reset()) {
-		fprintf(stderr, "factoryreset: could not clear Subsonic history\n");
+		fprintf(stderr, "factoryreset: could not clear Subsonic sign-in or history\n");
 	}
 
 	// Stop the daemon before deleting settings. The local identity must

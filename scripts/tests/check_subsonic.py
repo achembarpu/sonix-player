@@ -284,6 +284,7 @@ def main():
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              f'-DTAILSCALE_SOCKET="{control}"', f'-DTAILSCALE_STATE_DIR="{work / "state"}"',
              f'-DTAILSCALE_DAEMON="{work / "missing-daemon"}"', "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
+             f'-DSUBSONIC_DATA_ROOT="{work}"',
              REPO / "scripts/tests/subsonic_contract.c", *(f"src/system/{p}.c" for p in sources),
              "-pthread", "-ldl", "-o", exe], cwd=PLAYER, check=True,
         )
@@ -312,6 +313,31 @@ def main():
             assert PASSWORD.encode() not in logs and b"&t=" not in logs and b"&s=" not in logs, logs
             if result.returncode:
                 raise RuntimeError(f"{mode} exited {result.returncode}\n{logs.decode(errors='replace')}")
+
+        def remember(mode):
+            run(f"remember-{mode}", "https://music.fixture.invalid")
+
+        credentials = work / "sonix-subsonic" / settings.name
+        remember("absent")
+        for action in ("sign-out", "reset", "opt-out"):
+            remember("save")
+            assert credentials.parent.stat().st_mode & 0o777 == 0o700
+            assert credentials.stat().st_mode & 0o777 == 0o600
+            remember("restore")
+            remember(action)
+            assert not credentials.exists()
+            remember("absent")
+        remember("save")
+        credentials.chmod(0o644)
+        remember("absent")
+        credentials.chmod(0o600)
+        moved = work / "saved-fixture"
+        credentials.rename(moved)
+        credentials.symlink_to(moved)
+        remember("absent")
+        credentials.unlink()
+        moved.unlink()
+        print("PASS opt-in Subsonic sign-in restores in a new process and clears on sign-out, reset or opt-out")
 
         with serve(right_cert, right_key) as (server, url):
             run("browse", url)

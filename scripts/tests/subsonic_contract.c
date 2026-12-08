@@ -112,7 +112,7 @@ static void browse(const subsonic_profile_t *profile) {
 	assert(memcmp(audio, "music", sizeof(audio)) == 0);
 	http_stream_close(&stream);
 
-	subsonic_session_set(profile);
+	assert(subsonic_session_set(profile, false));
 	subsonic_play_init();
 	assert(subsonic_play_list(&list, 0));
 	posted_t ready = take_post();
@@ -150,7 +150,7 @@ static void cancel_dial(const subsonic_profile_t *profile, const char *settings)
 		{.id = "shared-song:short", .suffix = "flac"},
 	};
 	subsonic_list_t list = {.items = tracks, .count = 3};
-	subsonic_session_set(profile);
+	assert(subsonic_session_set(profile, false));
 	subsonic_play_init();
 	assert(subsonic_play_list(&list, 0));
 
@@ -171,7 +171,7 @@ static void cancel_dial(const subsonic_profile_t *profile, const char *settings)
 }
 
 static void cancel_before_headers(const subsonic_profile_t *profile) {
-	subsonic_session_set(profile);
+	assert(subsonic_session_set(profile, false));
 	subsonic_play_init();
 	subsonic_error_t error;
 	subsonic_list_t list;
@@ -201,6 +201,39 @@ static void wait_for_outbox(int expected_pending, int expected_unconfirmed) {
 	assert(!"unexpected outbox state");
 }
 
+static void check_sign_in(const char *mode, const char *settings, const subsonic_profile_t *profile) {
+	subsonic_session_init(settings);
+	assert(subsonic_session_can_remember());
+	subsonic_profile_t restored = {0};
+	if (strcmp(mode, "remember-save") == 0) {
+		assert(subsonic_session_set(profile, true));
+		assert(subsonic_session_remembered());
+	} else if (strcmp(mode, "remember-absent") == 0) {
+		assert(!subsonic_session_get(&restored));
+		assert(!subsonic_session_remembered());
+	} else {
+		assert(subsonic_session_get(&restored));
+		assert(subsonic_session_remembered());
+		assert(!strcmp(restored.server, profile->server));
+		assert(!strcmp(restored.user, profile->user));
+		assert(!strcmp(restored.password, profile->password));
+		if (!strcmp(mode, "remember-sign-out")) {
+			assert(subsonic_session_set(NULL, false));
+			assert(!subsonic_session_get(&restored));
+		} else if (!strcmp(mode, "remember-reset")) {
+			assert(subsonic_session_reset());
+			assert(!subsonic_session_get(&restored));
+		} else if (!strcmp(mode, "remember-opt-out")) {
+			assert(subsonic_session_set(profile, false));
+			assert(subsonic_session_get(&restored));
+			assert(!subsonic_session_remembered());
+		} else {
+			assert(!strcmp(mode, "remember-restore"));
+		}
+	}
+	subsonic_clear(&restored, sizeof(restored));
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 8);
 	const char *mode = argv[1], *url = argv[2], *ca = argv[3], *settings = argv[4], *user = argv[6];
@@ -225,7 +258,9 @@ int main(int argc, char **argv) {
 	tailscale_init();
 	subsonic_error_t error;
 
-	if (strcmp(mode, "http") == 0) {
+	if (!strncmp(mode, "remember-", sizeof("remember-") - 1)) {
+		check_sign_in(mode, settings, &profile);
+	} else if (strcmp(mode, "http") == 0) {
 		char *body = NULL;
 		size_t length = 0;
 		int status = 0;
@@ -276,7 +311,7 @@ int main(int argc, char **argv) {
 		assert(!subsonic_ping(&profile, &error, NULL, NULL));
 		assert(strncmp(error.text, "tls_cert_", 9) == 0);
 	} else if (strcmp(mode, "bad-cache") == 0) {
-		subsonic_session_set(&profile);
+		assert(subsonic_session_set(&profile, false));
 		subsonic_play_card_ready(card_root);
 		subsonic_item_t track = {.id = SONG, .suffix = "flac"};
 		subsonic_list_t list = {.items = &track, .count = 1};
@@ -284,12 +319,12 @@ int main(int argc, char **argv) {
 		assert(strcmp(notice, "subsonic_card_failed") == 0);
 	} else if (strcmp(mode, "reset") == 0) {
 		subsonic_session_init(settings);
-		subsonic_session_set(&profile);
+		assert(subsonic_session_set(&profile, false));
 		assert(subsonic_session_reset());
 		assert(!subsonic_session_get(&profile));
 	} else {
 		subsonic_session_init(settings);
-		subsonic_session_set(&profile);
+		assert(subsonic_session_set(&profile, false));
 		bool item_retry = strcmp(mode, "item-retry") == 0;
 		bool send = strcmp(mode, "send") == 0;
 		if (strcmp(mode, "queue") == 0 || strcmp(mode, "uncertain") == 0 || strcmp(mode, "retry") == 0 ||
