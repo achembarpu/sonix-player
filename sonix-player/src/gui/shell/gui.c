@@ -677,23 +677,7 @@ void gui_init(gui_config_t *cfg) {
 	// radio before the section, so its tile has somewhere to point.
 	radiopage_init(cfg);
 	dacpage_init(cfg);
-	// After dacpage: the More section points at its pages.
-	gearboyplay_init(cfg);  // before the list: one of its rows leads here
-	gearboysettings_init(cfg); // before the page: its gear opens this
-	gearboypage_init(cfg);
-	flappybird_init(cfg);
-	metronomepage_init(cfg);
-	// before morepage: the books tile opens the shelf, and the shelf opens the
-	// reader.
-	ebookreader_init(cfg);
-	// before ebookpage: its corner button opens the bookmarks
-	ebookmarkspage_init(cfg);
-	ebooksettings_init(cfg); // likewise: the other corner button opens this
-	ebookpage_init(cfg);
 	morepage_init(cfg);
-	textview_init(cfg);	 // before filespage: a text file tapped there opens here
-	imageview_init(cfg); // likewise, for a picture
-	filespage_init(cfg);
 	streaming_init(cfg);
 
 	player_init(cfg);
