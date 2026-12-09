@@ -339,7 +339,7 @@ static void conn_close(conn_t *c) {
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
 static bool conn_open_ex(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
-					  http_watch_fd_fn watch, void *context, bool *interrupted) {
+					  http_watch_fd_fn watch, void *context, bool *interrupted, bool recover) {
 	*c = (conn_t){.fd = -1, .watch_fd = watch, .watch_context = context};
 	if (err && err_size) {
 		err[0] = 0;
@@ -352,7 +352,8 @@ static bool conn_open_ex(conn_t *c, const url_t *u, int timeout_secs, bool tailn
 		// the recovery window and uses the original hostname.
 		const int tunnel_timeout = 12;
 		int connect_timeout = timeout_secs < tunnel_timeout ? tunnel_timeout : timeout_secs;
-		c->fd = tailscale_dial(u->host, u->port, connect_timeout, &error, watch, context);
+		c->fd = recover ? tailscale_dial(u->host, u->port, connect_timeout, &error, watch, context)
+						: tailscale_try_dial(u->host, u->port, timeout_secs, &error, watch, context);
 		if (c->fd < 0) {
 			set_last_error("%s", tr(error));
 			return false;
@@ -389,7 +390,7 @@ static bool conn_open_ex(conn_t *c, const url_t *u, int timeout_secs, bool tailn
 
 static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, bool tailnet, char *err, size_t err_size,
 					  http_watch_fd_fn watch, void *context) {
-	return conn_open_ex(c, u, timeout_secs, tailnet, err, err_size, watch, context, NULL);
+	return conn_open_ex(c, u, timeout_secs, tailnet, err, err_size, watch, context, NULL, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,11 +1200,24 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
-						   int *status_out, http_watch_fd_fn watch, void *context) {
+						   int *status_out, http_watch_fd_fn watch, void *context, const http_file_range_t *range) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
 	*status_out = 0;
 	clear_last_error();
+
+	char extra[128], expected[96];
+	if (range) {
+		const http_stream_t *original = range->original;
+		long total = original->content_length;
+		if (range->start <= 0 || range->start >= total || !original->accepts_ranges ||
+			strlen(original->last_modified) != 29 ||
+			strspn(original->last_modified, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,: ") != 29) {
+			return false;
+		}
+		snprintf(extra, sizeof(extra), "Range: bytes=%ld-\r\nIf-Range: %s\r\n", range->start, original->last_modified);
+		snprintf(expected, sizeof(expected), "bytes %ld-%ld/%ld", range->start, total - 1, total);
+	}
 
 	url_t u;
 	conn_t conn;
@@ -1215,18 +1229,18 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	int64_t retry_limit = tailnet ? tailscale_reconnect_deadline() : 0;
 	for (;;) {
 		bool interrupted = false;
-		if (conn_open_ex(&conn, &u, timeout_secs, tailnet, err, sizeof(err), watch, context, &interrupted)) {
+		if (conn_open_ex(&conn, &u, timeout_secs, tailnet, err, sizeof(err), watch, context, &interrupted, !range)) {
 			clear_last_error();
 			break;
 		}
 		// During wake a TCP upgrade can succeed while the origin TLS
 		// handshake still stalls. Retry only before sending credentials
 		// or a POST. Always verify the original hostname on every attempt.
-		if (!tailnet || !interrupted || !tailscale_wait_reconnect(retry_limit, watch, context)) {
+		if (range || !tailnet || !interrupted || !tailscale_wait_reconnect(retry_limit, watch, context)) {
 			return false;
 		}
 	}
-	const http_req_t req = {.method = "POST", .body = form};
+	const http_req_t req = {.method = "POST", .body = form, .extra_headers = range ? extra : NULL};
 	if (!send_request(&conn, &u, &req, true)) {
 		conn_close(&conn);
 		return false;
@@ -1236,9 +1250,26 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, true);
 	size_t bytes = 0;
 	bool chunked, sized;
-	if (*status_out != 200 || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
+	if (*status_out != (range ? 206 : 200) || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
 		(!sized && !chunked) || (sized && (!bytes || bytes < (size_t)st->lead_len)) ||
 		!recv_timeout(conn.fd, conn.idle_timeout_us)) {
+		conn_close(&conn);
+		return false;
+	}
+	char range_header[96];
+	st->accepts_ranges = find_header(headers, "Accept-Ranges", range_header, sizeof(range_header), true) == 1 &&
+		strcasecmp(range_header, "bytes") == 0;
+	if (find_header(headers, "Last-Modified", st->last_modified, sizeof(st->last_modified), true) != 1) {
+		st->last_modified[0] = '\0';
+	}
+	if (find_header(headers, "ETag", st->etag, sizeof(st->etag), true) != 1) {
+		st->etag[0] = '\0';
+	}
+	if (range && (!sized || bytes != (size_t)(range->original->content_length - range->start) ||
+				  find_header(headers, "Content-Range", range_header, sizeof(range_header), true) != 1 ||
+				  strcmp(range_header, expected) != 0 ||
+				  strcmp(st->last_modified, range->original->last_modified) != 0 ||
+				  strcmp(st->etag, range->original->etag) != 0)) {
 		conn_close(&conn);
 		return false;
 	}

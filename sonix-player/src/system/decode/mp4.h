@@ -39,6 +39,17 @@ typedef struct {
 
 // Opens the file and reads its structure. NULL when it is not an MP4 at all,
 // when it has no audio track, or when that track is neither AAC nor ALAC.
+typedef struct growfile growfile_t;
+
+typedef struct {
+	long index_start, index_end;
+	long media_end;
+} mp4_stream_layout_t;
+
+// Inspect complete top-level headers in the downloaded prefix or a detached
+// suffix. Offsets in the returned layout are relative to the original file.
+mp4_stream_layout_t mp4_stream_layout(int fd, long base, long available, long total);
+mp4_file_t *mp4_open_growing(const char *path, growfile_t **source);
 mp4_file_t *mp4_open(const char *path);
 void mp4_close(mp4_file_t *m);
 

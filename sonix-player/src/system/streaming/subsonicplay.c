@@ -9,12 +9,14 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "src/gui/shell/gui.h"
 #include "src/system/audio/audio.h"
 #include "src/system/core/lang.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/decode/mp4.h"
 #include "src/system/device/system.h"
 #include "src/system/playback/device_state.h"
 #include "src/system/streaming/streamturn.h"
@@ -23,6 +25,8 @@
 #define CACHE_NAME "subsonic-stream"
 #define CACHE_PART "/.local/" CACHE_NAME "/"
 #define FILE_LIMIT (512L * 1024 * 1024)
+#define MP4_FOOTER_LIMIT (256L * 1024)
+#define MIN_PREBUFFER (32L * 1024)
 
 typedef struct {
 	char path[512];
@@ -48,7 +52,7 @@ static bool waiting;
 static bool busy;
 static unsigned generation;
 static job_t next_job;
-static int active_fd = -1;
+static int active_fd = -1, index_fd = -1;
 static char requested_path[512], ready_path[512], failed_path[512];
 
 static subsonic_item_t *tracks;
@@ -174,6 +178,9 @@ static void cancel_locked(void) {
 		}
 		shutdown(active_fd, SHUT_RDWR);
 	}
+	if (index_fd >= 0) {
+		shutdown(index_fd, SHUT_RDWR);
+	}
 	if (ready_path[0]) {
 		remove_cached(ready_path);
 		ready_path[0] = '\0';
@@ -277,27 +284,95 @@ static void post_result(const job_t *job, const char *error) {
 	pthread_mutex_unlock(&lock);
 }
 
-// The normal decoders can wait on a growing MP3 or FLAC. Other containers can
-// need data at the end of the file when they open, so give them the complete file.
+typedef struct {
+	const job_t *job;
+	int *fd;
+} socket_watch_t;
+
+static bool watch_socket(int fd, void *context) {
+	socket_watch_t *watch = context;
+	pthread_mutex_lock(&lock);
+	bool allowed = fd < 0 || watch->job->generation == generation;
+	if (allowed) {
+		*watch->fd = fd;
+	}
+	pthread_mutex_unlock(&lock);
+	return allowed;
+}
+
+// Fetch only the bounded tail containing the index. Keep it separate from
+// the sequential file so a reader can never see holes as downloaded audio,
+// and FAT need not zero-fill the original file out to the end of the track.
+static int fetch_mp4_index(const job_t *job, const http_stream_t *stream, long start, int cache, const char *name,
+						  mp4_stream_layout_t *layout) {
+	if (!stream->accepts_ranges || !stream->last_modified[0] || start >= stream->content_length ||
+		stream->content_length - start > MP4_FOOTER_LIMIT) {
+		return -1;
+	}
+
+	char scratch[64];
+	snprintf(scratch, sizeof(scratch), ".%s.index", name);
+	int fd = openat(cache, scratch, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return -1;
+	}
+	if (unlinkat(cache, scratch, 0) != 0) {
+		close(fd);
+		return -1;
+	}
+
+	http_stream_t tail;
+	http_file_range_t range = {.start = start, .original = stream};
+	socket_watch_t watch = {.job = job, .fd = &index_fd};
+	if (!subsonic_stream_range(&job->profile, job->id, &tail, watch_socket, &watch, &range)) {
+		close(fd);
+		return -1;
+	}
+
+	struct timespec begun;
+	clock_gettime(CLOCK_MONOTONIC, &begun);
+	long remaining = tail.content_length;
+	while (remaining > 0 && current(job)) {
+		char chunk[8192];
+		int want = remaining < (long)sizeof(chunk) ? (int)remaining : (int)sizeof(chunk);
+		int n = http_stream_read(&tail, chunk, want);
+		if (n <= 0 || write(fd, chunk, (size_t)n) != n) {
+			break;
+		}
+		remaining -= n;
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - begun.tv_sec >= 2) {
+			break;
+		}
+	}
+	http_stream_close(&tail);
+
+	if (remaining == 0) {
+		*layout = mp4_stream_layout(fd, start, stream->content_length, stream->content_length);
+		if (layout->index_end > 0) {
+			return fd;
+		}
+	}
+	close(fd);
+	return -1;
+}
+
 static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name,
 							bool *retry) {
 	const char *suffix = strrchr(job->path, '.');
 	long total = stream->content_length;
-	bool progressive = total > 0 && (!strcmp(suffix, ".flac") || !strcmp(suffix, ".mp3"));
-	long head = total;
-	if (progressive) {
-		long estimated = job->duration > 0 ? total / job->duration * 3 : 0;
-		head = estimated > STREAM_PREBUFFER ? estimated : STREAM_PREBUFFER;
-		if (head > 8 * 1024 * 1024) {
-			head = 8 * 1024 * 1024;
-		}
-		if (head > total || job->position > 0) {
-			// A cold seek can need the end of the file, even for MP3
-			// and FLAC. Resume only once the decoder can seek anywhere.
-			head = total;
-		}
-		growfile_announce(job->path, total);
+	bool progressive = total > 0 && job->position <= 0 && (!strcmp(suffix, ".flac") || !strcmp(suffix, ".mp3"));
+	bool mp4 = total > 0 && job->position <= 0 && !strcmp(suffix, ".m4a");
+	// Cold resume can seek anywhere, so let it use the complete file.
+	long estimated = job->duration > 0 ? total / job->duration * 3 : STREAM_PREBUFFER;
+	long floor = mp4 ? MIN_PREBUFFER : STREAM_PREBUFFER;
+	long head = estimated > floor ? estimated : floor;
+	if (head > 8 * 1024 * 1024) {
+		head = 8 * 1024 * 1024;
 	}
+	bool follow = false;
+	int footer = -1;
 
 	long done = 0;
 	bool announced = false;
@@ -313,7 +388,7 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 			break;
 		}
 		if (n <= 0) {
-			interrupted = !progressive;
+			interrupted = !announced && !progressive;
 			error = tr("subsonic_stream_interrupted");
 			break;
 		}
@@ -326,10 +401,33 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 			break;
 		}
 		done += n;
-		if (progressive) {
+		if (follow) {
 			growfile_progress(job->path, done);
 		}
-		if (!announced && done >= head && done < total) {
+		if (!announced && done >= head && done < total && (progressive || mp4)) {
+			mp4_stream_layout_t layout = {0};
+			long footer_start = 0;
+			bool ready = progressive;
+			if (mp4) {
+				layout = mp4_stream_layout(fd, 0, done, total);
+				if (layout.index_end > 0) {
+					ready = done - layout.index_end >= head;
+				} else if (layout.media_end > 0) {
+					footer_start = layout.media_end;
+					footer = fetch_mp4_index(job, stream, footer_start, cache, name, &layout);
+					ready = footer >= 0;
+					mp4 = ready; // A rejected range falls back to one complete transfer.
+				}
+			}
+			if (!ready || !current(job)) {
+				continue;
+			}
+			growfile_announce(job->path, total);
+			if (mp4) {
+				growfile_mp4_index(job->path, layout.index_start, layout.index_end, footer, footer_start);
+			}
+			growfile_progress(job->path, done);
+			follow = true;
 			pthread_mutex_lock(&lock);
 			bool still_wanted = job->generation == generation;
 			if (still_wanted) {
@@ -357,14 +455,16 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	pthread_mutex_unlock(&lock);
 	if (!complete) {
 		bool discarded = unlinkat(cache, name, 0) == 0 || errno == ENOENT;
-		// Containers like M4A have no decoder or playback history until the
-		// complete file is ready. Restart a stalled read with a fresh request.
+		// A stalled download can retry before a decoder consumes the file.
 		if (retry) {
 			*retry = interrupted && still_wanted && discarded;
 		}
 	}
-	if (progressive) {
+	if (follow) {
 		growfile_finish(job->path, complete);
+	}
+	if (footer >= 0) {
+		close(footer);
 	}
 	if (complete && !announced) {
 		post_result(job, NULL);
@@ -372,23 +472,13 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	return error;
 }
 
-static bool watch_socket(int fd, void *context) {
-	const job_t *job = context;
-	pthread_mutex_lock(&lock);
-	bool allowed = fd < 0 || job->generation == generation;
-	if (allowed) {
-		active_fd = fd;
-	}
-	pthread_mutex_unlock(&lock);
-	return allowed;
-}
-
 static const char *download_once(job_t *job, subsonic_error_t *response, bool *retry) {
 	http_stream_t stream;
 	if (!current(job)) {
 		return NULL;
 	}
-	if (!subsonic_stream(&job->profile, job->id, &stream, response, watch_socket, job)) {
+	socket_watch_t watch = {.job = job, .fd = &active_fd};
+	if (!subsonic_stream(&job->profile, job->id, &stream, response, watch_socket, &watch)) {
 		return response->text;
 	}
 
@@ -399,7 +489,7 @@ static const char *download_once(job_t *job, subsonic_error_t *response, bool *r
 		} else {
 			const char *name;
 			int cache = cache_open_for_file(job->path, &name);
-			int fd = cache < 0 ? -1 : openat(cache, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+			int fd = cache < 0 ? -1 : openat(cache, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 			error = fd < 0 ? tr("subsonic_card_failed") : transfer(job, &stream, fd, cache, name, retry);
 			if (cache >= 0) {
 				close(cache);
