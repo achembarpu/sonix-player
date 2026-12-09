@@ -1603,8 +1603,8 @@ static void route_playlist(client_t *c, const char *query) {
 // Not a second database built for the phone: this is the file cover.c already
 // fills while the player's lists are drawn, keyed by a hash of the track's path,
 // its box size, its mtime and its size -- all of which the phone can work out
-// from the index it has. What is inside is already decoded and scaled, so the
-// phone neither decodes nor resizes anything.
+// from the index it has. The thumbs view exposes the same decoded and scaled
+// pixel columns as the older database table.
 static void route_covers(client_t *c) {
 	char path[sizeof(thumbs_path)];
 	pthread_mutex_lock(&lock);
@@ -1665,6 +1665,7 @@ static void route_covers(client_t *c) {
 // Worker thread only.
 static sqlite3 *thumbs_db;
 static char thumbs_db_path[600];
+static file_identity_t thumbs_db_identity;
 
 static sqlite3 *thumbs_open(void) {
 	char path[sizeof(thumbs_path)];
@@ -1674,7 +1675,7 @@ static sqlite3 *thumbs_open(void) {
 	if (!path[0]) {
 		return NULL;
 	}
-	if (thumbs_db && strcmp(thumbs_db_path, path) == 0) {
+	if (thumbs_db && strcmp(thumbs_db_path, path) == 0 && !file_identity_changed(path, &thumbs_db_identity)) {
 		return thumbs_db;
 	}
 	if (thumbs_db) {
@@ -1691,6 +1692,7 @@ static sqlite3 *thumbs_open(void) {
 	// Only what one request reads: the pages are not worth keeping.
 	sqlite3_exec(thumbs_db, "PRAGMA cache_size=-64", NULL, NULL, NULL);
 	snprintf(thumbs_db_path, sizeof(thumbs_db_path), "%s", path);
+	file_identity_read(path, &thumbs_db_identity);
 	return thumbs_db;
 }
 
