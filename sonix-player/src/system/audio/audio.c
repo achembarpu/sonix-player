@@ -3407,7 +3407,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// seek: the last touch always wins).
 			uint64_t reachable = decoder_seekable_limit(dec);
 			bool dropped_while_waiting = false;
-			if (reachable > 0 && target_frame > reachable && decoder_is_growing(dec)) {
+			if (decoder_seek_needs_data(dec, target_frame, reachable)) {
 				fprintf(stderr, "audio[%ld]: the requested point has not downloaded yet: waiting for it\n", log_ms());
 				// Silence while waiting, when there is a stream to silence: a
 				// seek can arrive with the device handed back.
@@ -3432,7 +3432,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						break; // finished (or died): go as far as possible
 					}
 					reachable = decoder_seekable_limit(dec);
-					if (reachable >= target_frame) {
+					if (!decoder_seek_needs_data(dec, target_frame, reachable)) {
 						fprintf(stderr, "audio[%ld]: the requested point has downloaded, resuming from there\n", log_ms());
 						break;
 					}
@@ -3443,7 +3443,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// As far as is reachable now: if the wait was interrupted (or the
 			// download died) this is still the closest point to the requested
 			// one that actually exists.
-			if (reachable > 0 && target_frame > reachable) {
+			if (decoder_seek_needs_data(dec, target_frame, reachable) && reachable > 0 && target_frame > reachable) {
 				target_frame = reachable;
 			}
 

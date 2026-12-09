@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -26,6 +27,7 @@
 #define CACHE_PART "/.local/" CACHE_NAME "/"
 #define FILE_LIMIT (512L * 1024 * 1024)
 #define MP4_FOOTER_LIMIT (256L * 1024)
+#define MP4_RESUME_SEGMENT_LIMIT (32L * 1024 * 1024)
 #define MIN_PREBUFFER (32L * 1024)
 
 typedef struct {
@@ -300,18 +302,10 @@ static bool watch_socket(int fd, void *context) {
 	return allowed;
 }
 
-// Fetch only the bounded tail containing the index. Keep it separate from
-// the sequential file so a reader can never see holes as downloaded audio,
-// and FAT need not zero-fill the original file out to the end of the track.
-static int fetch_mp4_index(const job_t *job, const http_stream_t *stream, long start, int cache, const char *name,
-						  mp4_stream_layout_t *layout) {
-	if (!stream->accepts_ranges || !stream->last_modified[0] || start >= stream->content_length ||
-		stream->content_length - start > MP4_FOOTER_LIMIT) {
-		return -1;
-	}
-
+// Keep out-of-order data separate so FAT need not zero-fill the gap.
+static int open_segment(int cache, const char *name, const char *kind) {
 	char scratch[64];
-	snprintf(scratch, sizeof(scratch), ".%s.index", name);
+	snprintf(scratch, sizeof(scratch), ".%s.%s", name, kind);
 	int fd = openat(cache, scratch, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		return -1;
@@ -320,7 +314,19 @@ static int fetch_mp4_index(const job_t *job, const http_stream_t *stream, long s
 		close(fd);
 		return -1;
 	}
+	return fd;
+}
 
+static int fetch_mp4_index(const job_t *job, const http_stream_t *stream, long start, int cache, const char *name,
+						  mp4_stream_layout_t *layout) {
+	if (!stream->accepts_ranges || !stream->last_modified[0] || start >= stream->content_length ||
+		stream->content_length - start > MP4_FOOTER_LIMIT) {
+		return -1;
+	}
+	int fd = open_segment(cache, name, "index");
+	if (fd < 0) {
+		return -1;
+	}
 	http_stream_t tail;
 	http_file_range_t range = {.start = start, .original = stream};
 	socket_watch_t watch = {.job = job, .fd = &index_fd};
@@ -358,13 +364,87 @@ static int fetch_mp4_index(const job_t *job, const http_stream_t *stream, long s
 	return -1;
 }
 
+static bool publish_playback(const job_t *job) {
+	pthread_mutex_lock(&lock);
+	bool wanted = job->generation == generation;
+	if (wanted) {
+		memcpy(ready_path, job->path, sizeof(ready_path));
+	}
+	pthread_mutex_unlock(&lock);
+	if (wanted) {
+		post_result(job, NULL);
+	}
+	return wanted;
+}
+
+static bool can_stage_resume(int fd, long total, long done, long start) {
+	struct statvfs space;
+	return total - start <= MP4_RESUME_SEGMENT_LIMIT && fstatvfs(fd, &space) == 0 &&
+		   (uint64_t)space.f_bavail * space.f_frsize >= (uint64_t)(total - done) + (uint64_t)(total - start);
+}
+
+// Fetch the resume point first, then let the original request fill the gap.
+// The decoder sees original file offsets throughout.
+static long fetch_mp4_resume(const job_t *job, const http_stream_t *original, int fd, long start, long ready_end,
+							 long prefix, const mp4_stream_layout_t *layout, int footer, long footer_start,
+							 bool *following, bool *announced) {
+	http_stream_t suffix;
+	http_file_range_t range = {.start = start, .original = original};
+	socket_watch_t watch = {.job = job, .fd = &index_fd};
+	if (!subsonic_stream_range(&job->profile, job->id, &suffix, watch_socket, &watch, &range)) {
+		return start;
+	}
+
+	long end = start;
+	while (end < original->content_length && current(job)) {
+		char bytes[32 * 1024];
+		long left = original->content_length - end;
+		int want = left < (long)sizeof(bytes) ? (int)left : (int)sizeof(bytes);
+		int n = http_stream_read(&suffix, bytes, want);
+		if (n <= 0 || write(fd, bytes, (size_t)n) != n) {
+			break;
+		}
+		end += n;
+		if (!*following && end >= ready_end) {
+			growfile_announce(job->path, original->content_length);
+			growfile_mp4_index(job->path, layout->index_start, layout->index_end, footer, footer_start);
+			growfile_progress(job->path, prefix);
+			growfile_mp4_range(job->path, fd, start, end);
+			*following = true;
+			*announced = publish_playback(job);
+		} else if (*following) {
+			growfile_mp4_range(job->path, fd, start, end);
+		}
+	}
+	http_stream_close(&suffix);
+	if (*following) {
+		growfile_mp4_range_finished(job->path);
+	}
+	return end;
+}
+
+static long copy_segment(const job_t *job, int target, int source, long start, long end) {
+	long copied = 0;
+	while (copied < end - start && current(job)) {
+		char bytes[32 * 1024];
+		long left = end - start - copied;
+		int want = left < (long)sizeof(bytes) ? (int)left : (int)sizeof(bytes);
+		ssize_t n = pread(source, bytes, (size_t)want, copied);
+		if (n <= 0 || write(target, bytes, (size_t)n) != n) {
+			break;
+		}
+		copied += (long)n;
+	}
+	return start + copied;
+}
+
 static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int cache, const char *name,
 							bool *retry) {
 	const char *suffix = strrchr(job->path, '.');
 	long total = stream->content_length;
 	bool progressive = total > 0 && job->position <= 0 && (!strcmp(suffix, ".flac") || !strcmp(suffix, ".mp3"));
-	bool mp4 = total > 0 && job->position <= 0 && !strcmp(suffix, ".m4a");
-	// Cold resume can seek anywhere, so let it use the complete file.
+	bool mp4 = total > 0 && !strcmp(suffix, ".m4a");
+	bool resume = mp4 && job->position > 0;
 	long estimated = job->duration > 0 ? total / job->duration * 3 : STREAM_PREBUFFER;
 	long floor = mp4 ? MIN_PREBUFFER : STREAM_PREBUFFER;
 	long head = estimated > floor ? estimated : floor;
@@ -373,21 +453,48 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	}
 	bool follow = false;
 	int footer = -1;
+	int segment = -1;
+	long segment_start = 0, segment_end = 0;
+	mp4_stream_layout_t layout = {0};
+	long footer_start = 0;
+	long first_end = 0, resume_start = 0, resume_end = 0;
 
 	long done = 0;
 	bool announced = false;
 	bool framed_end = false;
 	bool interrupted = false;
+	bool resumed_prefix = false;
+	http_stream_t prefix;
+	http_stream_t *input = stream;
 	const char *error = NULL;
 	while ((!total || done < total) && current(job)) {
+		if (segment_end == total && segment_start > 0 && done == segment_start) {
+			done = copy_segment(job, fd, segment, segment_start, total);
+			if (done < total && current(job)) {
+				error = tr("subsonic_card_failed");
+			}
+			break;
+		}
 		char bytes[32 * 1024];
-		int want = total && total - done < (long)sizeof(bytes) ? (int)(total - done) : (int)sizeof(bytes);
-		int n = http_stream_read(stream, bytes, want);
-		if (!n && stream->chunk_done && done > 0) {
+		long limit = segment_end == total && segment_start > 0 ? segment_start : total;
+		int want = limit && limit - done < (long)sizeof(bytes) ? (int)(limit - done) : (int)sizeof(bytes);
+		int n = http_stream_read(input, bytes, want);
+		if (!n && input->chunk_done && done > 0) {
 			framed_end = true;
 			break;
 		}
 		if (n <= 0) {
+			// The server may close the first response while the suffix is being
+			// read. Continue the prefix only if its validator still matches.
+			if (announced && segment_end > 0 && !resumed_prefix && current(job)) {
+				http_file_range_t range = {.start = done, .original = stream};
+				socket_watch_t watch = {.job = job, .fd = &index_fd};
+				if (subsonic_stream_range(&job->profile, job->id, &prefix, watch_socket, &watch, &range)) {
+					input = &prefix;
+					resumed_prefix = true;
+					continue;
+				}
+			}
 			interrupted = !announced && !progressive;
 			error = tr("subsonic_stream_interrupted");
 			break;
@@ -405,21 +512,41 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 			growfile_progress(job->path, done);
 		}
 		if (!announced && done >= head && done < total && (progressive || mp4)) {
-			mp4_stream_layout_t layout = {0};
-			long footer_start = 0;
 			bool ready = progressive;
 			if (mp4) {
-				layout = mp4_stream_layout(fd, 0, done, total);
-				if (layout.index_end > 0) {
-					ready = done - layout.index_end >= head;
-				} else if (layout.media_end > 0) {
-					footer_start = layout.media_end;
-					footer = fetch_mp4_index(job, stream, footer_start, cache, name, &layout);
-					ready = footer >= 0;
-					mp4 = ready; // A rejected range falls back to one complete transfer.
+				if (!layout.index_end) {
+					layout = mp4_stream_layout(fd, 0, done, total);
+					if (!layout.index_end && layout.media_end > 0) {
+						footer_start = layout.media_end;
+						footer = fetch_mp4_index(job, stream, footer_start, cache, name, &layout);
+						mp4 = footer >= 0;
+					}
+				}
+				if (layout.index_end > 0 && resume) {
+					if (!resume_end &&
+						!mp4_resume_window(footer >= 0 ? footer : fd, footer >= 0 ? footer_start : 0, &layout,
+										   total, job->position, &first_end, &resume_start, &resume_end)) {
+						mp4 = false;
+					} else if (done >= first_end) {
+						if (resume_start > done && segment_start == 0 && stream->accepts_ranges) {
+							segment_start = resume_start;
+							segment = can_stage_resume(fd, total, done, segment_start) ? open_segment(cache, name, "resume") : -1;
+							if (segment >= 0) {
+								segment_end = fetch_mp4_resume(job, stream, segment, segment_start, resume_end, done,
+															   &layout, footer, footer_start, &follow, &announced);
+								if (!follow) {
+									close(segment);
+									segment = -1;
+								}
+							}
+						}
+						ready = done >= resume_end;
+					}
+				} else if (layout.index_end > 0) {
+					ready = footer >= 0 || done - layout.index_end >= head;
 				}
 			}
-			if (!ready || !current(job)) {
+			if (!ready || follow || !current(job)) {
 				continue;
 			}
 			growfile_announce(job->path, total);
@@ -428,17 +555,11 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 			}
 			growfile_progress(job->path, done);
 			follow = true;
-			pthread_mutex_lock(&lock);
-			bool still_wanted = job->generation == generation;
-			if (still_wanted) {
-				memcpy(ready_path, job->path, sizeof(ready_path));
-			}
-			pthread_mutex_unlock(&lock);
-			if (still_wanted) {
-				announced = true;
-				post_result(job, NULL);
-			}
+			announced = publish_playback(job);
 		}
+	}
+	if (resumed_prefix) {
+		http_stream_close(&prefix);
 	}
 	if (close(fd) != 0 && !error) {
 		error = tr("subsonic_card_failed");
@@ -465,6 +586,9 @@ static const char *transfer(const job_t *job, http_stream_t *stream, int fd, int
 	}
 	if (footer >= 0) {
 		close(footer);
+	}
+	if (segment >= 0) {
+		close(segment);
 	}
 	if (complete && !announced) {
 		post_result(job, NULL);

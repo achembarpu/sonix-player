@@ -1335,6 +1335,55 @@ bool mp4_probe(const char *path) {
 	return ok;
 }
 
+static bool select_audio(mp4_file_t *m) {
+	for (int i = 0; i < m->track_count; i++) {
+		const track_t *t = &m->tracks[i];
+		if (t->handler == FOURCC('s', 'o', 'u', 'n') && t->codec != MP4_CODEC_NONE && t->asc_len > 0 &&
+			t->sample_count > 0) {
+			m->audio = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool mp4_resume_window(int fd, long base, const mp4_stream_layout_t *layout, long total, double position,
+					   long *first_end, long *start, long *end) {
+	mp4_file_t *m = calloc(1, sizeof(*m));
+	if (!m) {
+		return false;
+	}
+	m->audio = -1;
+	m->cache_track = -1;
+	m->fd = fd;
+	m->footer = -1;
+	m->file_base = (uint64_t)base;
+	m->file_size = (uint64_t)layout->index_end;
+	parse_boxes(m, (uint64_t)layout->index_start, m->file_size, NULL, 0);
+
+	uint64_t first = 0, from = 0, last = 0;
+	uint32_t first_size = 0, from_size = 0, last_size = 0;
+	bool found = select_audio(m) && position < mp4_duration_seconds(m);
+	if (found) {
+		uint32_t before = mp4_frame_at_time(m, position - 0.1);
+		uint32_t after = mp4_frame_at_time(m, position + 3.0);
+		found = frame_location(m, m->audio, 0, &first, &first_size) &&
+				frame_location(m, m->audio, before > 2 ? before - 2 : 0, &from, &from_size) &&
+				frame_location(m, m->audio, after, &last, &last_size) &&
+				first_size && from_size && last_size && first <= from && from <= last &&
+				last < (uint64_t)total && last_size <= (uint64_t)total - last &&
+				first_size <= (uint64_t)total - first;
+	}
+	m->fd = -1;
+	mp4_close(m);
+	if (found) {
+		*first_end = (long)(first + first_size);
+		*start = (long)from;
+		*end = (long)(last + last_size);
+	}
+	return found;
+}
+
 static mp4_file_t *open_mp4(const char *path, growfile_t **source) {
 	mp4_file_t *m = calloc(1, sizeof(*m));
 	if (!m) {
@@ -1365,15 +1414,7 @@ static mp4_file_t *open_mp4(const char *path, growfile_t **source) {
 		parse_boxes(m, 0, m->file_size, NULL, 0);
 	}
 
-	for (int i = 0; i < m->track_count; i++) {
-		track_t *t = &m->tracks[i];
-		if (t->handler == FOURCC('s', 'o', 'u', 'n') && t->codec != MP4_CODEC_NONE && t->asc_len > 0 &&
-			t->sample_count > 0) {
-			m->audio = i;
-			break;
-		}
-	}
-	if (m->audio < 0) {
+	if (!select_audio(m)) {
 		mp4_close(m);
 		return NULL;
 	}
@@ -1628,6 +1669,18 @@ uint32_t mp4_frame_at_time(const mp4_file_t *m, double secs) {
 		seen += count;
 	}
 	return t->sample_count ? t->sample_count - 1 : 0;
+}
+
+bool mp4_audio_frames_available(mp4_file_t *m, uint32_t from, uint32_t to) {
+	for (uint32_t i = from; i <= to; i++) {
+		uint64_t start;
+		uint32_t size;
+		if (!frame_location(m, m->audio, i, &start, &size) || start >= m->file_size ||
+			size > m->file_size - start || !growfile_mp4_available(m->source, (long)start, (long)(start + size))) {
+			return false;
+		}
+	}
+	return true;
 }
 
 int mp4_chapter_count(const mp4_file_t *m) { return m ? m->chapter_count : 0; }
