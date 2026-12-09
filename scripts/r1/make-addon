@@ -2,13 +2,14 @@
 # Build the read-only add-on filesystem from an already verified MIPS binary.
 set -euo pipefail
 
-if [[ $# != 3 || ( "$1" != tailscale && "$1" != syncthing ) ]]; then
-    echo "Usage: $0 tailscale|syncthing mips-executable output.squashfs" >&2
+if [[ $# != 4 || ( "$1" != tailscale && "$1" != syncthing ) ]]; then
+    echo "Usage: $0 tailscale|syncthing mips-executable LICENSE output.squashfs" >&2
     exit 2
 fi
 addon=$1
 binary=$2
-output=$3
+license=$3
+output=$4
 [[ ! -e "$output" ]]
 name=$addon
 if [[ "$addon" == tailscale ]]; then
@@ -22,4 +23,5 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 install -m 755 "$binary" "$work/$name"
+install -m 644 "$license" "$work/LICENSE"
 mksquashfs "$work" "$output" -noappend -all-root -comp lzo -b 16K -Xcompression-level 9

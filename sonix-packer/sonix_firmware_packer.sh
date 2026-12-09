@@ -53,6 +53,7 @@
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
 #   ./sonix_firmware_packer.sh --tailscale          include the R1 userspace daemon
+#   ./sonix_firmware_packer.sh --r1-release-key PEM   trust signed microSD add-ons
 
 set -euo pipefail
 
@@ -1088,7 +1089,7 @@ build_one() {
 	# ==========================================================================
 	if [ "$STRIP_DEBUG_TOOLS" = 1 ]; then
 		step "[$MODEL_NAME] removing the debugging tools (--strip-debug-tools)"
-		if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
+		if [ "$MODEL_DIR" = R1 ] && { [ "$INCLUDE_TAILSCALE" -eq 1 ] || [ -n "$R1_RELEASE_KEY" ]; }; then
 			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}" "${R1_STOCK_DEBUG_TOOLS[@]}"
 		else
 			remove_stock_paths "${STOCK_DEBUG_TOOLS[@]}"
@@ -1165,12 +1166,18 @@ build_one() {
 
 	step "[$MODEL_NAME] building the filesystem"
 	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_RELEASE_KEY" ]; then
-		install -D -m 644 "$R1_RELEASE_KEY" "$SQUASH_DIR/usr/share/sonix/r1-release.pem"
+		mkdir -p "$SQUASH_DIR/usr/share/sonix"
+		install -m 644 "$R1_RELEASE_KEY" "$SQUASH_DIR/usr/share/sonix/r1-release.pem"
 	fi
 	if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
 		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
 		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
 		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
+	fi
+	if [ "$MODEL_DIR" = R1 ] && [ "$R1_BROADCOM_ONLY" -eq 1 ] &&
+		{ [ "$INCLUDE_TAILSCALE" -eq 1 ] || [ -n "$R1_RELEASE_KEY" ]; }; then
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 16K -Xcompression-level 9 -all-root > /dev/null
+	elif [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
 	else
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
