@@ -14,21 +14,23 @@
 2. On the R1, open **Wireless → Syncthing → Install from microSD**. Approve
    the install if you trust the card package. Sonix checks the copied
    executable against its SHA-256 file before installing it.
-3. Open **This player’s Device ID**. Scan the QR or copy the ID into Syncthing
-   on your NAS to add the R1 as a device. Share the music folder with it
-   and copy the NAS Device ID and the shared folder ID from Syncthing there.
-4. Open **Pair NAS** on the R1. Enter the NAS Device ID, the NAS hostname
-   or IP address, and the shared folder ID. A bare address uses TCP port
-   22000. For a different port, enter `host:port` or `[IPv6-address]:port`.
-   Select **Save NAS**.
+3. Open **Pair device** and expand **This player’s Device ID**. Scan the
+   QR code or copy the ID into Syncthing on the other device. Share its
+   music folder with the player and copy that device's ID and the shared
+   folder ID.
+4. On the same page, enter the other device's ID, hostname or IP address,
+   and shared folder ID. A bare address uses TCP port 22000. For a different
+   port, enter `host:port` or `[IPv6-address]:port`. Select **Pair**, then
+   turn on **Use Syncthing**. To update the source later, open **Edit
+   connection**.
 5. The R1 receives music into **Syncthing Music** on the card. Scan the
    folder in Sonix after the first transfer. Keep the player awake and on
    Wi-Fi for large initial transfers.
 
 To avoid typing the IDs, put a UTF-8 `pairing.txt` in the
-`Syncthing Setup` folder on the card. Use three lines in order: NAS Device
-ID, NAS address, and shared folder ID. Select **Import pairing file** on
-the pairing page and review the fields before saving. Remove the file from
+`Syncthing Setup` folder on the card. Use three lines in order: the other
+device's ID, its address, and the shared folder ID. Select **Import from
+microSD** and review the fields before saving. Remove the file from
 the card after pairing if you want to keep those details private.
 
 ## Network and storage
@@ -36,9 +38,9 @@ the card after pairing if you want to keep those details private.
 Use a LAN address to connect directly over Wi-Fi. A full `.ts.net`
 hostname or Tailscale IP uses the R1's loopback SOCKS5 transport. For that
 address, enable and sign in to Tailscale under **Wireless → Tailscale**.
-The R1 initiates a TCP connection to the configured port on the NAS. Make
-sure the NAS accepts traffic from the R1 there, including its tailnet policy
-when applicable. Syncthing verifies the NAS's device certificate against the
+The R1 initiates a TCP connection to the configured port on the source device. Make
+sure the source accepts traffic from the R1 there, including its tailnet policy
+when applicable. Syncthing verifies the source device certificate against the
 Device ID you entered.
 
 The R1 uses one receive-only folder and one known peer. Discovery, relays,
@@ -50,4 +52,4 @@ bind to loopback. Sync stops for suspend and USB card export.
 The binary, Syncthing configuration, GUI API key, and device identity stay
 in root-only internal storage. The received music and sync index live on
 the card. The card package can be removed after installation. Deletions
-on the NAS also propagate to the R1.
+on the source device also propagate to the R1.

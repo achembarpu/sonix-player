@@ -514,7 +514,7 @@ bool syncthing_peer_write(const syncthing_peer_t *peer) {
 		"<folder id=\"%s\" label=\"Music\" path=\"%s/" SYNCTHING_MUSIC_DIR "\" type=\"receiveonly\" "
 		"ignorePerms=\"true\" fsWatcherEnabled=\"false\" rescanIntervalS=\"3600\">"
 		"<device id=\"%s\"/><copiers>1</copiers><hashers>1</hashers><pullerMaxPendingKiB>2048</pullerMaxPendingKiB>"
-		"</folder>\n<device id=\"%s\" name=\"NAS\"><address>%s</address></device>\n"
+		"</folder>\n<device id=\"%s\" name=\"Sync source\"><address>%s</address></device>\n"
 		"<gui enabled=\"true\" tls=\"false\"><address>127.0.0.1:8384</address><apikey>%s</apikey></gui>\n"
 		"<options><listenAddress>tcp://127.0.0.1:0</listenAddress>"
 		"<globalAnnounceEnabled>false</globalAnnounceEnabled><localAnnounceEnabled>false</localAnnounceEnabled>"
