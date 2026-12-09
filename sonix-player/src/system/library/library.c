@@ -413,6 +413,8 @@ static volatile bool scan_db_failed;
 static volatile bool scan_stop_asked;
 static volatile int scan_found;
 static char scan_root[512];
+static char update_root[512];
+static int update_depth;
 static char scan_folder[512];
 static pthread_mutex_t scan_folder_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -5818,7 +5820,7 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 	struct stat dir_st;
 	DIR *dir = stat(path, &dir_st) == 0 ? opendir(path) : NULL;
 	if (!dir) {
-		if (depth == 0) {
+		if (!strcmp(path, update_root)) {
 			w->root_failed = true;
 		}
 		return;
@@ -5937,6 +5939,11 @@ static void update_folder(const char *path, int depth, walk_t *w) {
 // Whether a track's path lies in what the walk covered: the whole card, or the
 // chosen folders. Case-blind, as the card is.
 static bool in_walked_folders(const char *path) {
+	size_t update_len = strlen(update_root);
+	if (scan_mode == SCAN_UPDATE && update_depth > 0 &&
+		(strncasecmp(path, update_root, update_len) != 0 || path[update_len] != '/')) {
+		return false;
+	}
 	size_t root_len = strlen(scan_root);
 	if (strncmp(path, scan_root, root_len) != 0 || path[root_len] != '/') {
 		return false;
@@ -6507,9 +6514,17 @@ static void update_run(void) {
 	while (!scan_cancel) {
 		walk_t walk;
 		walk_init(&walk);
-		update_folder(scan_root, 0, &walk);
+		update_folder(update_root, update_depth, &walk);
 		if (walk.root_failed) {
-			printf("library: %s cannot be read; nothing looked at\n", scan_root);
+			// A directory can disappear between the event and the scan. Use
+			// the ordinary walk before deciding how its rows should change.
+			if (update_depth > 0) {
+				update_depth = 0;
+				strcpy(update_root, scan_root);
+				walk_free(&walk);
+				continue;
+			}
+			printf("library: %s cannot be read; nothing looked at\n", update_root);
 			walk_free(&walk);
 			break;
 		}
@@ -6811,7 +6826,7 @@ static void *scan_thread_func(void *arg) {
 	return NULL;
 }
 
-static bool scan_launch(const char *root, scan_mode_t mode, void (*finished)(bool)) {
+static bool scan_launch(const char *root, scan_mode_t mode, const char *subtree, void (*finished)(bool)) {
 	pthread_mutex_lock(&rules_lock);
 	if (!db || scan_running || ((!root || !root[0]) && mode != SCAN_REORGANIZE)) {
 		pthread_mutex_unlock(&rules_lock);
@@ -6822,6 +6837,27 @@ static bool scan_launch(const char *root, scan_mode_t mode, void (*finished)(boo
 		snprintf(scan_root, sizeof(scan_root), "%s", root);
 	}
 	scan_folders_load();
+	update_depth = 0;
+	strcpy(update_root, scan_root);
+	size_t root_len = strlen(scan_root);
+	if (mode == SCAN_UPDATE && subtree && strlen(subtree) < sizeof(update_root) &&
+		strncmp(subtree, scan_root, root_len) == 0 && subtree[root_len] == '/') {
+		const char *top = subtree + root_len + 1;
+		size_t top_len = strcspn(top, "/");
+		char folder[sizeof(update_root)];
+		memcpy(folder, top, top_len);
+		folder[top_len] = '\0';
+		if (!scan_folder_count || scan_folder_chosen(folder)) {
+			strcpy(update_root, subtree);
+			for (const char *p = subtree + root_len; *p; p++) {
+				update_depth += *p == '/';
+			}
+			if (update_depth > SCAN_MAX_DEPTH) {
+				update_depth = 0;
+				strcpy(update_root, scan_root);
+			}
+		}
+	}
 	rules_load(&rules);
 	scan_mode = mode;
 	scan_finished = finished;
@@ -6862,11 +6898,11 @@ bool library_scan_start(const char *root) {
 	if (db_damaged && !scan_running) {
 		replace_damaged();
 	}
-	return scan_launch(root, SCAN_FULL, NULL);
+	return scan_launch(root, SCAN_FULL, NULL, NULL);
 }
 
-bool library_refresh_after_sync(const char *root, void (*finished)(bool)) {
-	return scan_launch(root, SCAN_UPDATE, finished);
+bool library_refresh_after_sync(const char *root, const char *subtree, void (*finished)(bool)) {
+	return scan_launch(root, SCAN_UPDATE, subtree, finished);
 }
 
 // Leaves the settings as they are now for the scan thread to file the index
@@ -6898,7 +6934,7 @@ bool library_reorganize(void) {
 	if (update_listener) {
 		update_listener(LIBRARY_UPDATE_REORGANIZING, 0, 0, 0);
 	}
-	if (scan_launch(NULL, SCAN_REORGANIZE, NULL) || reorganize_when_done(false)) {
+	if (scan_launch(NULL, SCAN_REORGANIZE, NULL, NULL) || reorganize_when_done(false)) {
 		return true;
 	}
 	if (update_listener) {
@@ -6954,7 +6990,7 @@ bool library_card_returned(const char *root) {
 	if (update_listener) {
 		update_listener(LIBRARY_UPDATE_LOOKING, 0, 0, 0);
 	}
-	if (!scan_launch(root, SCAN_UPDATE, NULL)) {
+	if (!scan_launch(root, SCAN_UPDATE, NULL, NULL)) {
 		if (update_listener) {
 			update_listener(LIBRARY_UPDATE_STOPPED, 0, 0, 0);
 		}
