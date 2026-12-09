@@ -2312,10 +2312,13 @@ static void rebuild_home(void) {
 
 // "Show album" in the player, for a Qobuz track: opens the album's track list
 // as if reached from a search. The job is the usual JOB_ALBUM_TRACKS.
+static void ensure_browse_pages(void);
+
 bool qobuzpage_open_album(const char *album_id, const char *title) {
 	if (!album_id || !album_id[0] || !qobuz_logged_in()) {
 		return false;
 	}
+	ensure_browse_pages();
 	job_t job = {0};
 	job.kind = JOB_ALBUM_TRACKS;
 	snprintf(job.id_text, sizeof(job.id_text), "%s", album_id);
@@ -2326,6 +2329,7 @@ bool qobuzpage_open_album(const char *album_id, const char *title) {
 
 static void home_loaded_cb(lv_event_t *e) {
 	(void)e;
+	ensure_browse_pages();
 	// The card may have been inserted or removed since the page was built, and
 	// without a card there is nowhere to download to.
 	qobuzcache_set_root(storage_sd_root());
@@ -2364,7 +2368,19 @@ static void build_list_page(gui_config_t *cfg) {
 	player_sheet_attach_drag(list_container, true);
 }
 
+static gui_config_t *browse_cfg;
+
+static void ensure_browse_pages(void) {
+	if (!list_screen) {
+		build_list_page(browse_cfg);
+		build_search_page(browse_cfg);
+		build_settings_page(browse_cfg);
+		build_login_page(browse_cfg);
+	}
+}
+
 void qobuzpage_init(gui_config_t *cfg) {
+	browse_cfg = cfg;
 
 
 	qobuz_screen = lv_obj_create(NULL);
@@ -2376,10 +2392,6 @@ void qobuzpage_init(gui_config_t *cfg) {
 	settings_btn = corner_button(cfg, 0, &icon_music_settings, open_settings_cb);
 	search_btn = corner_button(cfg, 1, &icon_search, open_search_cb);
 
-	build_list_page(cfg);
-	build_search_page(cfg);
-	build_settings_page(cfg);
-	build_login_page(cfg);
 	build_busy_layer();
 	qobuzcache_set_slow_start_cb(on_slow_start);
 	device_state_add_prepare_cb(qobuz_prepare_track);
@@ -2395,7 +2407,6 @@ void qobuzpage_init(gui_config_t *cfg) {
 	qobuzart_set_root(storage_sd_root());
 
 	qobuzcache_set_root(storage_sd_root());
-	rebuild_home();
 
 	lv_obj_add_event_cb(qobuz_screen, home_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	switcher_attach_back_gesture(qobuz_screen);
