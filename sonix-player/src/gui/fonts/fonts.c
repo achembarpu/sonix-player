@@ -15,6 +15,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/device/system.h"
 #include "src/system/device/usb.h"
+#include "src/system/font/packed_font.h"
 
 // All text is drawn through LVGL's FreeType binding, from the faces the
 // firmware ships in FONT_DIR. One FT_Face per file serves however many sizes
@@ -173,12 +174,23 @@ static bool set_built[2];
 
 static const char *regular_file;
 static const char *bold_file;
+static bool bold_subset;
 
 static lv_font_t *open_face(const char *path, int size) {
 	if (access(path, R_OK) != 0) {
 		return NULL;
 	}
 	return lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size,
+								   LV_FREETYPE_FONT_STYLE_NORMAL);
+}
+
+static lv_font_t *open_synthetic_bold(int size) {
+	char name[PATH_MAX];
+	int count = snprintf(name, sizeof(name), SONIX_BOLD_FACE_PREFIX "%s", regular_file);
+	if (count < 0 || count >= (int)sizeof(name)) {
+		return NULL;
+	}
+	return lv_freetype_font_create(name, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size,
 								   LV_FREETYPE_FONT_STYLE_NORMAL);
 }
 
@@ -250,12 +262,14 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 	// The face this size draws from. The bold heading font uses the bold
 	// file when the firmware has one; the regular stands in otherwise,
 	// which reads fine at heading sizes even if it is not actually heavier.
+	bool compact_bold = ui->bold && bold_subset;
 	lv_font_t *head = NULL;
 	if (ui->bold && bold_file) {
 		head = open_face(bold_file, size);
 	}
 	if (!head) {
-		head = open_face(regular_file, size);
+		head = compact_bold ? open_synthetic_bold(size) : open_face(regular_file, size);
+		compact_bold = false;
 	}
 	if (!head) {
 		fprintf(stderr, "fonts: cannot open %s at %dpx\n", regular_file, size);
@@ -264,6 +278,15 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 
 	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
+	lv_font_t *synthetic = compact_bold ? open_synthetic_bold(size) : NULL;
+	if (compact_bold) {
+		if (!synthetic) {
+			lv_freetype_font_delete(head);
+			return NULL;
+		}
+		tail->fallback = synthetic;
+		tail = synthetic;
+	}
 
 	lv_font_t *rodin = NULL, *rodin_fallback = NULL;
 	if (ui->bold && japanese.bold) {
@@ -277,6 +300,9 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 	}
 	if (rodin) {
 		head->get_glyph_dsc = main_glyph_dsc;
+		if (synthetic) {
+			synthetic->get_glyph_dsc = main_glyph_dsc;
+		}
 		rodin->get_glyph_dsc = japanese_glyph_dsc;
 		tail->fallback = rodin;
 		tail = rodin;
@@ -319,7 +345,9 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 	// The main face again, answering everything: the kanji Rodin lacks.
 	if (rodin) {
 		lv_font_t *again = NULL;
-		if (ui->bold && bold_file) {
+		if (ui->bold && bold_subset) {
+			again = open_synthetic_bold(size);
+		} else if (ui->bold && bold_file) {
 			again = open_face(bold_file, size);
 		}
 		if (!again) {
@@ -366,6 +394,7 @@ static const char *card_bold(const char *root, const char *face, char path[PATH_
 bool fonts_init(const char *sd_root) {
 	regular_file = first_present(FONT_DEFAULT_FILES);
 	bold_file = first_present(FONT_BOLD_FILES);
+	bold_subset = access(FONT_DIR "/.bold-subset", F_OK) == 0;
 	for (size_t i = 0; i < SCRIPT_COUNT; i++) {
 		scripts[i].regular = first_present(scripts[i].regular_files);
 		scripts[i].bold = first_present(scripts[i].bold_files);

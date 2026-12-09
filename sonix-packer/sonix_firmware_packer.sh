@@ -56,6 +56,7 @@
 #   ./sonix_firmware_packer.sh --r1-release-key PEM   trust signed microSD add-ons
 #   ./sonix_firmware_packer.sh --r1-card-fonts DIR    export optional R1 faces
 #   ./sonix_firmware_packer.sh --r1-rootfs-32k        trial 32 KiB Broadcom LZO blocks
+#   ./sonix_firmware_packer.sh --r1-compact-bold     subset MiSans Bold (requires FontTools)
 
 set -euo pipefail
 
@@ -68,6 +69,7 @@ STRIP_DEBUG_TOOLS=0
 INCLUDE_TAILSCALE=0
 R1_RELEASE_KEY=
 R1_CARD_FONTS=
+R1_COMPACT_BOLD=0
 R1_BLOCK_SIZE=16K
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -91,6 +93,7 @@ while [ $# -gt 0 ]; do
 		[ "$#" -ge 2 ] || { echo "--r1-card-fonts requires an export directory" >&2; exit 1; }
 		R1_CARD_FONTS=$2; shift ;;
 	--r1-rootfs-32k) R1_BLOCK_SIZE=32K ;;
+	--r1-compact-bold) R1_COMPACT_BOLD=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -134,6 +137,12 @@ if [ -n "$R1_CARD_FONTS" ] || [ "$R1_BLOCK_SIZE" = 32K ]; then
 		mkdir "$R1_CARD_FONTS" || die "Expected a new optional font export directory."
 		R1_CARD_FONTS="$(cd "$R1_CARD_FONTS" && pwd)"
 	fi
+fi
+
+if [ "$R1_COMPACT_BOLD" -eq 1 ]; then
+	[ "$R1_BROADCOM_ONLY" -eq 1 ] || die "--r1-compact-bold requires --r1-broadcom-only."
+	[ -n "$PACKER_PYTHON" ] && "$PACKER_PYTHON" -c 'from fontTools import subset' 2>/dev/null ||
+		die "Install FontTools in the packer Python environment for --r1-compact-bold."
 fi
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
@@ -1175,6 +1184,11 @@ build_one() {
 	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_CARD_FONTS" ]; then
 		font_dir="$SQUASH_DIR/usr/resource/sonix/fonts"
 		mv "$font_dir/japanese-bold.otf" "$font_dir/korean-bold.otf" "$font_dir/ebook/"Bookerly-*.ttf "$R1_CARD_FONTS/"
+	fi
+
+	if [ "$MODEL_DIR" = R1 ] && [ "$R1_COMPACT_BOLD" -eq 1 ]; then
+		step "[$MODEL_NAME] subsetting MiSans Bold"
+		"$PACKER_PYTHON" "$SCRIPT_DIR/subset_bold_font.py" "$SQUASH_DIR/usr/resource/sonix"
 	fi
 
 	if [ "$COMPRESS_FONTS" -eq 1 ]; then

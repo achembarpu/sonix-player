@@ -274,6 +274,11 @@ build_host/%.opp: src/%.cpp
 build_host/lvgl/src/font/freetype/lv_freetype.o build_target/lvgl/src/font/freetype/lv_freetype.o: FONT_FACE_FLAGS = -DFT_New_Face=sonix_font_new_face
 build_host/lvgl/src/font/freetype/lv_freetype.o build_target/lvgl/src/font/freetype/lv_freetype.o: Makefile
 
+# Use the same synthetic-weight load for glyph measurements and rasterization.
+FREETYPE_GLYPH_OBJS = $(foreach build,host target,$(addprefix build_$(build)/lvgl/src/font/freetype/,lv_freetype_glyph.o lv_freetype_image.o))
+$(FREETYPE_GLYPH_OBJS): FONT_FACE_FLAGS = -DFT_Load_Glyph=sonix_font_load_glyph
+$(FREETYPE_GLYPH_OBJS): Makefile
+
 build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) $(FONT_FACE_FLAGS) -c $< -o $@

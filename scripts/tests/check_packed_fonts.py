@@ -75,6 +75,22 @@ def check(binary, runner, work):
         check_response(result, FONTS / font)
     print(f"Verified byte-identical reads and 128 rendered glyphs for each of {len(originals)} fonts, malformed fonts, and both CGI responses")
 
+    if os.environ.get("SONIX_TEST_COMPACT_BOLD") == "1":
+        resources = work / "compact"
+        fonts = resources / "fonts"
+        fonts.mkdir(parents=True)
+        (resources / "language").symlink_to(FONTS.parent / "language", target_is_directory=True)
+        original = FONTS / "bold.otf"
+        compact = Path(shutil.copy(original, fonts))
+        subprocess.run([sys.executable, ROOT / "sonix-packer/subset_bold_font.py", resources], check=True)
+        unpacked = Path(shutil.copy(compact, resources / "bold.otf"))
+        subprocess.run([sys.executable, ROOT / "sonix-packer/pack_fonts.py", fonts, codec], check=True)
+        subprocess.run([*command, "compact-bold", original, compact, staged / "default.otf"], check=True)
+        shutil.copyfile(compact, staged / "bold.otf")
+        env = dict(os.environ, GATEWAY_INTERFACE="CGI/1.1")
+        check_response(subprocess.check_output([*runner, str(work / "sonix-font-bold")], cwd=work, env=env), unpacked)
+        print("Verified identical retained bold glyphs, complete fallback coverage, synthetic metrics, and the compact bold CGI")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

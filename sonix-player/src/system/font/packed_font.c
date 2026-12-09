@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "packed_font.h"
 
+#include FT_OUTLINE_H
+
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -277,7 +279,7 @@ static FT_Error card_font_new_face(FT_Library library, const char *path, FT_Long
 	return FT_Open_Face(library, &args, index, face);
 }
 
-FT_Error sonix_font_new_face(FT_Library library, const char *path, FT_Long index, FT_Face *face) {
+static FT_Error new_face(FT_Library library, const char *path, FT_Long index, FT_Face *face) {
 	if (strstr(path, "/.local/fonts/sonix/")) {
 		return card_font_new_face(library, path, index, face);
 	}
@@ -297,6 +299,35 @@ FT_Error sonix_font_new_face(FT_Library library, const char *path, FT_Long index
 	// FreeType closes the external stream on failure and when the face is freed.
 	FT_Open_Args args = {.flags = FT_OPEN_STREAM, .stream = &font->stream};
 	return FT_Open_Face(library, &args, index, face);
+}
+
+static char synthetic_bold;
+
+FT_Error sonix_font_new_face(FT_Library library, const char *path, FT_Long index, FT_Face *face) {
+	const size_t prefix_size = sizeof(SONIX_BOLD_FACE_PREFIX) - 1;
+	bool embolden = strncmp(path, SONIX_BOLD_FACE_PREFIX, prefix_size) == 0;
+	FT_Error error = new_face(library, embolden ? path + prefix_size : path, index, face);
+	if (!error && embolden) {
+		(*face)->generic.data = &synthetic_bold;
+	}
+	return error;
+}
+
+FT_Error sonix_font_load_glyph(FT_Face face, FT_UInt glyph, FT_Int32 flags) {
+	if (face->generic.data != &synthetic_bold) {
+		return FT_Load_Glyph(face, glyph, flags);
+	}
+
+	// The separate face ID keeps regular and synthetic glyphs in distinct LVGL
+	// caches. Measure and render the same heavier outline without changing its
+	// advances, which keeps the character spacing set by the regular font.
+	FT_Error error = FT_Load_Glyph(face, glyph, flags & ~FT_LOAD_RENDER);
+	if (error || face->glyph->format != FT_GLYPH_FORMAT_OUTLINE) {
+		return error;
+	}
+	FT_Pos strength = (FT_Pos)face->size->metrics.y_ppem * 2;
+	error = FT_Outline_Embolden(&face->glyph->outline, strength);
+	return error ? error : FT_Render_Glyph(face->glyph, FT_LOAD_TARGET_MODE(flags));
 }
 
 bool packed_font_available(const char *path) {
