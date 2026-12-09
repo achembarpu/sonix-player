@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 FAKE_DAEMON = """#!/usr/bin/python3
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from socketserver import UnixStreamServer
+from socketserver import ThreadingUnixStreamServer
 import json
 import os
 import sys
@@ -82,6 +82,12 @@ class Handler(BaseHTTPRequestHandler):
             assert self.headers["Content-Length"] == "0"
             with (state / "rebinds").open("a") as log:
                 log.write("1")
+            hold = state / "hold-rebind"
+            if hold.exists():
+                (state / "rebind-held").touch()
+                deadline = time.monotonic() + 1.8
+                while hold.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
             self.send_response(204)
             self.end_headers()
             return
@@ -116,7 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(reply)
         self.end_headers()
 
-with UnixStreamServer(str(control), Handler) as server:
+with ThreadingUnixStreamServer(str(control), Handler) as server:
     server.serve_forever()
 """
 

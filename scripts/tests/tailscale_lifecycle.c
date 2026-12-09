@@ -264,6 +264,16 @@ int main(int argc, char **argv) {
 	assert(access(FIXTURE_STATE "/dial-failed", F_OK) != 0);
 	network = true;
 	tailscale_network_changed();
+	nanosleep(&settling, NULL);
+	assert(access(FIXTURE_STATE "/dial-failed", F_OK) != 0);
+	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 1);
+	touch(FIXTURE_STATE "/hold-rebind");
+	route = true;
+	tailscale_network_changed();
+	wait_for_file(FIXTURE_STATE "/rebind-held");
+	nanosleep(&settling, NULL);
+	assert(access(FIXTURE_STATE "/dial-failed", F_OK) != 0);
+	assert(unlink(FIXTURE_STATE "/hold-rebind") == 0);
 	wait_for_file(FIXTURE_STATE "/dial-failed");
 	touch(FIXTURE_STATE "/dial-ready");
 	assert(pthread_join(dial, NULL) == 0);
@@ -271,14 +281,7 @@ int main(int argc, char **argv) {
 	assert(unlink(FIXTURE_STATE "/dial-ready") == 0);
 	wait_for(TAILSCALE_CONNECTED, false);
 	assert(daemon_pid() == first);
-	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 1);
-	route = true;
-	tailscale_network_changed();
-	for (int i = 0; i < 10 && rebinds.st_size < 2; i++) {
-		nanosleep(&settling, NULL);
-		assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0);
-	}
-	assert(rebinds.st_size == 2);
+	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 2);
 
 	bool cancelled = false;
 	const char *error;
