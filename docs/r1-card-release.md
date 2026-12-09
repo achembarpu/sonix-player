@@ -48,9 +48,12 @@ find Bookerly. Restart Sonix with the card inserted to discover its UI fonts.
 
 Build the firmware with `sonix_firmware_packer.sh --r1-broadcom-only
 --r1-release-key /path/to/release.pub.pem` and the normal Broadcom packaging
-options. Add `--r1-card-fonts ./card-fonts` for the compact build and
-`--r1-rootfs-32k` for the matched 32 KiB trial. The trial and default use
-the same LZO format and kernel. Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
+options. Add `--r1-card-fonts ./card-fonts` for the optional card faces.
+With FontTools installed in the packer environment, `--r1-compact-bold`
+keeps the original bold glyphs used by translations and common scripts,
+and uses synthetic weight on the full regular face for other glyphs.
+Use `--r1-rootfs-32k` for a matched 32 KiB LZO trial with the same kernel.
+Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
 Use the verified official Linux `mipsle` Syncthing executable. Make the
 read-only packages with the corresponding license files.
 
