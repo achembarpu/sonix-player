@@ -1,9 +1,12 @@
 #include "wifi.h"
 #include "tailscale.h"
+#include "wpa_control.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +19,7 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <net/route.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 
@@ -36,7 +40,12 @@
 #define WIFI_STATUS_FILE "/data/wifi_status.txt"
 #define WIFI_NETWORK_FILE "/data/wifi_network.txt"
 
+#ifndef WPA_CTRL_PATH
+#define WPA_CTRL_PATH "/var/run/wpa_supplicant/" WIFI_IFACE
+#endif
+#ifndef WPA_CLI
 #define WPA_CLI "wpa_cli"
+#endif
 #define UDHCPC "udhcpc"
 #define WIFI_ON_SCRIPT "/usr/bin/wifi_on.sh"
 #define WIFI_OFF_SCRIPT "/usr/bin/wifi_off.sh"
@@ -49,28 +58,14 @@
 // previous sweep.
 #define SCAN_SETTLE_MS 3000
 
-// The status poll while the radio is up. Two seconds is fast enough for the
-// status bar's bars to follow the room and cheap enough to ignore: one wpa_cli
-// fork, with the worker asleep in between.
+// The event monitor wakes the worker for link changes. Periodic status
+// still refreshes RSSI, checks DHCP, and covers missed events and legacy
+// firmware without a usable monitor. Bulk transfers need RSSI less often.
 #define STATUS_POLL_MS 2000
-
-// The same poll with the screen off. poll_status() forks wpa_cli, plus a second
-// wpa_cli signal_poll while associated, so a two-second period is up to 3600
-// forks an hour to update an icon nobody is looking at. Ten seconds until
-// standby switches the radio off entirely. Commands do not come through here:
-// they arrive as jobs and wake the thread immediately.
 #define STATUS_POLL_STANDBY_MS 10000
-
-// With the radio off there is nothing to ask anybody.
 #define IDLE_WAIT_MS 300000
 
-// How often the worker asks wpa_cli how things are going. Normally two
-// seconds; slowed right down while something is moving bulk data over the
-// radio, because every one of those polls is a fork of this whole process --
-// and on one core, a page-table copy of the player every two seconds is time
-// the transfer is not getting. The status bar's signal bars lag by a few
-// seconds while a transfer runs, and that is the whole cost.
-static bool g_poll_slow;
+static _Atomic bool g_poll_slow;
 
 void wifi_set_status_poll_slow(bool slow) { g_poll_slow = slow; }
 
@@ -124,7 +119,12 @@ typedef struct {
 #define JOB_QUEUE_LEN 8
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static int wake_fd = -1;
+static int command_fd = -1;
+static int monitor_fd = -1;
+static uint32_t last_monitor_try;
+static bool monitor_attempted;
+static bool link_event_pending;
 static pthread_t worker;
 static bool worker_running;
 
@@ -221,8 +221,8 @@ static int run_argv(char *const argv[], char *out, size_t out_size) {
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-// Runs wpa_cli -i wlan0 with the given arguments, collecting its output.
-static int wpa(char *const *args, int arg_count, char *out, size_t out_size) {
+// Compatibility path for firmware using another supplicant control directory.
+static int wpa_cli(char *const *args, int arg_count, char *out, size_t out_size) {
 	char *argv[12];
 	int n = 0;
 	argv[n++] = (char *)WPA_CLI;
@@ -233,6 +233,66 @@ static int wpa(char *const *args, int arg_count, char *out, size_t out_size) {
 	}
 	argv[n] = NULL;
 	return run_argv(argv, out, out_size);
+}
+
+static void close_monitor(void) {
+	if (monitor_fd >= 0) {
+		send(monitor_fd, "DETACH", sizeof("DETACH") - 1, MSG_DONTWAIT);
+		wpa_control_close(&monitor_fd);
+	}
+}
+
+static wpa_reply_t wpa_native(char *const *args, int count, char *out, size_t size) {
+	char command[512];
+	if (out && size) {
+		out[0] = '\0';
+	}
+	size_t written = strlen(args[0]);
+	if (written >= sizeof(command)) {
+		return WPA_NOT_SENT;
+	}
+	for (size_t i = 0; i < written; i++) {
+		command[i] = (char)toupper((unsigned char)args[0][i]);
+	}
+	command[written] = '\0';
+	for (int i = 1; i < count; i++) {
+		size_t len = strlen(args[i]);
+		if (len >= sizeof(command) - written - 1) {
+			return WPA_NOT_SENT;
+		}
+		command[written++] = ' ';
+		memcpy(command + written, args[i], len + 1);
+		written += len;
+	}
+	bool had_socket = command_fd >= 0;
+	wpa_reply_t reply = wpa_control_request(&command_fd, WPA_CTRL_PATH, command, out, size);
+	if (reply != WPA_REPLIED) {
+		close_monitor();
+	}
+	if (reply == WPA_NOT_SENT && had_socket) {
+		// After a supplicant restart the old datagram peer may be gone.
+		reply = wpa_control_request(&command_fd, WPA_CTRL_PATH, command, out, size);
+	}
+	return reply;
+}
+
+static wpa_reply_t wpa_native1(const char *command, char *out, size_t size) {
+	char *args[] = {(char *)command};
+	return wpa_native(args, 1, out, size);
+}
+
+static int wpa(char *const *args, int count, char *out, size_t size) {
+	wpa_reply_t reply = wpa_native(args, count, out, size);
+	switch (reply) {
+	case WPA_REPLIED:
+		return 0;
+	case WPA_REPLY_LOST:
+		// The command may have changed state before its reply was lost.
+		return -2;
+	case WPA_NOT_SENT:
+		return wpa_cli(args, count, out, size);
+	}
+	return -1;
 }
 
 static int wpa1(const char *a, char *out, size_t out_size) {
@@ -250,12 +310,10 @@ static int wpa4(const char *a, const char *b, const char *c, const char *d, char
 	return wpa(args, 4, out, out_size);
 }
 
-// Whether wpa_cli's answer means the command was taken.
-//
-// wpa_cli exits 0 whatever the supplicant thought of the request: a rejected
-// set_network is a successful run of a program that printed "FAIL". The reply
-// text is the only place the refusal appears, so it has to be read.
-static bool wpa_ok(const char *out) { return out && out[0] && strncmp(out, "FAIL", 4) != 0; }
+// Both control paths can return a reply that explicitly rejects a command.
+static bool wpa_ok(const char *out) {
+	return out && out[0] && strncmp(out, "FAIL", 4) != 0 && strncmp(out, "UNKNOWN COMMAND", 15) != 0;
+}
 
 // Reads a whole small file into the buffer. True when something was read.
 static bool slurp(const char *path, char *buf, size_t size) {
@@ -483,32 +541,39 @@ static bool parse_network_line(char *line, char *ssid, size_t ssid_size, int *id
 }
 
 // ---------------------------------------------------------------------------
-// The readers. Each prefers the file sys_server wrote, which is the stock path
-// and works even where wpa_cli's control socket cannot be opened, and falls
-// back to wpa_cli when the file is missing or stale.
-// ---------------------------------------------------------------------------
+// Direct reads bypass stale snapshots left by sys_server. Keep its file
+// fallback for firmware where the configured control path is different.
+static bool table_reply(const char *text, const char *heading) {
+	return strchr(text, '\t') || strncmp(text, heading, strlen(heading)) == 0;
+}
 
-static void read_scan_results(char *buf, size_t size) {
-	if (slurp(WIFI_RESULT_FILE, buf, size) && strchr(buf, '\t')) {
+static void read_network_table(const char *command, const char *path, const char *heading, char *buf, size_t size) {
+	if (wpa_native1(command, buf, size) == WPA_REPLIED && table_reply(buf, heading)) {
 		return;
 	}
-	wpa1("scan_results", buf, size);
+	if (slurp(path, buf, size) && table_reply(buf, heading)) {
+		return;
+	}
+	char *args[] = {(char *)command};
+	wpa_cli(args, 1, buf, size);
+}
+
+static void read_scan_results(char *buf, size_t size) {
+	read_network_table("scan_results", WIFI_RESULT_FILE, "bssid / frequency / signal level / flags / ssid", buf, size);
 }
 
 static void read_saved_networks(char *buf, size_t size) {
-	if (slurp(WIFI_NETWORK_FILE, buf, size) && strchr(buf, '\t')) {
-		return;
-	}
-	wpa1("list_networks", buf, size);
+	read_network_table("list_networks", WIFI_NETWORK_FILE, "network id / ssid / bssid / flags", buf, size);
 }
 
 static void read_status(char *buf, size_t size) {
-	// sys_server rewrites the status file only when asked, so wpa_cli is the
-	// fresher of the two here and goes first.
-	if (wpa1("status", buf, size) == 0 && strstr(buf, "wpa_state=")) {
+	int result = wpa1("status", buf, size);
+	if (result == 0 && strstr(buf, "wpa_state=")) {
 		return;
 	}
-	slurp(WIFI_STATUS_FILE, buf, size);
+	if (result != -2) {
+		slurp(WIFI_STATUS_FILE, buf, size);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -538,8 +603,8 @@ static void set_op(wifi_op_t op, const char *ssid) {
 	pthread_mutex_unlock(&lock);
 }
 
-// Every operation goes through sys_server first; the direct wpa_cli path is the
-// fallback for a firmware, or a host build, without the daemon.
+// The stock daemon still owns radio power. Its network commands also
+// remain available when neither control client can reach the supplicant.
 static bool have_sysserver(void) {
 	static int cached = -1;
 	if (cached < 0) {
@@ -670,42 +735,82 @@ static void refresh_networks(void) {
 	pthread_mutex_unlock(&lock);
 }
 
+static void open_monitor(void) {
+	uint32_t now = now_ms();
+	if (monitor_fd < 0 && (!monitor_attempted || now - last_monitor_try >= STATUS_POLL_MS)) {
+		monitor_attempted = true;
+		last_monitor_try = now;
+		monitor_fd = wpa_control_monitor(WPA_CTRL_PATH);
+	}
+}
+
+static unsigned wait_events(int duration_ms) {
+	struct pollfd fds[] = {{.fd = wake_fd, .events = POLLIN}, {.fd = monitor_fd, .events = POLLIN}};
+	if (poll(fds, 2, duration_ms) <= 0) {
+		return 0;
+	}
+	if (fds[0].revents & POLLIN) {
+		uint64_t pending;
+		read(wake_fd, &pending, sizeof(pending));
+	}
+	unsigned events = 0;
+	if (fds[1].revents & POLLIN) {
+		events = wpa_control_events(monitor_fd);
+	}
+	if ((events & WPA_EVENT_CLOSED) || (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+		close_monitor();
+		events |= WPA_EVENT_LINK;
+	}
+	link_event_pending |= (events & WPA_EVENT_LINK) != 0;
+	return events;
+}
+
 static void do_scan(void) {
 	char reply[128];
 	char command[64];
 
-	if (have_sysserver()) {
+	open_monitor();
+	wait_events(0); // Discard scan events queued before this request.
+	wpa_reply_t direct = wpa_native1("scan", reply, sizeof(reply));
+	if (direct == WPA_REPLIED && !wpa_ok(reply) && strcmp(reply, "FAIL-BUSY\n") != 0) {
+		return; // A rejected scan must not replace the visible results.
+	}
+	bool daemon = direct == WPA_NOT_SENT && have_sysserver();
+	if (daemon) {
 		snprintf(command, sizeof(command), "WIFI:SCAN:%s", WIFI_IFACE);
 		sysserver_request(command, reply, sizeof(reply));
-	} else {
-		wpa1("scan", NULL, 0);
+	} else if (direct == WPA_NOT_SENT) {
+		char *args[] = {(char *)"scan"};
+		wpa_cli(args, 1, NULL, 0);
 	}
 
-	sleep_ms(SCAN_SETTLE_MS);
+	uint32_t started = now_ms();
+	uint32_t elapsed;
+	while ((elapsed = now_ms() - started) < SCAN_SETTLE_MS) {
+		unsigned events = wait_events(SCAN_SETTLE_MS - (int)elapsed);
+		if (!wifi_get_enabled() || (events & WPA_EVENT_SCAN_FAILED)) {
+			return;
+		}
+		if (events & WPA_EVENT_SCAN_DONE) {
+			break;
+		}
+	}
 
-	// A second pass: sys_server dumps the results the moment it asks for the
-	// scan, so the first file is one sweep behind.
-	if (have_sysserver()) {
-		snprintf(command, sizeof(command), "WIFI:SCAN:%s", WIFI_IFACE);
+	// The stock daemon snapshots results when it requests the scan.
+	if (daemon) {
 		sysserver_request(command, reply, sizeof(reply));
 		sleep_ms(300);
 	}
-
 	refresh_networks();
 }
 
-// The id wpa_supplicant knows this SSID under, or -1.
-//
-// This one asks wpa_cli and only falls back to the file sys_server wrote, which
-// is the opposite of what the list on screen does, and deliberately. The file
-// is rewritten only when a scan is asked for, so between two scans it can name
-// networks under numbers wpa_supplicant has since given to something else --
-// and unlike a row drawn one id out of date, "WIFI:CONNECT:wlan0 3" with a
-// stale 3 joins the wrong network or nothing at all.
+// IDs can change when a saved network is added or removed. Read a fresh
+// table for state-changing operations, even when the displayed list is old.
 static int saved_network_id(const char *ssid) {
 	static char buf[4096];
-	if (!(wpa1("list_networks", buf, sizeof(buf)) == 0 && strchr(buf, '\t'))) {
-		read_saved_networks(buf, sizeof(buf));
+	if (wpa1("list_networks", buf, sizeof(buf)) != 0 ||
+		!table_reply(buf, "network id / ssid / bssid / flags")) {
+		return -1;
 	}
 
 	char *save_line = NULL;
@@ -822,7 +927,7 @@ static bool set_psk(const char *id_text, const char *psk) {
 		wpa4("set_network", id_text, "psk", quoted_value, out, sizeof(out));
 	}
 	if (!wpa_ok(out)) {
-		printf("wifi: wpa_supplicant refused the passphrase (%s)\n", out[0] ? out : "no reply");
+		printf("wifi: wpa_supplicant did not accept the passphrase\n");
 		return false;
 	}
 	return true;
@@ -835,7 +940,7 @@ static bool set_psk(const char *id_text, const char *psk) {
 typedef enum {
 	DIRECT_OK,
 	DIRECT_REFUSED,		// wpa_supplicant said no
-	DIRECT_UNAVAILABLE, // wpa_cli did not run
+	DIRECT_UNAVAILABLE, // no control path could send the operation
 } direct_result_t;
 
 static direct_result_t connect_direct(const char *ssid, const char *psk) {
@@ -847,17 +952,18 @@ static direct_result_t connect_direct(const char *ssid, const char *psk) {
 	if (id < 0) {
 		int rc = wpa1("add_network", out, sizeof(out));
 		if (rc != 0 && !out[0]) {
-			printf("wifi: wpa_cli did not run\n");
-			return DIRECT_UNAVAILABLE;
+			return rc == -2 ? DIRECT_REFUSED : DIRECT_UNAVAILABLE;
 		}
 		if (!wpa_ok(out)) {
 			printf("wifi: add_network failed (%s)\n", out);
 			return DIRECT_REFUSED;
 		}
-		id = atoi(out);
-		if (id < 0) {
+		char *end;
+		long number = strtol(out, &end, 10);
+		if (end == out || (*end && *end != '\n') || number < 0 || number > INT_MAX) {
 			return DIRECT_REFUSED;
 		}
+		id = (int)number;
 		snprintf(id_text, sizeof(id_text), "%d", id);
 
 		quoted(ssid, quoted_value, sizeof(quoted_value));
@@ -896,7 +1002,7 @@ static direct_result_t connect_direct(const char *ssid, const char *psk) {
 		return DIRECT_REFUSED;
 	}
 	wpa1("save_config", out, sizeof(out));
-	printf("wifi: joining \"%s\" through wpa_cli, network %s\n", ssid, id_text);
+	printf("wifi: requested association with network %s\n", id_text);
 	return DIRECT_OK;
 }
 
@@ -908,29 +1014,40 @@ static direct_result_t connect_direct(const char *ssid, const char *psk) {
 // GROUP_HANDSHAKE -- and the wait simply lets it. Only a supplicant that has
 // been sitting in DISCONNECTED or INACTIVE for ASSOC_PARKED_MS without moving
 // counts as one that has stopped trying.
-static bool wait_for_association(bool *saw_handshake) {
+static bool wait_for_association(const char *ssid, bool *saw_handshake) {
 	static char buf[2048];
 	char state[32];
 	char last[32] = "";
-	int parked_ms = 0;
+	uint32_t started = now_ms();
+	uint32_t parked_since = 0;
+	bool parked = false;
 
 	if (saw_handshake) {
 		*saw_handshake = false;
 	}
 
-	for (int elapsed = 0; elapsed < ASSOC_TIMEOUT_MS; elapsed += ASSOC_POLL_MS) {
-		sleep_ms(ASSOC_POLL_MS);
+	while (now_ms() - started < ASSOC_TIMEOUT_MS) {
+		wait_events(ASSOC_POLL_MS);
+		if (!wifi_get_enabled()) {
+			return false;
+		}
 		read_status(buf, sizeof(buf));
 		if (!status_field(buf, "wpa_state", state, sizeof(state))) {
 			continue;
 		}
 		if (strcmp(state, last) != 0) {
-			printf("wifi: wpa_state=%s after %d ms\n", state, elapsed + ASSOC_POLL_MS);
+			printf("wifi: wpa_state=%s after %u ms\n", state, now_ms() - started);
 			snprintf(last, sizeof(last), "%s", state);
 		}
 
 		if (strcmp(state, "COMPLETED") == 0) {
-			return true;
+			char current[WIFI_SSID_MAX];
+			if (status_field(buf, "ssid", current, sizeof(current))) {
+				ssid_unescape(current);
+				if (!strcmp(current, ssid)) {
+					return true;
+				}
+			}
 		}
 		// Reaching the four-way handshake means the access point was there and
 		// answered to this name: whatever goes wrong after it is the key.
@@ -938,13 +1055,17 @@ static bool wait_for_association(bool *saw_handshake) {
 			*saw_handshake = true;
 		}
 		if (strcmp(state, "DISCONNECTED") == 0 || strcmp(state, "INACTIVE") == 0) {
-			parked_ms += ASSOC_POLL_MS;
-			if (parked_ms >= ASSOC_PARKED_MS) {
+			uint32_t now = now_ms();
+			if (!parked) {
+				parked = true;
+				parked_since = now;
+			}
+			if (now - parked_since >= ASSOC_PARKED_MS) {
 				printf("wifi: parked in %s, giving up\n", state);
 				return false;
 			}
 		} else {
-			parked_ms = 0;
+			parked = false;
 		}
 	}
 	printf("wifi: no association within %d ms\n", ASSOC_TIMEOUT_MS);
@@ -1007,16 +1128,9 @@ static void do_connect(const char *ssid, const char *psk) {
 	printf("wifi: joining \"%s\" (%d characters, %s)\n", ssid, (int)strlen(ssid),
 		   has_psk ? "with a passphrase" : "open");
 
-	// wpa_cli first, sys_server second, which is the other way round from every
-	// other request in this file -- and deliberately.
-	//
-	// A connect is the only command that carries text the user typed. Every
-	// other one (WIFI:ON, WIFI:SCAN, WIFI:CONNECT by number) carries an
-	// interface name and an integer, so the daemon's habit of pasting its
-	// arguments into a shell cannot hurt them. Here it can, and the daemon
-	// answers OK to a command it has already mangled. The direct route speaks
-	// to wpa_cli through execv, with no shell anywhere and the quoting done
-	// here, so a name with a #, a space or an accent survives it.
+	// Only the compatibility daemon puts values into a shell command.
+	// Use the binary-safe control socket or the CLI before attempting it.
+	open_monitor();
 	direct_result_t direct = connect_direct(ssid, psk);
 	sent = direct == DIRECT_OK;
 
@@ -1061,7 +1175,7 @@ static void do_connect(const char *ssid, const char *psk) {
 	}
 
 	bool handshake = false;
-	bool associated = wait_for_association(&handshake);
+	bool associated = wait_for_association(ssid, &handshake);
 	if (associated) {
 		request_dhcp();
 	} else {
@@ -1116,6 +1230,17 @@ static bool is_current_network(const char *ssid) {
 }
 
 static void do_disconnect(void) {
+	char out[32];
+	wpa_reply_t direct = wpa_native1("disconnect", out, sizeof(out));
+	if (direct != WPA_NOT_SENT) {
+		bool done = direct == WPA_REPLIED && wpa_ok(out);
+		if (done) {
+			forget_link_state();
+		}
+		set_op(done ? WIFI_OP_OK : WIFI_OP_FAILED, NULL);
+		refresh_networks();
+		return;
+	}
 	if (have_sysserver()) {
 		char command[64];
 		char reply[128];
@@ -1156,20 +1281,27 @@ static void do_forget(const char *ssid) {
 
 	bool was_current = is_current_network(ssid);
 
-	bool done = false;
-	if (have_sysserver()) {
+	char id_text[16];
+	char out[128];
+	snprintf(id_text, sizeof(id_text), "%d", id);
+	char *args[] = {(char *)"remove_network", id_text};
+	wpa_reply_t direct = wpa_native(args, 2, out, sizeof(out));
+	bool done = direct == WPA_REPLIED && wpa_ok(out);
+	if (done) {
+		done = wpa1("save_config", out, sizeof(out)) == 0 && wpa_ok(out);
+	}
+	if (direct == WPA_NOT_SENT && have_sysserver()) {
 		char command[64];
 		char reply[128];
 		snprintf(command, sizeof(command), "WIFI:REMOVE:%s %d", WIFI_IFACE, id);
 		done = sysserver_request(command, reply, sizeof(reply)) == 0;
 	}
 
-	if (!done) {
-		char id_text[16];
-		char out[128];
-		snprintf(id_text, sizeof(id_text), "%d", id);
-		done = wpa2("remove_network", id_text, out, sizeof(out)) == 0;
-		wpa1("save_config", out, sizeof(out));
+	if (!done && direct == WPA_NOT_SENT) {
+		done = wpa_cli(args, 2, out, sizeof(out)) == 0 && wpa_ok(out);
+		if (done) {
+			done = wpa1("save_config", out, sizeof(out)) == 0 && wpa_ok(out);
+		}
 	}
 
 	// Removing a network does not always bring the link down with it -- the
@@ -1226,6 +1358,7 @@ static void poll_status(void) {
 		if (!status.ip[0] && (uint32_t)(now_ms() - last_dhcp) > DHCP_RETRY_MS) {
 			last_dhcp = now_ms();
 			request_dhcp();
+			wifi_interface_address(status.ip, sizeof(status.ip));
 		}
 	}
 
@@ -1279,7 +1412,9 @@ static void post_job(const job_t *job) {
 	if (queue_count < JOB_QUEUE_LEN) {
 		queue[(queue_head + queue_count) % JOB_QUEUE_LEN] = *job;
 		queue_count++;
-		pthread_cond_signal(&wake);
+		uint64_t ready = 1;
+		while (write(wake_fd, &ready, sizeof(ready)) < 0 && errno == EINTR) {
+		}
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -1292,27 +1427,33 @@ static void *wifi_worker(void *arg) {
 
 	for (;;) {
 		job_t job;
-		bool have_job;
-
 		pthread_mutex_lock(&lock);
-		have_job = take_job(&job);
-		if (!have_job) {
-			// Wait for work, but wake often enough to keep the status fresh while
-			// the radio is on. deadline_in_ms() carries the millisecond into
-			// tv_sec: a two-second poll is 2,000,000,000 ns, and adding that
-			// straight to tv_nsec overflows a 32-bit long.
-			struct timespec deadline;
-			deadline_in_ms(&deadline, !g_enabled ? IDLE_WAIT_MS
-												 : (power_screen_is_on() ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS));
-			pthread_cond_timedwait(&wake, &lock, &deadline);
-			have_job = take_job(&job);
-		}
+		bool have_job = take_job(&job);
 		bool enabled = g_enabled;
 		pthread_mutex_unlock(&lock);
+
+		uint32_t poll_period =
+			(power_screen_is_on() && !g_poll_slow) ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS;
+		uint32_t elapsed = now_ms() - last_poll;
+		if (!have_job && !link_event_pending) {
+			if (enabled) {
+				open_monitor();
+			}
+			int wait_ms = !enabled ? IDLE_WAIT_MS : (elapsed >= poll_period ? 0 : (int)(poll_period - elapsed));
+			wait_events(wait_ms);
+			pthread_mutex_lock(&lock);
+			have_job = take_job(&job);
+			enabled = g_enabled;
+			pthread_mutex_unlock(&lock);
+		}
 
 		if (have_job) {
 			switch (job.type) {
 			case JOB_POWER:
+				wpa_control_close(&command_fd);
+				close_monitor();
+				monitor_attempted = false;
+				link_event_pending = false;
 				do_power(job.arg_int != 0);
 				pthread_mutex_lock(&lock);
 				g_power_busy = false;
@@ -1324,6 +1465,8 @@ static void *wifi_worker(void *arg) {
 				}
 				pthread_mutex_unlock(&lock);
 				if (job.arg_int) {
+					open_monitor();
+					last_poll = now_ms();
 					poll_status();
 					do_scan();
 				}
@@ -1338,16 +1481,22 @@ static void *wifi_worker(void *arg) {
 
 			case JOB_CONNECT:
 				do_connect(job.arg_a, job.arg_b);
+				link_event_pending = false;
+				last_poll = now_ms();
 				poll_status();
 				break;
 
 			case JOB_DISCONNECT:
 				do_disconnect();
+				link_event_pending = false;
+				last_poll = now_ms();
 				poll_status();
 				break;
 
 			case JOB_FORGET:
 				do_forget(job.arg_a);
+				link_event_pending = false;
+				last_poll = now_ms();
 				poll_status();
 				break;
 
@@ -1358,9 +1507,9 @@ static void *wifi_worker(void *arg) {
 			continue;
 		}
 
-		uint32_t poll_period =
-			(power_screen_is_on() && !g_poll_slow) ? STATUS_POLL_MS : STATUS_POLL_STANDBY_MS;
-		if (enabled && (uint32_t)(now_ms() - last_poll) >= poll_period) {
+		bool link_event = link_event_pending;
+		link_event_pending = false;
+		if (enabled && (link_event || now_ms() - last_poll >= poll_period)) {
 			last_poll = now_ms();
 			poll_status();
 		}
@@ -1378,23 +1527,24 @@ void wifi_init(void) {
 		return;
 	}
 
-	g_enabled = config_get_int("wireless", "wifi", 0) != 0;
+	g_enabled = config_get_int("wireless", "wifi", 0) != 0 && wifi_available();
+	g_power_busy = g_enabled;
 	g_status.state = WIFI_STATE_OFF;
 
-	if (pthread_create(&worker, NULL, wifi_worker, NULL) != 0) {
+	wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (wake_fd < 0 || pthread_create(&worker, NULL, wifi_worker, NULL) != 0) {
+		wpa_control_close(&wake_fd);
 		fprintf(stderr, "wifi: could not start the worker thread\n");
 		g_enabled = false;
+		g_power_busy = false;
 		return;
 	}
 	pthread_detach(worker);
 	worker_running = true;
 
-	if (g_enabled && wifi_available()) {
+	if (g_enabled) {
 		job_t job = {.type = JOB_POWER, .arg_int = 1};
-		g_power_busy = true;
 		post_job(&job);
-	} else if (g_enabled) {
-		g_enabled = false; // no interface, so the switch must not read as on
 	}
 }
 

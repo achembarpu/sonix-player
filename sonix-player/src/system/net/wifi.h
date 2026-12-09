@@ -5,19 +5,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The wifi radio, driven exactly the way the stock player drives it: every
-// change of state is a request to sys_server (WIFI:ON, WIFI:SCAN,
-// WIFI:SSID_CONNECT, ...), which runs wifi_on.sh and wpa_cli and leaves the
-// answers in /data/wifi_result.txt, /data/wifi_status.txt and
-// /data/wifi_network.txt, which are then read back. Where the daemon is not
-// there (host build, or a firmware without it) the same work is done by hand
-// with the scripts and wpa_cli, so nothing here is a dead end on a PC.
+// sys_server controls radio power. While Wi-Fi is on, Sonix talks to the
+// supplicant directly and listens for link and scan events. The stock daemon
+// and wpa_cli still cover firmware with a different control path.
 //
-// Everything in this file is safe to call from the interface thread: the
-// blocking parts -- the scripts sleep whole seconds, wpa_cli forks -- run on
-// this module's own worker thread, and callers only read a snapshot of what it
-// has found. The UI polls; there are no callbacks.
-
+// The Wi-Fi worker does the blocking work. Interface callers read snapshots
+// or queue state changes.
 #define WIFI_SSID_MAX 64
 #define WIFI_MAX_NETWORKS 40
 
@@ -108,8 +101,8 @@ bool wifi_interface_address(char *out, size_t size);
 bool wifi_has_default_route(void);
 
 // Slows the status poll while something is moving bulk data over the radio.
-// Each poll is a fork of the whole player; on one core they come out of the
-// transfer's throughput. Costs a few seconds of lag on the signal bars.
+// Link events still arrive immediately. The signal bars may take a few
+// more seconds to refresh.
 void wifi_set_status_poll_slow(bool slow);
 
 // Kicks a scan. Results land in the list a few seconds later; the page watches
