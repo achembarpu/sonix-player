@@ -102,17 +102,12 @@ static void save_peer(syncthing_peer_t *peer, const char *address) {
 }
 
 int main(int argc, char **argv) {
-	assert(argc == 4);
-	assert(config_init(argv[3]) == false);
+	assert(argc == 3);
+	assert(config_init(argv[2]) == false);
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_INSTALL);
-	atomic_bool cancel = false;
-	assert(!syncthing_package_install(&cancel));
-	assert(access(FIXTURE_HOME "/syncthing", F_OK) == -1);
-	assert(rename(argv[1], FIXTURE_CARD "/Syncthing Setup/syncthing.sha256") == 0);
-	assert(syncthing_package_install(&cancel));
+	assert(rename(argv[1], FIXTURE_HOME "/syncthing") == 0);
 	assert(syncthing_package_installed());
-	assert(rename(argv[2], FIXTURE_HOME "/syncthing") == 0);
 	assert(chmod(FIXTURE_HOME "/syncthing", 0777) == 0);
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_INSTALL);

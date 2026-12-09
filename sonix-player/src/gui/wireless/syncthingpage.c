@@ -21,7 +21,7 @@ static lv_obj_t *connection, *form, *enabled_row, *enabled_switch, *install_row,
 static lv_obj_t *fields[3], *save_row, *import_row, *feedback, *pair_status, *spinner;
 static lv_obj_t *identity_row, *id_panel, *id_label, *id_qr;
 static keyboard_t *keyboard;
-static bool paired, saving, showing_id;
+static bool paired, saving, showing_id, installing;
 static int form_height, keyboard_height;
 static syncthing_setup_t previous_result;
 
@@ -56,7 +56,8 @@ static void refresh_home(lv_timer_t *timer) {
 		previous_result = result;
 	}
 	bool busy = result == SYNCTHING_SETUP_BUSY;
-	lv_obj_set_hidden(install_row, installed);
+	lv_obj_set_hidden(install_row, installed && !syncthing_package_available());
+	label_text(settingsrow_name_label(install_row), tr(installed ? "addon_update_from_card" : "syncthing_install_from_card"));
 	lv_obj_set_hidden(pair_row, !installed);
 	lv_obj_set_hidden(enabled_row, !installed || !paired);
 	label_text(settingsrow_name_label(pair_row), tr(paired ? "syncthing_edit_connection" : "syncthing_pair_device"));
@@ -67,7 +68,7 @@ static void refresh_home(lv_timer_t *timer) {
 	lv_obj_set_hidden(sync_row, !installed || !paired || !syncthing_enabled());
 	lv_obj_set_state(sync_row, LV_STATE_DISABLED, busy || status < SYNCTHING_CONNECTED ||
 					 status == SYNCTHING_SYNCING || status == SYNCTHING_INDEXING);
-	const char *current = busy ? "syncthing_working" : !installed && result == SYNCTHING_SETUP_ERROR ?
+	const char *current = busy ? "syncthing_working" : installing && result == SYNCTHING_SETUP_ERROR ?
 		"syncthing_package_failed" : labels[status];
 	label_text(home_status, *current ? tr(current) : "");
 	lv_obj_set_hidden(home_status, !*current);
@@ -105,13 +106,14 @@ static void toggle(lv_event_t *event) {
 
 static void install_package(void *unused) {
 	(void)unused;
-	syncthing_setup_request(SYNCTHING_INSTALL_PACKAGE, NULL);
+	installing = syncthing_setup_request(SYNCTHING_INSTALL_PACKAGE, NULL);
 	refresh_home(NULL);
 }
 
 static void install_clicked(lv_event_t *event) {
 	(void)event;
-	confirm_show("syncthing_install_from_card", "syncthing_install_confirm", NULL, install_package, NULL);
+	const char *action = syncthing_package_installed() ? "addon_update_from_card" : "syncthing_install_from_card";
+	confirm_show(action, "syncthing_install_confirm", NULL, install_package, NULL);
 }
 
 static void fill_fields(const syncthing_peer_t *peer) {

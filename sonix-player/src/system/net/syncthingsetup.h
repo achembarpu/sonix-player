@@ -20,6 +20,8 @@ typedef struct {
 } syncthing_peer_t;
 
 bool syncthing_package_installed(void);
+bool syncthing_package_available(void);
+const char *syncthing_executable(void);
 bool syncthing_package_install(const atomic_bool *cancel);
 bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel);
 bool syncthing_peer_validate(syncthing_peer_t *peer, bool *tailnet);
