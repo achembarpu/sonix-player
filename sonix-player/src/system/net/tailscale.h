@@ -19,6 +19,9 @@ typedef enum {
 	TAILSCALE_FAILED,
 	TAILSCALE_FORGETTING,
 	TAILSCALE_FORGET_FAILED,
+	TAILSCALE_INSTALL,
+	TAILSCALE_INSTALLING,
+	TAILSCALE_INSTALL_FAILED,
 } tailscale_state_t;
 
 typedef struct {
@@ -31,6 +34,8 @@ typedef struct {
 
 void tailscale_init(void);
 bool tailscale_available(void);
+bool tailscale_package_available(void);
+bool tailscale_install_package(void);
 bool tailscale_settings_visible(void);
 bool tailscale_enabled(void);
 bool tailscale_set_enabled(bool enabled);

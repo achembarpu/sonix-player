@@ -15,7 +15,7 @@
 
 lv_obj_t *tailscale_screen;
 static lv_obj_t *tailscale_label, *tailscale_switch, *tailscale_qr, *qr_panel, *tailscale_login;
-static lv_obj_t *tailscale_forget_row, *pending_spinner, *identity;
+static lv_obj_t *tailscale_forget_row, *pending_spinner, *identity, *install_row, *toggle_row;
 typedef struct {
 	lv_obj_t *row;
 	lv_obj_t *value;
@@ -48,9 +48,22 @@ static void tailscale_tick(lv_timer_t *timer) {
 		[TAILSCALE_FAILED] = "tailscale_failed",
 		[TAILSCALE_FORGETTING] = "tailscale_forgetting",
 		[TAILSCALE_FORGET_FAILED] = "tailscale_forget_failed",
+		[TAILSCALE_INSTALLING] = "tailscale_installing",
+		[TAILSCALE_INSTALL_FAILED] = "tailscale_install_failed",
 	};
 	tailscale_status_t current;
 	tailscale_get_status(&current);
+	bool busy = current.state == TAILSCALE_INSTALLING;
+	bool available = tailscale_available();
+	bool package = tailscale_package_available();
+	const char *action = available ? "addon_update_from_card" : "syncthing_install_from_card";
+	lv_obj_set_hidden(toggle_row, !available || busy);
+	lv_obj_set_hidden(install_row, busy || (available && !package));
+	lv_obj_set_state(install_row, LV_STATE_DISABLED, !package);
+	lv_obj_t *name = settingsrow_name_label(install_row);
+	if (strcmp(lv_label_get_text(name), tr(action))) {
+		lv_label_set_text(name, tr(action));
+	}
 	if (tailscale_enabled()) {
 		lv_obj_add_state(tailscale_switch, LV_STATE_CHECKED);
 	} else {
@@ -72,9 +85,9 @@ static void tailscale_tick(lv_timer_t *timer) {
 	const char *status_key = labels[current.state];
 	lv_obj_set_hidden(qr_panel, !have_qr);
 	lv_obj_set_hidden(tailscale_label, have_qr || !status_key);
-	lv_obj_set_hidden(pending_spinner, !signing_in);
+	lv_obj_set_hidden(pending_spinner, !signing_in && !busy);
 	lv_obj_set_hidden(tailscale_forget_row, (!current.has_identity && current.state != TAILSCALE_FORGET_FAILED) ||
-					  can_sign_in || signing_in || have_qr || current.state == TAILSCALE_FORGETTING);
+					  can_sign_in || signing_in || busy || have_qr || current.state == TAILSCALE_FORGETTING);
 	set_line(node_name, current.dns_name);
 	set_line(node_ipv4, current.ipv4);
 	set_line(node_ipv6, current.ipv6);
@@ -104,6 +117,20 @@ static void tailscale_toggle(lv_event_t *event) {
 	}
 	clear_login_data(&current, sizeof(current));
 	tailscale_tick(NULL);
+}
+
+static void install_confirmed(void *unused) {
+	(void)unused;
+	if (!tailscale_install_package()) {
+		confirm_notice("Tailscale", "tailscale_install_failed");
+	}
+	tailscale_tick(NULL);
+}
+
+static void install_clicked(lv_event_t *event) {
+	(void)event;
+	const char *action = tailscale_available() ? "addon_update_from_card" : "syncthing_install_from_card";
+	confirm_show(action, "tailscale_install_confirm", NULL, install_confirmed, NULL);
 }
 
 static void tailscale_login_clicked(lv_event_t *event) {
@@ -155,7 +182,8 @@ static void tailscale_page_loaded(lv_event_t *event) {
 	lv_obj_remove_event_cb(tailscale_screen, tailscale_page_loaded);
 	lv_obj_t *rows = settingsrow_page(tailscale_screen, cfg, "Tailscale");
 	lv_obj_set_style_pad_row(rows, 14, 0);
-	settingsrow_toggle(rows, "tailscale_use", &tailscale_switch, tailscale_toggle);
+	toggle_row = settingsrow_toggle(rows, "tailscale_use", &tailscale_switch, tailscale_toggle);
+	install_row = settingsrow_action(rows, "syncthing_install_from_card", install_clicked, NULL);
 	tailscale_label = settingsrow_heading(rows, "");
 	tailscale_login = settingsrow_action(rows, "sign_in", tailscale_login_clicked, NULL);
 	pending_spinner = spinner_create(rows, &icon_loader_big);

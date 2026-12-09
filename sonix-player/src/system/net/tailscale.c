@@ -24,6 +24,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/childfds.h"
 #include "src/system/core/json.h"
+#include "src/system/device/cardaddon.h"
 #include "src/system/net/wifi.h"
 
 #ifndef TAILSCALE_RUN_DIR
@@ -48,6 +49,8 @@ static pthread_once_t init_cond = PTHREAD_ONCE_INIT;
 static pthread_cond_t changed;
 static bool condition_ready, enabled, login, forget_pending, forget_requested, stop_requested;
 static bool shutting_down, worker_started;
+static bool install_requested, installing, install_failed, migrate_on_start;
+static atomic_bool install_cancel;
 static unsigned revision;
 static unsigned wake_serial;
 static bool watching_status;
@@ -354,7 +357,7 @@ bool tailscale_available(void) {
 #ifdef HOST_BUILD
 	return false;
 #else
-	return access(TAILSCALE_DAEMON, X_OK) == 0;
+	return cardaddon_installed(CARDADDON_TAILSCALE) || access(TAILSCALE_DAEMON, X_OK) == 0;
 #endif
 }
 
@@ -413,6 +416,10 @@ static bool saved_identity(void) {
 }
 
 static pid_t start_daemon(void) {
+	const char *binary = cardaddon_installed(CARDADDON_TAILSCALE) ? cardaddon_executable(CARDADDON_TAILSCALE) : TAILSCALE_DAEMON;
+	if (!binary) {
+		return -1;
+	}
 	if (!private_directory(TAILSCALE_STATE_DIR) || !private_directory(TAILSCALE_RUN_DIR)) {
 		return -1;
 	}
@@ -424,7 +431,7 @@ static pid_t start_daemon(void) {
 	} else if (errno != ENOENT) {
 		return -1;
 	}
-	const char *args[] = {TAILSCALE_DAEMON, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR,
+	const char *args[] = {binary, "--tun=userspace-networking", "--statedir=" TAILSCALE_STATE_DIR,
 						  "--state=" STATE_FILE, "--socket=" TAILSCALE_SOCKET, "--no-logs-no-support",
 						  "--socks5-server=" TAILSCALE_LOOPBACK_SOCKS, NULL};
 	// On the R1, a 12 MiB soft limit can leave Go reclaiming memory while
@@ -453,7 +460,7 @@ static pid_t start_daemon(void) {
 			_exit(127);
 		}
 		umask(077);
-		execve(TAILSCALE_DAEMON, (char *const *)args, (char *const *)env);
+		execve(binary, (char *const *)args, (char *const *)env);
 		_exit(127);
 	}
 	return pid;
@@ -712,15 +719,40 @@ static void *daemon_worker(void *unused) {
 		bool share_requested = transfer_wanted;
 		bool sign_in = login;
 		bool enrolled = has_identity;
+		bool requested = install_requested && !shutting_down && !forget_pending;
+		bool migrate = migrate_on_start && run;
+		install_requested = false;
 		unsigned started_at = revision;
 		unsigned woke_at = wake_serial;
 		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
 
+		if (migrate && !tailscale_available() && tailscale_package_available()) {
+			pthread_mutex_lock(&lock);
+			if (revision == started_at && !shutting_down) {
+				requested = installing = true;
+			}
+			pthread_mutex_unlock(&lock);
+		}
+		if (requested) {
+			if (pid > 0) {
+				stop_daemon(pid);
+				pid = -1;
+			}
+			bool ok = cardaddon_install(CARDADDON_TAILSCALE, &install_cancel);
+			pthread_mutex_lock(&lock);
+			installing = false;
+			migrate_on_start = false;
+			install_failed = !ok;
+			pthread_mutex_unlock(&lock);
+			retry = 0;
+		}
+
 		// Hold an enrolled daemon through standby so it can reuse its map
 		// and sessions when the radio returns. A manual Wi-Fi disable
 		// still stops it, and standby never starts a new process.
-		bool wifi_wanted = run && !stopping && wifi_get_enabled_or_parked();
+		bool available = tailscale_available();
+		bool wifi_wanted = run && available && !stopping && wifi_get_enabled_or_parked();
 		bool radio_on = wifi_wanted && wifi_get_enabled();
 		bool wanted = radio_on || (wifi_wanted && enrolled && pid > 0);
 		bool wifi_ready = radio_on && wifi_interface_address(NULL, 0);
@@ -947,8 +979,10 @@ void tailscale_init(void) {
 		forget_pending = forget_requested = true;
 		status.state = start_worker() ? TAILSCALE_FORGETTING : TAILSCALE_FORGET_FAILED;
 	} else if (enabled) {
+		migrate_on_start = cardaddon_supported() && !tailscale_available();
 		reconnect_until = wifi_on ? monotonic_ms() + TAILSCALE_RECONNECT_MS : 0;
-		status.state = tailscale_available() && start_worker() ? TAILSCALE_STARTING : TAILSCALE_FAILED;
+		status.state = (tailscale_available() || migrate_on_start) && start_worker()
+			? TAILSCALE_STARTING : TAILSCALE_FAILED;
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -964,8 +998,27 @@ bool tailscale_settings_visible(void) {
 #ifdef HOST_BUILD
 	return false;
 #else
-	return tailscale_available() || tailscale_enabled() || access(TAILSCALE_STATE_DIR, F_OK) == 0;
+	return cardaddon_supported() || tailscale_available() || tailscale_enabled() || access(TAILSCALE_STATE_DIR, F_OK) == 0;
 #endif
+}
+
+bool tailscale_package_available(void) {
+	return cardaddon_available(CARDADDON_TAILSCALE);
+}
+
+bool tailscale_install_package(void) {
+	pthread_mutex_lock(&lock);
+	bool queued = !installing && !forget_pending && tailscale_package_available() && start_worker();
+	if (queued) {
+		install_requested = installing = true;
+		install_failed = false;
+		atomic_store(&install_cancel, false);
+		login = false;
+		revision++;
+		pthread_cond_signal(&changed);
+	}
+	pthread_mutex_unlock(&lock);
+	return queued;
 }
 
 bool tailscale_set_enabled(bool value) {
@@ -1011,7 +1064,7 @@ bool tailscale_forget(void) {
 		pthread_mutex_unlock(&lock);
 		return true;
 	}
-	bool queued = start_worker() && mark_forget();
+	bool queued = !installing && start_worker() && mark_forget();
 	if (queued) {
 		// Record removal before changing the setting. The marker wins over
 		// an older enabled setting if power fails during either write.
@@ -1088,6 +1141,13 @@ void tailscale_transfer_url(char *out, size_t size) {
 void tailscale_get_status(tailscale_status_t *out) {
 	pthread_mutex_lock(&lock);
 	*out = status;
+	if (installing) {
+		out->state = TAILSCALE_INSTALLING;
+	} else if (install_failed) {
+		out->state = TAILSCALE_INSTALL_FAILED;
+	} else if (cardaddon_supported() && !tailscale_available() && !forget_pending) {
+		out->state = TAILSCALE_INSTALL;
+	}
 	out->has_identity = has_identity;
 	pthread_mutex_unlock(&lock);
 }
@@ -1095,6 +1155,7 @@ void tailscale_get_status(tailscale_status_t *out) {
 void tailscale_shutdown(void) {
 	pthread_mutex_lock(&lock);
 	shutting_down = true;
+	atomic_store(&install_cancel, true);
 	if (worker_started) {
 		pthread_cond_signal(&changed);
 		struct timespec deadline;

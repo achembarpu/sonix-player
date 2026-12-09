@@ -21,6 +21,9 @@ static atomic_bool route = true;
 static atomic_bool radio = true;
 static atomic_bool parked;
 
+bool storage_sd_ready(void) { return false; }
+const char *storage_sd_root(void) { return ""; }
+
 bool wifi_get_enabled(void) { return radio; }
 bool wifi_get_enabled_or_parked(void) { return radio || parked; }
 bool wifi_has_default_route(void) { return route; }
