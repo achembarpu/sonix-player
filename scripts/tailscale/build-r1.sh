@@ -20,11 +20,13 @@ tar -xzf "$work/source.tgz" -C "$work"
 cd "$work/tailscale-$version"
 patch -p1 < "$script_dir/private-dial.patch"
 patch -p1 < "$script_dir/private-transfer.patch"
+patch -p1 < "$script_dir/control-tls-timeout.patch"
 mkdir -p ipn/ipnlocal/sonixtransfer
 cp "$script_dir/transfer/"*.go ipn/ipnlocal/sonixtransfer/
 cp "$script_dir/sonix_transfer.go" "$script_dir/sonix_transfer_test.go" ipn/ipnlocal/
 cp "$script_dir/sonix_transfer_api.go" ipn/localapi/
 cp "$script_dir/sonix_proxy.go" cmd/tailscaled/proxy.go
+cp "$script_dir/sonix_control_tls_test.go" net/dnscache/
 tags=$(go run ./cmd/featuretags --min --add=netstack,nattraversal,tailnetlock,acme,outboundproxy)
 CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -buildvcs=false \
     -tags="$tags" -ldflags="-s -w -X tailscale.com/version.shortStamp=$version -X tailscale.com/version.longStamp=$version" \
