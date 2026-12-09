@@ -1,11 +1,14 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -14,10 +17,11 @@
 #include "src/system/net/syncthing.h"
 #include "src/system/net/tailscale.h"
 
-static bool wifi = true, card = true, tailnet = true, tailnet_online = true;
-static bool connected;
-static unsigned pending, scans;
-static void (*scan_done)(bool);
+static atomic_bool wifi = true, card = true, tailnet = true, tailnet_online = true;
+static atomic_bool connected;
+static atomic_bool emit_item;
+static atomic_uint pending, scans, event_id, progress_calls, event_waiters;
+static _Atomic(void (*)(bool)) scan_done;
 
 #define RECEIPT FIXTURE_CARD "/Syncthing Music/_sonix_playlists/sync-receipt.json"
 
@@ -27,7 +31,42 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 	(void)timeout;
 	(void)status;
 	assert(req->no_redirect && strstr(req->extra_headers, "X-API-Key: "));
+	if (strstr(url, "/rest/events?since=")) {
+		unsigned since = strtoul(strstr(url, "since=") + 6, NULL, 10);
+		int sockets[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+		assert(req->watch_fd);
+		bool current = req->watch_fd(sockets[0], req->watch_context);
+		if (current) {
+			atomic_fetch_add(&event_waiters, 1);
+		}
+		struct pollfd wait = {.fd = sockets[0], .events = POLLIN};
+		for (int i = 0; current && since == event_id && i < 80; i++) {
+			if (poll(&wait, 1, 5) != 0) {
+				current = false;
+			}
+		}
+		req->watch_fd(-1, req->watch_context);
+		close(sockets[0]);
+		close(sockets[1]);
+		if (!current) {
+			return false;
+		}
+		char body[160] = "[]";
+		unsigned id = event_id;
+		if (id != since) {
+			if (atomic_exchange(&emit_item, false)) {
+				snprintf(body, sizeof(body), "[{\"id\":%u,\"type\":\"ItemFinished\","
+						 "\"data\":{\"folder\":\"fixture\",\"item\":\"Album/song.flac\"}}]", id);
+			} else {
+				snprintf(body, sizeof(body), "[{\"id\":%u,\"type\":\"StateChanged\"}]", id);
+			}
+		}
+		*out = strdup(body);
+		return true;
+	}
 	if (strstr(url, "system/connections")) {
+		atomic_fetch_add(&progress_calls, 1);
 		*out = strdup(connected ?
 			"{\"connections\":{\"BAAAAAA-AAAAAA7-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA\":{\"connected\":true}}}" : "{}");
 		return true;
@@ -38,8 +77,23 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 	return true;
 }
 
-bool library_refresh_after_sync(const char *root, void (*finished)(bool)) {
+static void await_status(syncthing_status_t expected) {
+	const struct timespec delay = {.tv_nsec = 5000000};
+	for (int i = 0; i < 500 && syncthing_status() != expected; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(syncthing_status() == expected);
+}
+
+static void signal_progress(void) { atomic_fetch_add(&event_id, 1); }
+
+bool library_refresh_after_sync(const char *root, const char *subtree, void (*finished)(bool)) {
 	assert(!strcmp(root, FIXTURE_CARD));
+	if (scans == 1) {
+		assert(subtree && strcmp(subtree, FIXTURE_CARD "/Syncthing Music/Album") == 0);
+	} else {
+		assert(!subtree);
+	}
 	assert(!scan_done);
 	scan_done = finished;
 	scans++;
@@ -165,39 +219,61 @@ int main(int argc, char **argv) {
 	assert(mkdir(FIXTURE_CARD "/Syncthing Music/_sonix_playlists", 0700) == 0);
 	receipt('1', 'a');
 	syncthing_sync_now();
-	syncthing_poll();
-	check_stopped(proxy);
-	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	int previous = proxy;
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS); // No card-supervisor tick.
+	check_stopped(previous);
 	connected = true;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_CONNECTED && !scans && !syncthing_last_sync());
+	signal_progress();
+	await_status(SYNCTHING_CONNECTED);
+	assert(!scans && !syncthing_last_sync());
 	receipt('2', 'a');
 	pending = 1;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_SYNCING && !scans);
+	signal_progress();
+	await_status(SYNCTHING_SYNCING);
+	assert(!scans);
 	pending = 0;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_SYNCING && !scans);
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_INDEXING && scans == 1);
-	scan_done(true);
-	scan_done = NULL;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_CURRENT && syncthing_last_sync());
+	signal_progress();
+	await_status(SYNCTHING_INDEXING);
+	assert(scans == 1);
+	atomic_exchange(&scan_done, NULL)(true);
+	signal_progress();
+	await_status(SYNCTHING_CURRENT);
+	assert(syncthing_last_sync());
 	receipt('3', 'a');
-	syncthing_poll();
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_CURRENT && scans == 1);
+	signal_progress();
+	await_status(SYNCTHING_SYNCING);
+	await_status(SYNCTHING_CURRENT);
+	assert(scans == 1);
+	const struct timespec delay = {.tv_nsec = 5000000};
+	unsigned waits = event_waiters;
+	for (int i = 0; i < 300 && event_waiters == waits; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(event_waiters > waits);
+	unsigned calls = progress_calls;
+	for (int i = 0; i < 10; i++) {
+		syncthing_poll();
+	}
+	assert(progress_calls == calls);
+	assert(mkdir(FIXTURE_CARD "/Syncthing Music/Album", 0700) == 0);
 	receipt('4', 'b');
-	syncthing_poll();
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_INDEXING && scans == 2);
-	scan_done(false);
-	scan_done = NULL;
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_SYNC_ERROR);
-	syncthing_poll();
-	assert(syncthing_status() == SYNCTHING_SYNC_ERROR && scans == 2);
+	emit_item = true;
+	signal_progress();
+	await_status(SYNCTHING_INDEXING);
+	assert(scans == 2);
+	atomic_exchange(&scan_done, NULL)(false);
+	signal_progress();
+	await_status(SYNCTHING_SYNC_ERROR);
+	assert(scans == 2);
+	receipt('5', 'c');
+	// A skipped event must invalidate the accumulated scope.
+	emit_item = true;
+	atomic_fetch_add(&event_id, 2);
+	await_status(SYNCTHING_INDEXING);
+	assert(scans == 3);
+	atomic_exchange(&scan_done, NULL)(true);
+	signal_progress();
+	await_status(SYNCTHING_CURRENT);
 	card = false;
 	assert(syncthing_release_card());
 	check_stopped(proxy);
