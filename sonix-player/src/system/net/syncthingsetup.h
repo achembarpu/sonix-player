@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
+#include "src/system/device/cardaddon.h"
+
 #ifndef SYNCTHING_HOME
 #define SYNCTHING_HOME "/usr/data/sonix-syncthing"
 #endif
@@ -22,7 +24,7 @@ typedef struct {
 bool syncthing_package_installed(void);
 bool syncthing_package_available(void);
 const char *syncthing_executable(void);
-bool syncthing_package_install(const atomic_bool *cancel);
+cardaddon_result_t syncthing_package_install(const atomic_bool *cancel, cardaddon_prepare_fn prepare);
 bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel);
 bool syncthing_peer_validate(syncthing_peer_t *peer, bool *tailnet);
 bool syncthing_peer_read(syncthing_peer_t *peer);

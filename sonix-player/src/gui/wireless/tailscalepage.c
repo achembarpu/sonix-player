@@ -50,6 +50,7 @@ static void tailscale_tick(lv_timer_t *timer) {
 		[TAILSCALE_FORGET_FAILED] = "tailscale_forget_failed",
 		[TAILSCALE_INSTALLING] = "tailscale_installing",
 		[TAILSCALE_INSTALL_FAILED] = "tailscale_install_failed",
+		[TAILSCALE_INSTALL_NO_SPACE] = "addon_no_space",
 	};
 	tailscale_status_t current;
 	tailscale_get_status(&current);

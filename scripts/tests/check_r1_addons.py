@@ -10,11 +10,32 @@ import tempfile
 REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "scripts/r1/prepare-r1-card"
 SOURCE = """
+#include <assert.h>
+#include <stdlib.h>
+#include <sys/statvfs.h>
 #include "src/system/device/cardaddon.h"
 bool storage_sd_ready(void) { return true; }
 const char *storage_sd_root(void) { return TEST_CARD; }
+int __real_fstatvfs(int fd, struct statvfs *space);
+int __wrap_fstatvfs(int fd, struct statvfs *space) {
+    static unsigned calls;
+    const char *limit = getenv("SONIX_TEST_SPACE");
+    if (limit && ++calls >= strtoul(limit, NULL, 10)) {
+        *space = (struct statvfs){.f_frsize = 4096, .f_bavail = 2};
+        return 0;
+    }
+    return __real_fstatvfs(fd, space);
+}
+static bool prepare(void *context) {
+    unsigned *calls = context;
+    ++*calls;
+    return true;
+}
 int main(void) {
-    return cardaddon_install(CARDADDON_SYNCTHING, 0) ? 0 : 1;
+    unsigned calls = 0;
+    cardaddon_result_t result = cardaddon_install(CARDADDON_SYNCTHING, 0, prepare, &calls);
+    assert(calls == (result == CARDADDON_OK ? 1u : 0u));
+    return result == CARDADDON_OK ? 0 : result == CARDADDON_NO_SPACE ? 2 : 1;
 }
 """
 
@@ -52,7 +73,7 @@ def main():
         run(os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I.",
             f'-DCARDADDON_KEY="{pub}"', f'-DCARDADDON_STATE="{addons}"', f'-DTEST_CARD="{card}"',
             f'-DSYNCTHING_HOME="{home}"', fixture, "src/system/device/cardaddon.c",
-            "src/system/core/sha256.c", "-ldl", "-o", exe, cwd=REPO / "sonix-player")
+            "src/system/core/sha256.c", "-Wl,--wrap=fstatvfs", "-ldl", "-o", exe, cwd=REPO / "sonix-player")
 
         legacy, identity = home / "syncthing", home / "key.pem"
         legacy.write_bytes(b"installed executable")
@@ -70,6 +91,17 @@ def main():
 
         signed.write_bytes(signature)
         run(*stage, "--only", "syncthing")
+        installed = addons / "syncthing.squashfs"
+        installed.write_bytes(b"hsqs previous installed image")
+        installed.chmod(0o600)
+        # Reject both an initial shortfall and a later space decrease before
+        # publishing, without touching either form of the existing executable.
+        for call in ("1", "2"):
+            env = dict(os.environ, SONIX_TEST_SPACE=call)
+            assert subprocess.run([exe], env=env).returncode == 2
+            assert installed.read_bytes() == b"hsqs previous installed image"
+            assert legacy.read_bytes() == b"installed executable"
+            assert not (addons / ".syncthing.squashfs.new").exists()
         run(exe)
         run(exe)
         assert (addons / "syncthing.squashfs").read_bytes() == image.read_bytes()
@@ -77,7 +109,7 @@ def main():
         assert not legacy.exists()
         assert identity.read_bytes() == b"fixture device credential"
 
-    print("PASS signed staging, corruption rejection, replacement and preserved identity")
+    print("PASS signed staging, low-space and corruption rejection, replacement and preserved identity")
 
 
 if __name__ == "__main__":

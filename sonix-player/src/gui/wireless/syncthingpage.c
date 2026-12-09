@@ -68,8 +68,14 @@ static void refresh_home(lv_timer_t *timer) {
 	lv_obj_set_hidden(sync_row, !installed || !paired || !syncthing_enabled());
 	lv_obj_set_state(sync_row, LV_STATE_DISABLED, busy || status < SYNCTHING_CONNECTED ||
 					 status == SYNCTHING_SYNCING || status == SYNCTHING_INDEXING);
-	const char *current = busy ? "syncthing_working" : installing && result == SYNCTHING_SETUP_ERROR ?
-		"syncthing_package_failed" : labels[status];
+	const char *current = labels[status];
+	if (busy) {
+		current = "syncthing_working";
+	} else if (installing && result == SYNCTHING_SETUP_NO_SPACE) {
+		current = "addon_no_space";
+	} else if (installing && result == SYNCTHING_SETUP_ERROR) {
+		current = "syncthing_package_failed";
+	}
 	label_text(home_status, *current ? tr(current) : "");
 	lv_obj_set_hidden(home_status, !*current);
 	time_t last = syncthing_last_sync();

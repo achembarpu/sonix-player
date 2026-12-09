@@ -213,48 +213,91 @@ static bool room_for(int dir, off_t bytes) {
 		   (unsigned long long)space.f_bavail * space.f_frsize >= USERDATA_RESERVE + (unsigned long long)bytes;
 }
 
-bool cardaddon_install(cardaddon_t id, const atomic_bool *cancel) {
+static cardaddon_result_t install_verified(cardaddon_t id, int source, const char *checksum,
+											 const atomic_bool *cancel, cardaddon_prepare_fn prepare, void *context) {
+	const struct addon *addon = &addons[id];
+	int dir = open(CARDADDON_STATE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir < 0) {
+		return CARDADDON_ERROR;
+	}
+	cardaddon_result_t result = CARDADDON_ERROR;
+	struct stat st;
+	char temp[64];
+	snprintf(temp, sizeof(temp), ".%s.new", addon->filename);
+	if ((unlinkat(dir, temp, 0) != 0 && errno != ENOENT) || fstat(source, &st) != 0 ||
+		(cancel && atomic_load(cancel))) {
+		goto done;
+	}
+
+	// UBIFS reports logical file blocks even for compressed files. Counting
+	// the old executable as free could therefore overstate available space.
+	if (!room_for(dir, st.st_size)) {
+		result = CARDADDON_NO_SPACE;
+		goto done;
+	}
+
+	int output = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+	if (output < 0) {
+		result = errno == ENOSPC ? CARDADDON_NO_SPACE : CARDADDON_ERROR;
+		goto done;
+	}
+	errno = 0;
+	bool copied = transfer(source, output, checksum, cancel) && fsync(output) == 0;
+	int copy_error = copied ? 0 : errno;
+	if (close(output) != 0 && copied) {
+		copied = false;
+		copy_error = errno;
+	}
+	if (!copied) {
+		result = copy_error == ENOSPC ? CARDADDON_NO_SPACE : CARDADDON_ERROR;
+		goto remove_temp;
+	}
+	if (!room_for(dir, 0)) {
+		result = CARDADDON_NO_SPACE;
+		goto remove_temp;
+	}
+	if ((cancel && atomic_load(cancel)) || (prepare && !prepare(context))) {
+		goto remove_temp;
+	}
+
+	bool unmounted = (lstat(addon->mountpoint, &st) < 0 && errno == ENOENT) ||
+					 umount2(addon->mountpoint, 0) == 0 || errno == EINVAL;
+	if (!unmounted || renameat(dir, temp, AT_FDCWD, addon->image) != 0 || fsync(dir) != 0) {
+		goto remove_temp;
+	}
+	if (id == CARDADDON_SYNCTHING && unlink(SYNCTHING_HOME "/syncthing") != 0 && errno != ENOENT) {
+		fprintf(stderr, "syncthing: could not reclaim the superseded executable\n");
+	}
+	result = CARDADDON_OK;
+
+remove_temp:
+	unlinkat(dir, temp, 0);
+done:
+	close(dir);
+	return result;
+}
+
+cardaddon_result_t cardaddon_install(cardaddon_t id, const atomic_bool *cancel,
+									 cardaddon_prepare_fn prepare, void *context) {
 	const struct addon *addon = &addons[id];
 	int package = open_package(addon);
 	if (package < 0) {
-		return false;
+		return CARDADDON_ERROR;
 	}
 	char checksum[SHA256_HEX_LEN];
 	int source = load_checksum(package, addon, checksum) ? open_regular(package, addon->filename, MAX_PACKAGE) : -1;
 	close(package);
 	if (source < 0) {
-		return false;
+		return CARDADDON_ERROR;
 	}
-	bool ok = false;
-	if (transfer(source, -1, checksum, cancel) && lseek(source, 0, SEEK_SET) == 0 && private_directory(CARDADDON_STATE)) {
-		int dir = open(CARDADDON_STATE, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-		struct stat st;
-		bool unmounted = (lstat(addon->mountpoint, &st) < 0 && errno == ENOENT) ||
-						 umount2(addon->mountpoint, 0) == 0 || errno == EINVAL;
-		if (dir >= 0 && unmounted && fstat(source, &st) == 0 && !(cancel && atomic_load(cancel))) {
-			// A verified card package is the source for retry if the copy is interrupted.
-			bool removed = unlink(addon->image) == 0 || errno == ENOENT;
-			if (removed && id == CARDADDON_SYNCTHING) {
-				removed = unlink(SYNCTHING_HOME "/syncthing") == 0 || errno == ENOENT;
-			}
-			char temp[64];
-			snprintf(temp, sizeof(temp), ".%s.new", addon->filename);
-			bool cleared = unlinkat(dir, temp, 0) == 0 || errno == ENOENT;
-			int output = removed && cleared && room_for(dir, st.st_size)
-				? openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) : -1;
-			if (output >= 0) {
-				ok = transfer(source, output, checksum, cancel) && fsync(output) == 0 && room_for(dir, 0);
-				ok = close(output) == 0 && ok;
-				ok = ok && renameat(dir, temp, AT_FDCWD, addon->image) == 0 && fsync(dir) == 0;
-				unlinkat(dir, temp, 0);
-			}
-		}
-		if (dir >= 0) {
-			close(dir);
-		}
+	cardaddon_result_t result = CARDADDON_ERROR;
+	if (private_directory(CARDADDON_STATE)) {
+		// Copy and verify the signed digest in one pass into a private
+		// temporary file. Only a verified, synced file can replace the binary.
+		result = install_verified(id, source, checksum, cancel, prepare, context);
 	}
 	close(source);
-	return ok;
+	return result;
 }
 
 const char *cardaddon_executable(cardaddon_t id) {

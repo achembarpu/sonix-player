@@ -22,6 +22,7 @@ typedef enum {
 	TAILSCALE_INSTALL,
 	TAILSCALE_INSTALLING,
 	TAILSCALE_INSTALL_FAILED,
+	TAILSCALE_INSTALL_NO_SPACE,
 } tailscale_state_t;
 
 typedef struct {

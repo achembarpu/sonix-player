@@ -49,7 +49,8 @@ static pthread_once_t init_cond = PTHREAD_ONCE_INIT;
 static pthread_cond_t changed;
 static bool condition_ready, enabled, login, forget_pending, forget_requested, stop_requested;
 static bool shutting_down, worker_started;
-static bool install_requested, installing, install_failed, migrate_on_start;
+static bool install_requested, installing, migrate_on_start;
+static cardaddon_result_t install_result = CARDADDON_OK;
 static atomic_bool install_cancel;
 static unsigned revision;
 static unsigned wake_serial;
@@ -703,6 +704,15 @@ static bool current_revision(unsigned started_at) {
 	return current;
 }
 
+static bool stop_for_install(void *context) {
+	pid_t *pid = context;
+	if (*pid > 0) {
+		stop_daemon(*pid);
+		*pid = -1;
+	}
+	return true;
+}
+
 static void *daemon_worker(void *unused) {
 	(void)unused;
 	pid_t pid = -1;
@@ -735,15 +745,11 @@ static void *daemon_worker(void *unused) {
 			pthread_mutex_unlock(&lock);
 		}
 		if (requested) {
-			if (pid > 0) {
-				stop_daemon(pid);
-				pid = -1;
-			}
-			bool ok = cardaddon_install(CARDADDON_TAILSCALE, &install_cancel);
+			cardaddon_result_t result = cardaddon_install(CARDADDON_TAILSCALE, &install_cancel, stop_for_install, &pid);
 			pthread_mutex_lock(&lock);
 			installing = false;
 			migrate_on_start = false;
-			install_failed = !ok;
+			install_result = result;
 			pthread_mutex_unlock(&lock);
 			retry = 0;
 		}
@@ -1011,7 +1017,7 @@ bool tailscale_install_package(void) {
 	bool queued = !installing && !forget_pending && tailscale_package_available() && start_worker();
 	if (queued) {
 		install_requested = installing = true;
-		install_failed = false;
+		install_result = CARDADDON_OK;
 		atomic_store(&install_cancel, false);
 		login = false;
 		revision++;
@@ -1143,7 +1149,9 @@ void tailscale_get_status(tailscale_status_t *out) {
 	*out = status;
 	if (installing) {
 		out->state = TAILSCALE_INSTALLING;
-	} else if (install_failed) {
+	} else if (install_result == CARDADDON_NO_SPACE) {
+		out->state = TAILSCALE_INSTALL_NO_SPACE;
+	} else if (install_result == CARDADDON_ERROR) {
 		out->state = TAILSCALE_INSTALL_FAILED;
 	} else if (cardaddon_supported() && !tailscale_available() && !forget_pending) {
 		out->state = TAILSCALE_INSTALL;

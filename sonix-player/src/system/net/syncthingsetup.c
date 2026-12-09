@@ -80,9 +80,12 @@ static bool sync_directory(void) {
 	return ok;
 }
 
-bool syncthing_package_install(const atomic_bool *cancel) {
-	return (mkdir(SYNCTHING_HOME, 0700) == 0 || errno == EEXIST) &&
-		   private_path(SYNCTHING_HOME, 0700, true) && cardaddon_install(CARDADDON_SYNCTHING, cancel);
+cardaddon_result_t syncthing_package_install(const atomic_bool *cancel, cardaddon_prepare_fn prepare) {
+	if ((mkdir(SYNCTHING_HOME, 0700) != 0 && errno != EEXIST) ||
+		!private_path(SYNCTHING_HOME, 0700, true)) {
+		return CARDADDON_ERROR;
+	}
+	return cardaddon_install(CARDADDON_SYNCTHING, cancel, prepare, NULL);
 }
 
 static bool valid_id(const char *id) {

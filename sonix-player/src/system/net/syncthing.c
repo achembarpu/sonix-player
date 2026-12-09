@@ -345,6 +345,11 @@ syncthing_setup_t syncthing_setup_result(char id[SYNCTHING_ID_SIZE]) {
 	return result;
 }
 
+static bool stop_for_install(void *unused) {
+	(void)unused;
+	return stop_locked();
+}
+
 static void setup_locked(void) {
 	pthread_mutex_lock(&setup_lock);
 	if (setup_state != SYNCTHING_SETUP_BUSY) {
@@ -358,8 +363,13 @@ static void setup_locked(void) {
 	pthread_mutex_unlock(&setup_lock);
 
 	bool ok = !atomic_load(&setup_cancel);
+	syncthing_setup_t failure = SYNCTHING_SETUP_ERROR;
 	if (ok && action == SYNCTHING_INSTALL_PACKAGE) {
-		ok = stop_locked() && syncthing_package_install(&setup_cancel);
+		cardaddon_result_t installed = syncthing_package_install(&setup_cancel, stop_for_install);
+		ok = installed == CARDADDON_OK;
+		if (installed == CARDADDON_NO_SPACE) {
+			failure = SYNCTHING_SETUP_NO_SPACE;
+		}
 		if (ok) {
 			id[0] = '\0';
 			profile_loaded = false;
@@ -385,7 +395,7 @@ static void setup_locked(void) {
 	if (id[0]) {
 		memcpy(device_id, id, sizeof(id));
 	}
-	setup_state = ok ? SYNCTHING_SETUP_DONE : SYNCTHING_SETUP_ERROR;
+	setup_state = ok ? SYNCTHING_SETUP_DONE : failure;
 	pthread_mutex_unlock(&setup_lock);
 }
 
