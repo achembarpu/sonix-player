@@ -11,7 +11,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "src/system/db/sqlite3.h"
+#include "src/system/db/thumbcache.h"
 
 #include "src/system/library/albumart.h"
 #include "src/system/streaming/podcastcache.h"
@@ -1813,8 +1813,8 @@ void cover_free(cover_image_t *img) {
 // cleaning up are both slow and every entry costs a directory entry. It is a
 // single SQLite file named thumbnails under .local, alongside library.db. The
 // key is a hash of path + size + mtime + source size, so replacing a cover
-// invalidates its entry by itself; the value is the pixels, or an empty row
-// meaning nothing was found there.
+// invalidates its entry by itself. The row points to shared pixels or records
+// that nothing was found there.
 // ---------------------------------------------------------------------------
 
 // The largest thumbnail kept in the thumbs table; the player's own cover has a
@@ -1834,6 +1834,7 @@ void cover_free(cover_image_t *img) {
 #define THUMB_NONE_EPOCH 3
 
 static sqlite3 *thumb_db;
+static sqlite3_stmt *thumb_read;
 // The thumbnail worker writes while the GUI thread may be reading, and a card
 // change closes and reopens the database under both: one connection, guarded by
 // this lock.
@@ -1843,6 +1844,8 @@ static pthread_mutex_t thumb_db_lock = PTHREAD_MUTEX_INITIALIZER;
 // deleted from under it is noticed (see cover_cache_reopen_if_replaced).
 static char thumb_db_base[512];
 static char thumb_db_path[512];
+static size_t thumb_db_budget;
+static unsigned thumb_jobs;
 static file_identity_t thumb_db_identity;
 
 // Everything the player keeps beside the user's music lives under one hidden
@@ -1879,19 +1882,11 @@ static void thumb_wipe_old_dir(const char *dir) {
 // smoother scrolling.
 static bool thumb_db_prepare_schema(sqlite3 *db) {
 	char *err = NULL;
-	if (sqlite3_exec(db,
-					 "PRAGMA synchronous=OFF;"
-					 // SQLite's own default is 2 MB of page cache per
-					 // connection, which browsing one big folder fills and
-					 // keeps filled for the rest of the session. Every other
-					 // database in the player (library, audiobooks,
-					 // subscriptions, radio) asks for 64 to 256 kB.
-					 "PRAGMA cache_size=-256;"
-					 "CREATE TABLE IF NOT EXISTS thumbs("
-					 " key TEXT PRIMARY KEY,"
-					 " w INTEGER NOT NULL,"
-					 " h INTEGER NOT NULL,"
-					 " pixels BLOB);"
+	// SQLite's default page cache is 2 MB per connection. A large browse
+	// should not keep that much memory pinned on this player.
+	if (sqlite3_exec(db, "PRAGMA synchronous=OFF; PRAGMA cache_size=-256;", NULL, NULL, &err) == SQLITE_OK &&
+		thumbcache_prepare(db) &&
+		sqlite3_exec(db,
 					 // The EPUB shelf's covers, with the title read from the
 					 // same opening of the book (see cover_book_cached).
 					 "CREATE TABLE IF NOT EXISTS books("
@@ -1966,7 +1961,11 @@ static bool try_cache_db(const char *base) {
 	if (!thumb_db_prepare_schema(db)) {
 		// A corrupt database, typically a card pulled mid-write, does not heal:
 		// delete the file and start clean, since it is only a cache.
+		int error = sqlite3_errcode(db);
 		sqlite3_close(db);
+		if (error != SQLITE_CORRUPT && error != SQLITE_NOTADB) {
+			return false;
+		}
 		unlink(path);
 		db = NULL;
 		if (sqlite3_open(path, &db) != SQLITE_OK || !thumb_db_prepare_schema(db)) {
@@ -1976,6 +1975,8 @@ static bool try_cache_db(const char *base) {
 	}
 
 	thumb_db = db;
+	thumb_db_budget = (strcmp(base, "/tmp") == 0 ? 2 : 64) * 1024 * 1024;
+	thumb_jobs = 0;
 	snprintf(thumb_db_base, sizeof(thumb_db_base), "%s", base);
 	snprintf(thumb_db_path, sizeof(thumb_db_path), "%s", path);
 	file_identity_read(path, &thumb_db_identity);
@@ -1983,12 +1984,18 @@ static bool try_cache_db(const char *base) {
 	return true;
 }
 
+static void thumb_db_close(void) {
+	sqlite3_finalize(thumb_read);
+	thumb_read = NULL;
+	sqlite3_close(thumb_db);
+	thumb_db = NULL;
+}
+
 void cover_cache_reopen_if_replaced(void) {
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db && thumb_db_path[0] && file_identity_changed(thumb_db_path, &thumb_db_identity)) {
 		printf("cover: %s was deleted or replaced; opening it again\n", thumb_db_path);
-		sqlite3_close(thumb_db);
-		thumb_db = NULL;
+		thumb_db_close();
 		char base[sizeof(thumb_db_base)];
 		snprintf(base, sizeof(base), "%s", thumb_db_base);
 		if (!try_cache_db(base) && !try_cache_db("/tmp")) {
@@ -2002,8 +2009,7 @@ void cover_set_cache_dir(const char *sd_root) {
 	pthread_mutex_lock(&thumb_db_lock);
 
 	if (thumb_db) {
-		sqlite3_close(thumb_db);
-		thumb_db = NULL;
+		thumb_db_close();
 	}
 
 	bool ok = sd_root && sd_root[0] && try_cache_db(sd_root);
@@ -2100,8 +2106,11 @@ static bool thumb_db_load(const char *key, cover_image_t *out, bool *has_image) 
 		return false;
 	}
 
-	sqlite3_stmt *stmt = NULL;
-	if (sqlite3_prepare_v2(thumb_db, "SELECT w, h, pixels FROM thumbs WHERE key = ?1", -1, &stmt, NULL) == SQLITE_OK) {
+	if (!thumb_read) {
+		sqlite3_prepare_v2(thumb_db, "SELECT w, h, pixels FROM thumbs WHERE key = ?1", -1, &thumb_read, NULL);
+	}
+	sqlite3_stmt *stmt = thumb_read;
+	if (stmt) {
 		sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
 		if (sqlite3_step(stmt) == SQLITE_ROW) {
 			int w = sqlite3_column_int(stmt, 0);
@@ -2117,41 +2126,34 @@ static bool thumb_db_load(const char *key, cover_image_t *out, bool *has_image) 
 				hit = true;
 			}
 		}
-		sqlite3_finalize(stmt);
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
 	}
 
 	pthread_mutex_unlock(&thumb_db_lock);
 	return hit;
 }
 
-// A single write, made atomic by SQLite: no more .tmp file and rename, since
-// the database journal does the same job.
-static void thumb_db_store(const char *key, const cover_image_t *img, bool has_image) {
+static void thumb_db_store(const char *key, const cover_image_t *img, bool has_image, const char *picture_key) {
 	pthread_mutex_lock(&thumb_db_lock);
-	if (!thumb_db) {
-		pthread_mutex_unlock(&thumb_db_lock);
-		return;
-	}
-
-	sqlite3_stmt *stmt = NULL;
-	if (sqlite3_prepare_v2(thumb_db, "INSERT OR REPLACE INTO thumbs(key, w, h, pixels) VALUES(?1, ?2, ?3, ?4)", -1,
-						   &stmt, NULL) == SQLITE_OK) {
-		sqlite3_bind_text(stmt, 1, key, -1, SQLITE_STATIC);
-		if (has_image && img->pixels) {
-			int w = (int)img->dsc.header.w;
-			int h = (int)img->dsc.header.h;
-			sqlite3_bind_int(stmt, 2, w);
-			sqlite3_bind_int(stmt, 3, h);
-			sqlite3_bind_blob(stmt, 4, img->pixels, (int)((size_t)w * h * 2), SQLITE_STATIC);
-		} else {
-			sqlite3_bind_int(stmt, 2, 0);
-			sqlite3_bind_int(stmt, 3, THUMB_NONE_EPOCH);
-			sqlite3_bind_null(stmt, 4);
+	if (thumb_db) {
+		bool picture = has_image && img->pixels;
+		int w = picture ? (int)img->dsc.header.w : 0;
+		int h = picture ? (int)img->dsc.header.h : THUMB_NONE_EPOCH;
+		if (!picture || !picture_key || !picture_key[0] || !thumbcache_alias(thumb_db, key, picture_key)) {
+			thumbcache_store(thumb_db, key, w, h, picture ? img->pixels : NULL);
 		}
-		sqlite3_step(stmt); // a failure here only costs a future re-decode
-		sqlite3_finalize(stmt);
 	}
+	pthread_mutex_unlock(&thumb_db_lock);
+}
 
+// Keep migrations and pruning on the thumbnail worker. Warm lookups on the
+// UI thread never write to the card.
+static void thumb_db_worker_maintenance(void) {
+	pthread_mutex_lock(&thumb_db_lock);
+	if (thumb_db && ++thumb_jobs % 16 == 0) {
+		thumbcache_maintain(thumb_db, thumb_db_budget);
+	}
 	pthread_mutex_unlock(&thumb_db_lock);
 }
 
@@ -2225,7 +2227,7 @@ static bool thumb_picture_lookup(void *ctx, const albumart_t *art, cover_image_t
 		return true;
 	}
 	if (thumb_shrink_cached(id, pic->box, outs)) {
-		thumb_db_store(pic->key, outs, true);
+		thumb_db_store(pic->key, outs, true, NULL);
 		return true;
 	}
 	return false;
@@ -2234,7 +2236,7 @@ static bool thumb_picture_lookup(void *ctx, const albumart_t *art, cover_image_t
 static void thumb_picture_store(void *ctx, const cover_image_t *outs) {
 	thumb_picture_t *pic = ctx;
 	if (pic->key[0]) {
-		thumb_db_store(pic->key, outs, true);
+		thumb_db_store(pic->key, outs, true, NULL);
 	}
 }
 
@@ -2248,19 +2250,24 @@ static void thumb_picture_store(void *ctx, const cover_image_t *outs) {
 // the same picture at the same size is taken instead. A picture key is only
 // written for the bytes an image was actually built from, so the answer is
 // the one the decode would have given.
-static cover_build_t thumb_build_track(const char *path, int size, cover_image_t *out) {
+static cover_build_t thumb_build_track(const char *path, int size, cover_image_t *out, char picture_key[40]) {
 	image_request_t req = {.w = size, .h = size, .fit = COVER_FIT_CONTAIN, .backdrop = false};
 	if (size > THUMB_DISK_MAX_SIZE) {
 		return build_from_sources(path, false, &req, 1, out);
 	}
 	thumb_picture_t pic = {.box = size};
 	cover_source_hook_t hook = {.lookup = thumb_picture_lookup, .store = thumb_picture_store, .ctx = &pic};
-	return build_from_sources_at(path, false, &req, 1, out, NULL, &hook);
+	cover_build_t built = build_from_sources_at(path, false, &req, 1, out, NULL, &hook);
+	if (built == COVER_BUILD_OK) {
+		memcpy(picture_key, pic.key, sizeof(pic.key));
+	}
+	return built;
 }
 
-static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size, cover_image_t *out) {
+static cover_build_t thumb_load_uncached(const char *path, bool is_dir, int size, cover_image_t *out,
+										char picture_key[40]) {
 	if (!is_dir) {
-		return thumb_build_track(path, size, out);
+		return thumb_build_track(path, size, out, picture_key);
 	}
 	image_request_t req = {.w = size, .h = size, .fit = COVER_FIT_CONTAIN, .backdrop = false};
 	return build_from_sources(path, is_dir, &req, 1, out);
@@ -2283,6 +2290,7 @@ bool cover_thumb_cached(const char *path, int size, cover_image_t *out) {
 
 bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
+	thumb_db_worker_maintenance();
 
 	// A track answers for itself: its embedded art, or a cover file next to it.
 	// Asking the folder first -- the "an album shares one picture" shortcut --
@@ -2303,7 +2311,8 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 		}
 	}
 
-	cover_build_t built = thumb_load_uncached(path, is_dir, size, out);
+	char picture_key[40] = "";
+	cover_build_t built = thumb_load_uncached(path, is_dir, size, out, picture_key);
 
 	// "There is no artwork here" is worth storing too: a folder without any is
 	// otherwise rescanned from scratch every time it scrolls past.
@@ -2314,7 +2323,7 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 	// size and mtime, so nothing would ever invalidate the entry. Storing a
 	// failure would leave that track without a cover for good.
 	if (cacheable && built != COVER_BUILD_FAILED) {
-		thumb_db_store(key, out, built == COVER_BUILD_OK);
+		thumb_db_store(key, out, built == COVER_BUILD_OK, picture_key);
 	}
 
 	return built == COVER_BUILD_OK;
