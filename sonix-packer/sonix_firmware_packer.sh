@@ -1158,7 +1158,7 @@ build_one() {
 		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
 		mkdir -p "$SQUASH_DIR/usr/share/tailscale"
 		install -m 644 "$SCRIPT_DIR/tailscaled.LICENSE" "$SQUASH_DIR/usr/share/tailscale/LICENSE"
-		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 16K -Xcompression-level 9 -all-root > /dev/null
 	else
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
 	fi
