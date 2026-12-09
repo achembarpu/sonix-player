@@ -14,6 +14,27 @@ FILES = {
     "tailscale": ("tailscale.squashfs", "tailscale-r1-v1", "Tailscale Setup"),
     "syncthing": ("syncthing.squashfs", "syncthing-r1-v1", "Syncthing Setup"),
 }
+FONT_NAMES = ("japanese-bold.otf", "korean-bold.otf", "Bookerly-Regular.ttf", "Bookerly-Italic.ttf",
+              "Bookerly-Bold.ttf", "Bookerly-BoldItalic.ttf")
+OPTIONS = (*FILES, "fonts")
+
+
+def artifacts(options):
+    for option in dict.fromkeys(options):
+        if option == "fonts":
+            for name in FONT_NAMES:
+                yield option, name, f"font-r1-{name}", ".local/fonts/sonix"
+        else:
+            yield option, *FILES[option]
+
+
+def card_destination(card, relative):
+    for part in Path(relative).parts:
+        card = card / part
+        if card.is_symlink() or (card.exists() and not card.is_dir()):
+            raise ValueError(f"expected a directory: {card}")
+    return card
+
 
 
 def openssl(*args):
@@ -42,10 +63,11 @@ def copy_file(source, dest):
 def seal(args):
     with tempfile.TemporaryDirectory(dir=args.bundle.parent) as work:
         new = Path(work)
-        for option, (name, kind, _) in FILES.items():
+        selected = [option for option in OPTIONS if getattr(args, option) is not None]
+        for option, name, kind, _ in artifacts(selected):
             source = getattr(args, option)
-            if source is None:
-                continue
+            if option == "fonts":
+                source = source / name
             payload, metadata, signature = (new / (name + extra) for extra in ("", ".sha256", ".sig"))
             shutil.copyfile(source, payload)
             metadata.write_bytes(manifest(payload, kind))
@@ -60,12 +82,13 @@ def stage(args):
         raise ValueError("the bundle and microSD mount must exist")
     selected = args.only or [option for option, (name, _, _) in FILES.items()
                              if (args.bundle / name).is_file()]
+    if not args.only and any((args.bundle / name).exists() for name in FONT_NAMES):
+        selected.append("fonts")
     if not selected:
         raise ValueError("the bundle has no R1 payloads")
     with tempfile.TemporaryDirectory() as work:
         verified = Path(work)
-        for option in dict.fromkeys(selected):
-            name, kind, directory = FILES[option]
+        for _, name, kind, directory in artifacts(selected):
             payload, metadata, signature = (verified / (name + extra) for extra in ("", ".sha256", ".sig"))
             for item in (payload, metadata, signature):
                 source = args.bundle / item.name
@@ -75,18 +98,15 @@ def stage(args):
             openssl("-verify", "-rawin", "-pubin", "-inkey", args.key, "-in", metadata, "-sigfile", signature)
             if metadata.read_bytes() != manifest(payload, kind):
                 raise ValueError(f"wrong target or digest for {name}")
-            dest = args.card / directory
-            if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
-                raise ValueError(f"expected a directory: {dest}")
+            card_destination(args.card, directory)
         # Publish additive files first. The OTA becomes visible only after all
         # of its selected add-ons have reached the card.
-        for option in ("tailscale", "syncthing", "firmware"):
-            if option not in selected:
-                continue
-            name, _, directory = FILES[option]
-            dest = args.card / directory
-            dest.mkdir(exist_ok=True)
-            for extra in ((".sha256", ".sig", "") if directory else ("",)):
+        for option, name, _, directory in artifacts(opt for opt in ("tailscale", "syncthing", "fonts", "firmware")
+                                                      if opt in selected):
+            dest = card_destination(args.card, directory)
+            dest.mkdir(parents=True, exist_ok=True)
+            suffixes = (".sha256", ".sig", "") if option in ("tailscale", "syncthing") else ("",)
+            for extra in suffixes:
                 copy_file(verified / (name + extra), dest / (name + extra))
             print(dest / name)
 
@@ -97,18 +117,18 @@ def main():
     pack = commands.add_parser("seal", help="sign local release artifacts with an Ed25519 private key")
     pack.add_argument("bundle", type=Path)
     pack.add_argument("--key", required=True, type=Path)
-    for artifact in FILES:
+    for artifact in OPTIONS:
         pack.add_argument(f"--{artifact}", type=Path)
     copy = commands.add_parser("stage", help="verify and copy artifacts for the Broadcom BCM43430 R1")
     copy.add_argument("bundle", type=Path)
     copy.add_argument("card", type=Path)
     copy.add_argument("--key", required=True, type=Path, help="trusted Ed25519 public key")
     copy.add_argument("--device", required=True, choices=["r1-broadcom"])
-    copy.add_argument("--only", action="append", choices=FILES)
+    copy.add_argument("--only", action="append", choices=OPTIONS)
     args = parser.parse_args()
     try:
         if args.action == "seal":
-            if not any(getattr(args, artifact) for artifact in FILES):
+            if not any(getattr(args, artifact) for artifact in OPTIONS):
                 parser.error("select an artifact to sign")
             seal(args)
         else:

@@ -1994,20 +1994,6 @@ int main(int argc, char **argv) {
 	// After lv_init(), never before: it would overwrite this.
 	lv_rand_set_seed((uint32_t)time(NULL) ^ (uint32_t)getpid());
 
-	// The fonts, before anything can create a widget: every lv_font_t the
-	// interface points at is filled in here, from /usr/resource/sonix/fonts through
-	// FreeType -- the stock player's own mechanism. Without default.otf there
-	// is no drawing so much as an error message, so that is fatal.
-	if (!fonts_init()) {
-#ifdef HOST_BUILD
-		fprintf(stderr, "fonts: no default.otf in usr/resource/sonix/fonts or assets/fonts --\n"
-						"       start the simulator from the folder that holds them\n");
-		return 1;
-#else
-		park("fonts: /usr/resource/sonix/fonts/default.otf is missing or unreadable");
-		return 1;
-#endif
-	}
 
 	lv_tick_set_cb(custom_tick_get);
 
@@ -2075,6 +2061,21 @@ int main(int argc, char **argv) {
 
 	system_start_services(&system_cfg, post_gui_popup, NULL);
 	boot_mark("display and storage ready", boot_started);
+
+	// The fonts, before anything can create a widget: every lv_font_t the
+	// interface points at is filled in here, from /usr/resource/sonix/fonts through
+	// FreeType -- the stock player's own mechanism. Without default.otf there
+	// is no drawing so much as an error message, so that is fatal.
+	if (!fonts_init(storage_sd_ready() ? storage_sd_root() : NULL)) {
+#ifdef HOST_BUILD
+		fprintf(stderr, "fonts: no default.otf in usr/resource/sonix/fonts or assets/fonts --\n"
+						"       start the simulator from the folder that holds them\n");
+		return 1;
+#else
+		park("fonts: /usr/resource/sonix/fonts/default.otf is missing or unreadable");
+		return 1;
+#endif
+	}
 
 #ifndef HOST_BUILD
 	logging_attach_sd(storage_sd_root());

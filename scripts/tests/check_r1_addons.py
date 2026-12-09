@@ -35,10 +35,17 @@ def main():
         image.write_bytes(b"hsqs" + b"\0" * 508)
         ota = root / "firmware"
         ota.write_bytes(b"disposable test OTA")
-        run(TOOL, "seal", bundle, "--key", key, "--firmware", ota, "--syncthing", image)
+        fonts = root / "fonts"
+        fonts.mkdir()
+        for name in ("japanese-bold.otf", "korean-bold.otf", "Bookerly-Regular.ttf", "Bookerly-Italic.ttf",
+                     "Bookerly-Bold.ttf", "Bookerly-BoldItalic.ttf"):
+            (fonts / name).write_bytes(name.encode())
+        run(TOOL, "seal", bundle, "--key", key, "--firmware", ota, "--syncthing", image, "--fonts", fonts)
         stage = (TOOL, "stage", bundle, card, "--key", pub, "--device", "r1-broadcom")
         run(*stage)
         assert (card / "r1.upt").read_bytes() == ota.read_bytes()
+        for face in fonts.iterdir():
+            assert (card / ".local/fonts/sonix" / face.name).read_bytes() == face.read_bytes()
 
         fixture, exe = root / "fixture.c", root / "fixture"
         fixture.write_text(SOURCE)

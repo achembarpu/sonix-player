@@ -95,8 +95,12 @@ bool ebookfonts_open(const char *sd_root, int size, bool japanese) {
 
 	snprintf(font_dir, sizeof(font_dir), "%s", japanese ? JAPANESE_FONT_DIR : EBOOK_FONT_DIR);
 	faces[FACE_REGULAR] = open_face(FACE_REGULAR, current_size);
-	if (!faces[FACE_REGULAR]) {
-		snprintf(font_dir, sizeof(font_dir), "%s/.local/fonts", sd_root ? sd_root : "");
+	if (!faces[FACE_REGULAR] && sd_root && sd_root[0]) {
+		snprintf(font_dir, sizeof(font_dir), "%s/.local/fonts", sd_root);
+		faces[FACE_REGULAR] = open_face(FACE_REGULAR, current_size);
+	}
+	if (!faces[FACE_REGULAR] && !japanese && sd_root && sd_root[0]) {
+		snprintf(font_dir, sizeof(font_dir), "%s/.local/fonts/sonix", sd_root);
 		faces[FACE_REGULAR] = open_face(FACE_REGULAR, current_size);
 	}
 	have_regular = faces[FACE_REGULAR] != NULL;

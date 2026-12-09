@@ -47,6 +47,14 @@ def check(binary, runner, work):
         subprocess.run([*command, "render", path, packed], check=True)
         check_response(subprocess.check_output([*command, "dump", packed]), path)
 
+    card = work / ".local/fonts/sonix"
+    card.mkdir(parents=True)
+    for name in ("japanese", "korean"):
+        bold = FONTS / f"{name}-bold.otf"
+        destination = shutil.copy(bold, card)
+        subprocess.run([*command, "render", bold, destination], check=True)
+        subprocess.run([*command, "coverage", bold, FONTS / f"{name}.otf", FONTS / "bold.otf"], check=True)
+
     source = (staged / "default.otf").read_bytes()
     assert source.startswith(b"SONIXFONT2" if codec == "brotli" else b"SONIXFONT1")
     page_data, = struct.unpack_from("<I", source, 14)

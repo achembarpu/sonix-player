@@ -1,10 +1,15 @@
+#define _POSIX_C_SOURCE 200809L
 #include "packed_font.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "src/system/image/miniz/miniz_tinfl.h"
 
@@ -214,7 +219,68 @@ invalid:
 	return NULL;
 }
 
+// Keep no card descriptor between FreeType reads. The same face can be
+// reused when USB gives back the card, and a different card cannot supply
+// bytes to a face parsed from the original one.
+typedef struct {
+	FT_StreamRec stream;
+	dev_t device;
+	ino_t inode;
+	char path[];
+} card_font_t;
+
+static unsigned long card_font_read(FT_Stream stream, unsigned long offset, unsigned char *data,
+									unsigned long count) {
+	if (offset > stream->size || count > stream->size - offset) {
+		return count == 0 ? 1 : 0;
+	}
+	if (count == 0) {
+		return 0;
+	}
+	card_font_t *font = stream->descriptor.pointer;
+	int fd = open(font->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		return 0;
+	}
+	struct stat st;
+	ssize_t got = 0;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_dev == font->device &&
+		st.st_ino == font->inode && st.st_size == (off_t)stream->size) {
+		do {
+			got = pread(fd, data, count, (off_t)offset);
+		} while (got < 0 && errno == EINTR);
+	}
+	close(fd);
+	return got > 0 ? (unsigned long)got : 0;
+}
+
+static void card_font_close(FT_Stream stream) {
+	free(stream->descriptor.pointer);
+}
+
+static FT_Error card_font_new_face(FT_Library library, const char *path, FT_Long index, FT_Face *face) {
+	struct stat st;
+	if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > MAX_FONT_SIZE) {
+		return FT_Err_Cannot_Open_Resource;
+	}
+	card_font_t *font = calloc(1, sizeof(*font) + strlen(path) + 1);
+	if (!font) {
+		return FT_Err_Out_Of_Memory;
+	}
+	font->device = st.st_dev;
+	font->inode = st.st_ino;
+	strcpy(font->path, path);
+	font->stream = (FT_StreamRec){
+		.size = (unsigned long)st.st_size, .descriptor.pointer = font, .read = card_font_read, .close = card_font_close,
+	};
+	FT_Open_Args args = {.flags = FT_OPEN_STREAM, .stream = &font->stream};
+	return FT_Open_Face(library, &args, index, face);
+}
+
 FT_Error sonix_font_new_face(FT_Library library, const char *path, FT_Long index, FT_Face *face) {
+	if (strstr(path, "/.local/fonts/sonix/")) {
+		return card_font_new_face(library, path, index, face);
+	}
 	FILE *file = fopen(path, "rb");
 	if (!file) {
 		return FT_Err_Cannot_Open_Resource;

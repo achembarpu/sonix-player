@@ -54,6 +54,8 @@
 #                                                    STOCK_DEBUG_TOOLS below)
 #   ./sonix_firmware_packer.sh --tailscale          include the R1 userspace daemon
 #   ./sonix_firmware_packer.sh --r1-release-key PEM   trust signed microSD add-ons
+#   ./sonix_firmware_packer.sh --r1-card-fonts DIR    export optional R1 faces
+#   ./sonix_firmware_packer.sh --r1-rootfs-32k        trial 32 KiB Broadcom LZO blocks
 
 set -euo pipefail
 
@@ -65,6 +67,8 @@ R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
 INCLUDE_TAILSCALE=0
 R1_RELEASE_KEY=
+R1_CARD_FONTS=
+R1_BLOCK_SIZE=16K
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--strip-elf-symbols)
@@ -83,6 +87,10 @@ while [ $# -gt 0 ]; do
 	--r1-release-key)
 		[ "$#" -ge 2 ] || { echo "--r1-release-key requires a public PEM file" >&2; exit 1; }
 		R1_RELEASE_KEY=$2; shift ;;
+	--r1-card-fonts)
+		[ "$#" -ge 2 ] || { echo "--r1-card-fonts requires an export directory" >&2; exit 1; }
+		R1_CARD_FONTS=$2; shift ;;
+	--r1-rootfs-32k) R1_BLOCK_SIZE=32K ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -117,6 +125,15 @@ if [ -n "$R1_RELEASE_KEY" ]; then
 	[ -r "$R1_RELEASE_KEY" ] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "$R1_RELEASE_KEY" &&
 		! grep -q 'PRIVATE KEY' "$R1_RELEASE_KEY" || die "Expected an R1 release public key in PEM format."
 	R1_RELEASE_KEY="$(cd "$(dirname "$R1_RELEASE_KEY")" && pwd)/$(basename "$R1_RELEASE_KEY")"
+fi
+
+if [ -n "$R1_CARD_FONTS" ] || [ "$R1_BLOCK_SIZE" = 32K ]; then
+	[ "$R1_BROADCOM_ONLY" -eq 1 ] && [ -n "$R1_RELEASE_KEY" ] ||
+		die "R1 card fonts and block-size trials require --r1-broadcom-only and --r1-release-key."
+	if [ -n "$R1_CARD_FONTS" ]; then
+		mkdir "$R1_CARD_FONTS" || die "Expected a new optional font export directory."
+		R1_CARD_FONTS="$(cd "$R1_CARD_FONTS" && pwd)"
+	fi
 fi
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
@@ -1081,6 +1098,9 @@ build_one() {
 	if [ "$R1_BROADCOM_ONLY" = 1 ]; then
 		step "[$MODEL_NAME] removing AIC8800 radio assets for BCM43430"
 		trim_r1_broadcom_only "$SOURCE_UPT"
+		if [ -n "$R1_RELEASE_KEY" ]; then
+			remove_stock_paths usr/share/web/css usr/share/web/js usr/share/web/pages
+		fi
 	fi
 	say ""
 
@@ -1152,6 +1172,11 @@ build_one() {
 		step "[$MODEL_NAME] stripping unused ELF symbols"
 		strip_rootfs_elf
 	fi
+	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_CARD_FONTS" ]; then
+		font_dir="$SQUASH_DIR/usr/resource/sonix/fonts"
+		mv "$font_dir/japanese-bold.otf" "$font_dir/korean-bold.otf" "$font_dir/ebook/"Bookerly-*.ttf "$R1_CARD_FONTS/"
+	fi
+
 	if [ "$COMPRESS_FONTS" -eq 1 ]; then
 		step "[$MODEL_NAME] compressing bundled fonts"
 		"$PACKER_PYTHON" "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts" "$FONT_CODEC"
@@ -1176,7 +1201,7 @@ build_one() {
 	fi
 	if [ "$MODEL_DIR" = R1 ] && [ "$R1_BROADCOM_ONLY" -eq 1 ] &&
 		{ [ "$INCLUDE_TAILSCALE" -eq 1 ] || [ -n "$R1_RELEASE_KEY" ]; }; then
-		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 16K -Xcompression-level 9 -all-root > /dev/null
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b "$R1_BLOCK_SIZE" -Xcompression-level 9 -all-root > /dev/null
 	elif [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 256K -Xcompression-level 9 -all-root > /dev/null
 	else

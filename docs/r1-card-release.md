@@ -32,11 +32,19 @@ the receiver starts. If the copy is interrupted, apply the package again.
 For a Syncthing-only release, add `--only syncthing` to the staging command.
 The same action in Wireless applies the update without a firmware reboot.
 
+For the compact firmware, the same staging command copies an optional font
+set to `.local/fonts/sonix` on the card. The regular Japanese and Korean
+faces remain in firmware. They cover the bold sizes when the optional faces
+are unavailable. The e-book reader uses its interface font when it cannot
+find Bookerly. Restart Sonix with the card inserted to discover its UI fonts.
+
 ## Build a local release
 
 Build the firmware with `sonix_firmware_packer.sh --r1-broadcom-only
 --r1-release-key /path/to/release.pub.pem` and the normal Broadcom packaging
-options. Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
+options. Add `--r1-card-fonts ./card-fonts` for the compact build and
+`--r1-rootfs-32k` for the matched 32 KiB trial. The trial and default use
+the same LZO format and kernel. Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
 Use the verified official Linux `mipsle` Syncthing executable. Make the
 read-only packages with the corresponding license files.
 
@@ -45,5 +53,5 @@ scripts/r1/make-addon tailscale tailscaled tailscaled.LICENSE tailscale.squashfs
 scripts/r1/make-addon syncthing syncthing syncthing.LICENSE syncthing.squashfs
 scripts/r1/prepare-r1-card seal ./release --key /path/to/release.pem \
     --firmware r1-broadcom.upt --tailscale tailscale.squashfs \
-    --syncthing syncthing.squashfs
+    --syncthing syncthing.squashfs --fonts ./card-fonts
 ```
