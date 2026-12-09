@@ -20,9 +20,9 @@
    folder ID.
 4. On the same page, enter the other device's ID, hostname or IP address,
    and shared folder ID. A bare address uses TCP port 22000. For a different
-   port, enter `host:port` or `[IPv6-address]:port`. Select **Pair**, then
-   turn on **Use Syncthing**. To update the source later, open **Edit
-   connection**.
+   port, enter `host:port` or `[IPv6-address]:port`. Select **Pair**. The
+   **Use Syncthing** switch controls when the player syncs. Open **Edit
+   connection** to update the source later.
 5. The R1 receives music into **Syncthing Music** on the card. Scan the
    folder in Sonix after the first transfer. Keep the player awake and on
    Wi-Fi for large initial transfers.
