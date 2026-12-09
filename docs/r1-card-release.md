@@ -24,10 +24,16 @@ Otherwise, select **Wireless → Tailscale → Install from microSD** when neede
 The installed service can run with the card removed.
 
 On **Wireless → Syncthing**, choose **Install from microSD** or **Update from
-microSD**. An update pauses sync and verifies the card package before replacing
-the executable. Pairing keys and configuration stay in internal storage.
-Music and the sync index stay on the card. Keep the package on the card until
-the receiver starts. If the copy is interrupted, apply the package again.
+microSD**. The update checks internal free space before copying, verifies
+the signed digest while copying, and pauses sync only when the replacement
+is ready to publish. The previous executable stays installed if there is
+insufficient space. Replacement needs space for a temporary package plus
+the userdata reserve. The temporary file takes the executable's place
+after verification.
+
+Pairing keys and configuration stay in internal storage. Music and the sync
+index stay on the card. Keep the package on the card until the receiver starts.
+If the copy is interrupted, apply the package again.
 
 For a Syncthing-only release, add `--only syncthing` to the staging command.
 The same action in Wireless applies the update without a firmware reboot.
