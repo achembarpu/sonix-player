@@ -90,6 +90,12 @@ bool growfile_take_starved(growfile_t *g);
 // file. The writer owns footer until finish, and each MP4 reader duplicates it.
 void growfile_mp4_index(const char *path, long start, long end, int footer, long footer_start);
 bool growfile_mp4_layout(growfile_t *g, long *total, long *start, long *end, int *footer, long *footer_start);
+// A resume can deliver a suffix before the intervening prefix. The writer
+// keeps this descriptor open until finish, and the reader duplicates it.
+void growfile_mp4_range(const char *path, int fd, long start, long end);
+void growfile_mp4_range_finished(const char *path);
+bool growfile_mp4_ranged(growfile_t *g);
+bool growfile_mp4_available(growfile_t *g, long start, long end);
 bool growfile_read_at(growfile_t *g, void *out, size_t bytes, long offset);
 
 // How much has arrived and how much there will be in total, for the reader.

@@ -2727,6 +2727,24 @@ bool decoder_is_growing(const decoder_t *dec) {
 	return growfile_span((growfile_t *)dec->growing, &done, &total) && total > 0;
 }
 
+bool decoder_seek_needs_data(decoder_t *dec, uint64_t frame_index, uint64_t reachable) {
+	if (!decoder_is_growing(dec)) {
+		return false;
+	}
+	if (dec->format == DECODE_FORMAT_AAC_MP4) {
+		aac_state_t *s = dec->impl.aac;
+		double target = (double)(frame_index + s->priming) / dec->sample_rate;
+		uint32_t at = mp4_frame_at_time(s->mp4, target);
+		return !mp4_audio_frames_available(s->mp4, at > 2 ? at - 2 : 0, at);
+	}
+	if (dec->format == DECODE_FORMAT_ALAC_MP4) {
+		mp4_file_t *mp4 = dec->impl.alac->mp4;
+		uint32_t at = mp4_frame_at_time(mp4, (double)frame_index / dec->sample_rate);
+		return !mp4_audio_frames_available(mp4, at, at);
+	}
+	return reachable > 0 && frame_index > reachable;
+}
+
 bool decoder_grow_span(decoder_t *dec, long *done, long *total) {
 	if (!dec || !dec->growing) {
 		return false;
