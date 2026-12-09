@@ -285,6 +285,9 @@ int main(int argc, char **argv) {
 
 	bool cancelled = false;
 	const char *error;
+	// A secondary fetch must fall back promptly while the main route recovers.
+	assert(tailscale_try_dial("audio.fixture.ts.net", 443, 1, &error, cancel_retry, &cancelled) < 0);
+	assert(!cancelled);
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, cancel_retry, &cancelled) < 0);
 	assert(cancelled);
 	radio = network = false;
