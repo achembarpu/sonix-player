@@ -53,9 +53,14 @@ With FontTools installed in the packer environment, `--r1-compact-bold`
 keeps the original bold glyphs used by translations and common scripts,
 and uses synthetic weight on the full regular face for other glyphs.
 Use `--r1-rootfs-32k` for a matched 32 KiB LZO trial with the same kernel.
+To test reduced code-page locking, build the target separately with
+`make target R1_HOT_CODE_LOCK=1`. The usual target build locks the full
+player code. Compare the trial under audio playback, UI activity, and
+network sync on the R1 before using it in a release.
 Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
-Use the verified official Linux `mipsle` Syncthing executable. Make the
-read-only packages with the corresponding license files.
+Use the verified official Linux `mipsle` Syncthing executable or a verified
+[browser asset trial](syncthing-r1.md#browser-asset-trials). Make the read-only
+packages with the corresponding license files.
 
 ```sh
 scripts/r1/make-addon tailscale tailscaled tailscaled.LICENSE tailscale.squashfs
