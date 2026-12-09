@@ -571,6 +571,8 @@ static void report_memory(const char *when) {
 
 // Provided by the linker: the first address past the code.
 extern char etext[];
+extern char __sonix_hot_start[] __attribute__((weak));
+extern char __sonix_hot_end[] __attribute__((weak));
 
 static void lock_code_pages(void) {
 	FILE *maps = fopen("/proc/self/maps", "r");
@@ -619,6 +621,17 @@ static void lock_code_pages(void) {
 				stop = end;
 			}
 			readonly += end - stop;
+			unsigned long hot_start = (unsigned long)__sonix_hot_start;
+			unsigned long hot_end = (unsigned long)__sonix_hot_end;
+			// Only the opt-in R1 linker layout supplies these page-aligned
+			// bounds. Keep the usual lock if the layout could not be applied.
+			if (hot_start >= start && hot_end <= stop && hot_end > hot_start &&
+				hot_start % page == 0 && hot_end % page == 0) {
+				fprintf(stderr, "memory: R1 trial locks %lu KiB of %lu KiB of player code\n",
+						(hot_end - hot_start) / 1024, (stop - start) / 1024);
+				start = hot_start;
+				stop = hot_end;
+			}
 		}
 
 		if (mlock((void *)start, (size_t)(stop - start)) == 0) {

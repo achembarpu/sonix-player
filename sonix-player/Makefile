@@ -156,6 +156,10 @@ HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell p
 # --gc-sections: the other half of -ffunction-sections (see TARGET_CFLAGS).
 TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
 				 $(GB_LDFLAGS) -Wl,--gc-sections
+ifeq ($(R1_HOT_CODE_LOCK),1)
+TARGET_LINK_LAYOUT = tools/r1-hot-code.ld
+TARGET_LDFLAGS += -Wl,-T,$(TARGET_LINK_LAYOUT)
+endif
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The
 # host uses the system one. The font stream supplies ordinary OTF/TTF bytes,
@@ -280,11 +284,15 @@ build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 
 target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
 
-$(TARGET_BIN): $(TARGET_OBJS)
+$(TARGET_BIN): $(TARGET_OBJS) $(TARGET_LINK_LAYOUT) build_target/.link-layout
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
 	@$(MAKE) --no-print-directory check-abi
 	@$(MAKE) --no-print-directory strip-target
 	@echo "Target build complete: File ready at '$(TARGET_BIN)'"
+
+build_target/.link-layout: FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(TARGET_LINK_LAYOUT)' | cmp -s - $@ || echo '$(TARGET_LINK_LAYOUT)' > $@
 
 # ---------------------------------------------------------------------------
 # sonix_launch
