@@ -52,6 +52,7 @@
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
+#   ./sonix_firmware_packer.sh --r1-compact-bold     subset MiSans Bold (requires FontTools)
 
 set -euo pipefail
 
@@ -61,6 +62,7 @@ COMPRESS_FONTS=0
 FONT_CODEC=zopfli
 R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
+R1_COMPACT_BOLD=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--strip-elf-symbols)
@@ -75,6 +77,7 @@ while [ $# -gt 0 ]; do
 	--compress-fonts-brotli) COMPRESS_FONTS=1; FONT_CODEC=brotli ;;
 	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
+	--r1-compact-bold) R1_COMPACT_BOLD=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -104,6 +107,11 @@ die()  { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
 # Where everything lives
 # ==========================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+if [ "$R1_COMPACT_BOLD" -eq 1 ]; then
+	[ "$R1_BROADCOM_ONLY" -eq 1 ] || die "--r1-compact-bold requires --r1-broadcom-only."
+	[ -n "$PACKER_PYTHON" ] && "$PACKER_PYTHON" -c 'from fontTools import subset' 2>/dev/null || die "Install FontTools for --r1-compact-bold."
+fi
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
@@ -1141,6 +1149,11 @@ build_one() {
 		step "[$MODEL_NAME] stripping unused ELF symbols"
 		strip_rootfs_elf
 	fi
+	if [ "$MODEL_DIR" = R1 ] && [ "$R1_COMPACT_BOLD" -eq 1 ]; then
+		step "[$MODEL_NAME] subsetting MiSans Bold"
+		"$PACKER_PYTHON" "$SCRIPT_DIR/subset_bold_font.py" "$SQUASH_DIR/usr/resource/sonix"
+	fi
+
 	if [ "$COMPRESS_FONTS" -eq 1 ]; then
 		step "[$MODEL_NAME] compressing bundled fonts"
 		"$PACKER_PYTHON" "$SCRIPT_DIR/pack_fonts.py" "$SQUASH_DIR/usr/resource/sonix/fonts" "$FONT_CODEC"

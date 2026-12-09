@@ -2,6 +2,7 @@
 
 #include "src/system/core/respath.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +13,9 @@
 
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/device/system.h"
+#include "src/system/device/usb.h"
+#include "src/system/font/packed_font.h"
 
 // All text is drawn through LVGL's FreeType binding, from the faces the
 // firmware ships in FONT_DIR. One FT_Face per file serves however many sizes
@@ -43,6 +47,7 @@
 
 static const char *const FONT_DEFAULT_FILES[] = FACE_FILES("default");
 static const char *const FONT_BOLD_FILES[] = FACE_FILES("bold");
+static char card_japanese_bold[PATH_MAX], card_korean_bold[PATH_MAX];
 
 // The scripts MiSans has no letters for, one face each, chained behind the
 // main face so they only answer for what it lacks. The bold file is optional:
@@ -169,12 +174,23 @@ static bool set_built[2];
 
 static const char *regular_file;
 static const char *bold_file;
+static bool bold_subset;
 
 static lv_font_t *open_face(const char *path, int size) {
 	if (access(path, R_OK) != 0) {
 		return NULL;
 	}
 	return lv_freetype_font_create(path, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size,
+								   LV_FREETYPE_FONT_STYLE_NORMAL);
+}
+
+static lv_font_t *open_synthetic_bold(int size) {
+	char name[PATH_MAX];
+	int count = snprintf(name, sizeof(name), SONIX_BOLD_FACE_PREFIX "%s", regular_file);
+	if (count < 0 || count >= (int)sizeof(name)) {
+		return NULL;
+	}
+	return lv_freetype_font_create(name, LV_FREETYPE_FONT_RENDER_MODE_BITMAP, (uint32_t)size,
 								   LV_FREETYPE_FONT_STYLE_NORMAL);
 }
 
@@ -222,6 +238,14 @@ static bool japanese_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc, 
 	return freetype_glyph_dsc(font, dsc, letter, letter_next);
 }
 
+static bool card_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc, uint32_t letter, uint32_t next) {
+	return storage_card_attached() && !usb_storage_active() && freetype_glyph_dsc(font, dsc, letter, next);
+}
+
+static bool japanese_card_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc, uint32_t letter, uint32_t next) {
+	return japanese_ui && card_glyph_dsc(font, dsc, letter, next);
+}
+
 static void raise_face(lv_font_t *face, int size, int per_mille) {
 	int pixels = (size * per_mille + 500) / 1000;
 	if (pixels <= 0) {
@@ -238,12 +262,14 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 	// The face this size draws from. The bold heading font uses the bold
 	// file when the firmware has one; the regular stands in otherwise,
 	// which reads fine at heading sizes even if it is not actually heavier.
+	bool compact_bold = ui->bold && bold_subset;
 	lv_font_t *head = NULL;
 	if (ui->bold && bold_file) {
 		head = open_face(bold_file, size);
 	}
 	if (!head) {
-		head = open_face(regular_file, size);
+		head = compact_bold ? open_synthetic_bold(size) : open_face(regular_file, size);
+		compact_bold = false;
 	}
 	if (!head) {
 		fprintf(stderr, "fonts: cannot open %s at %dpx\n", regular_file, size);
@@ -252,27 +278,51 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 
 	freetype_glyph_dsc = head->get_glyph_dsc;
 	lv_font_t *tail = head;
+	lv_font_t *synthetic = compact_bold ? open_synthetic_bold(size) : NULL;
+	if (compact_bold) {
+		if (!synthetic) {
+			lv_freetype_font_delete(head);
+			return NULL;
+		}
+		tail->fallback = synthetic;
+		tail = synthetic;
+	}
 
-	lv_font_t *rodin = NULL;
+	lv_font_t *rodin = NULL, *rodin_fallback = NULL;
 	if (ui->bold && japanese.bold) {
 		rodin = open_face(japanese.bold, size);
+		if (rodin && japanese.bold == card_japanese_bold) {
+			rodin_fallback = open_face(japanese.regular, size);
+		}
 	}
 	if (!rodin && japanese.regular) {
 		rodin = open_face(japanese.regular, size);
 	}
 	if (rodin) {
 		head->get_glyph_dsc = main_glyph_dsc;
+		if (synthetic) {
+			synthetic->get_glyph_dsc = main_glyph_dsc;
+		}
 		rodin->get_glyph_dsc = japanese_glyph_dsc;
 		tail->fallback = rodin;
 		tail = rodin;
+		if (rodin_fallback) {
+			rodin->get_glyph_dsc = japanese_card_glyph_dsc;
+			rodin_fallback->get_glyph_dsc = japanese_glyph_dsc;
+			tail->fallback = rodin_fallback;
+			tail = rodin_fallback;
+		}
 		japanese.used = true;
 	}
 
 	for (size_t i = 0; i < SCRIPT_COUNT; i++) {
 		script_face_t *script = &scripts[i];
-		lv_font_t *face = NULL;
+		lv_font_t *face = NULL, *fallback = NULL;
 		if (ui->bold && script->bold) {
 			face = open_face(script->bold, size);
+			if (face && script->bold == card_korean_bold) {
+				fallback = open_face(script->regular, size);
+			}
 		}
 		if (!face && script->regular) {
 			face = open_face(script->regular, size);
@@ -283,6 +333,11 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 			}
 			tail->fallback = face;
 			tail = face;
+			if (fallback) {
+				face->get_glyph_dsc = card_glyph_dsc;
+				tail->fallback = fallback;
+				tail = fallback;
+			}
 			script->used = true;
 		}
 	}
@@ -290,7 +345,9 @@ static lv_font_t *open_chain(const ui_font_t *ui, int size) {
 	// The main face again, answering everything: the kanji Rodin lacks.
 	if (rodin) {
 		lv_font_t *again = NULL;
-		if (ui->bold && bold_file) {
+		if (ui->bold && bold_subset) {
+			again = open_synthetic_bold(size);
+		} else if (ui->bold && bold_file) {
 			again = open_face(bold_file, size);
 		}
 		if (!again) {
@@ -326,15 +383,30 @@ static bool build_set(bool large) {
 	return true;
 }
 
-bool fonts_init(void) {
+static const char *card_bold(const char *root, const char *face, char path[PATH_MAX]) {
+	if (!root) {
+		return NULL;
+	}
+	int n = snprintf(path, PATH_MAX, "%s/.local/fonts/sonix/%s", root, face);
+	return n > 0 && n < PATH_MAX && access(path, R_OK) == 0 ? path : NULL;
+}
+
+bool fonts_init(const char *sd_root) {
 	regular_file = first_present(FONT_DEFAULT_FILES);
 	bold_file = first_present(FONT_BOLD_FILES);
+	bold_subset = access(FONT_DIR "/.bold-subset", F_OK) == 0;
 	for (size_t i = 0; i < SCRIPT_COUNT; i++) {
 		scripts[i].regular = first_present(scripts[i].regular_files);
 		scripts[i].bold = first_present(scripts[i].bold_files);
 	}
 	japanese.regular = first_present(japanese.regular_files);
 	japanese.bold = first_present(japanese.bold_files);
+	if (!japanese.bold && japanese.regular) {
+		japanese.bold = card_bold(sd_root, "japanese-bold.otf", card_japanese_bold);
+	}
+	if (!scripts[0].bold && scripts[0].regular) {
+		scripts[0].bold = card_bold(sd_root, "korean-bold.otf", card_korean_bold);
+	}
 	japanese_ui = strcmp(lang_current(), FONTS_JAPANESE_LANGUAGE) == 0;
 
 	if (!regular_file) {

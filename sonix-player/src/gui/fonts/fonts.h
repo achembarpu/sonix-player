@@ -61,7 +61,7 @@ extern lv_font_t font_ui_72; // the screensaver's clock, nothing else is this bi
 // uses LVGL's FreeType binding) and before the first widget is created.
 // Returns false when the default face could not be opened at all -- nothing
 // can be drawn without it, so the caller should treat that as fatal.
-bool fonts_init(void);
+bool fonts_init(const char *sd_root);
 
 // Settings -> Appearance -> Text size, stored as [ui] text_size and read by
 // fonts_init().
