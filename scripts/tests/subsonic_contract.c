@@ -66,18 +66,19 @@ static posted_t take_post(void) {
 }
 
 static bool proxy_track_case;
+static double fixture_position = -1;
 
 void device_state_play_list(const char *const *list, int count, int start) {
 	assert(count == (proxy_track_case ? 1 : 3) && start == 0);
 	for (int i = 0; i < count; i++) {
 		snprintf(paths[i], sizeof(paths[i]), "%s", list[i]);
 	}
-	assert(!subsonic_play_prepare(paths[start], -1));
+	assert(!subsonic_play_prepare(paths[start], fixture_position));
 }
 
 void device_state_resume_prepared(const char *path, double position) {
 	assert(strcmp(path, paths[proxy_track_case ? 0 : resumed + 1]) == 0);
-	assert(position == (proxy_track_case ? -1 : 8.5));
+	assert(position == (proxy_track_case ? fixture_position : 8.5));
 	assert(subsonic_play_prepare(path, position));
 	resumed++;
 }
@@ -233,6 +234,11 @@ static void check_proxy_track(const subsonic_profile_t *profile, bool truncated)
 
 static void check_mp4_start(const subsonic_profile_t *profile, const char *mode) {
 	proxy_track_case = true;
+	bool resume = strncmp(mode, "mp4-resume", 10) == 0;
+	bool ranged = resume && strcmp(mode, "mp4-resume-reject") != 0;
+	if (resume) {
+		fixture_position = 8.5;
+	}
 	assert(subsonic_session_set(profile, false));
 	subsonic_play_init();
 	subsonic_item_t item = {.id = SONG, .suffix = "m4a", .duration = 200};
@@ -251,9 +257,22 @@ static void check_mp4_start(const subsonic_profile_t *profile, const char *mode)
 	assert(mp4 && mp4_read_audio_frame(mp4, 0, packet, sizeof(packet)) == sizeof(packet));
 	assert(memcmp(packet, "song", sizeof(packet)) == 0);
 	bool early = strcmp(mode, "mp4-invalid-range") != 0;
-	assert((source != NULL) == early);
+	assert(resume || (source != NULL) == early);
+	assert(growfile_mp4_ranged(source) == ranged);
+	if (ranged) {
+		assert(!mp4_audio_frames_available(mp4, 2, 2));
+		assert(mp4_audio_frames_available(mp4, 6, 8));
+	}
+	if (resume) {
+		assert(mp4_frame_at_time(mp4, fixture_position) == 8);
+		assert(mp4_read_audio_frame(mp4, 8, packet, sizeof(packet)) == sizeof(packet));
+		assert(memcmp(packet, "t008", sizeof(packet)) == 0);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &ready);
 	long elapsed = (ready.tv_sec - start.tv_sec) * 1000 + (ready.tv_nsec - start.tv_nsec) / 1000000;
+	if (resume) {
+		assert(ranged ? elapsed < 2000 : elapsed >= 2000);
+	}
 	mp4_close(mp4);
 
 	// Once the sequential download completes, the cache must still be the

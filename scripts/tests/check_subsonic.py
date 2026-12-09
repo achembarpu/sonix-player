@@ -25,24 +25,31 @@ PASSWORD = "fixture-secret"
 TIME_MS = "1796000123000"
 
 
-def mp4_fixture(front):
-    """Build a sample-table fixture with one known packet and a long media box."""
+def mp4_fixture(front, resume=False):
+    """Build a sample-table fixture with known packets and a long media box."""
     def box(kind, data):
         return struct.pack(">I4s", 8 + len(data), kind) + data
 
     def words(*values):
         return struct.pack(f">{len(values)}I", *values)
 
+    count = 24 if resume else 1
+    stride = 128_000
+
     def index(offset):
         sample = box(b"alac", bytes(28) + box(b"alac", bytes(28)))
-        tables = (box(b"stsd", words(0, 1) + sample) + box(b"stts", words(0, 1, 1, 4096))
-                  + box(b"stsz", words(0, 4, 1)) + box(b"stsc", words(0, 1, 1, 1, 1))
-                  + box(b"stco", words(0, 1, offset)))
-        media = box(b"hdlr", bytes(8) + b"soun") + box(b"minf", box(b"stbl", tables))
+        tables = (box(b"stsd", words(0, 1) + sample) + box(b"stts", words(0, 1, count, 4096))
+                  + box(b"stsz", words(0, 4, count)) + box(b"stsc", words(0, 1, 1, 1, 1))
+                  + box(b"stco", words(0, count, *(offset + stride * i for i in range(count)))))
+        media = (box(b"mdhd", words(0, 0, 0, 4096, count * 4096, 0))
+                 + box(b"hdlr", bytes(8) + b"soun") + box(b"minf", box(b"stbl", tables)))
         return box(b"moov", box(b"trak", box(b"mdia", media)))
 
     head = box(b"ftyp", b"M4A ")
-    body = box(b"mdat", b"song" + bytes(3_200_000))
+    audio = bytearray(b"song" + bytes(3_200_000))
+    for i in range(1, count):
+        audio[stride * i:stride * i + 4] = f"t{i:03d}".encode()
+    body = box(b"mdat", audio)
     if front:
         return head + index(len(head) + len(index(0)) + 8) + body
     return head + body + index(len(head) + 8)
@@ -65,15 +72,22 @@ class Fixture(BaseHTTPRequestHandler):
         }}).encode())
 
     def serve_mp4(self, mode):
-        data = mp4_fixture(front=mode == "mp4-front")
+        resume = mode.startswith("mp4-resume")
+        data = mp4_fixture(front=mode == "mp4-front", resume=resume)
         start = 12 + 8 + 4 + 3_200_000
         stamp = "Wed, 01 Jan 2020 00:00:00 GMT"
         suffix = self.headers.get("Range")
         if suffix:
+            resume_start = 12 + 8 + 6 * 128_000
+            seeking = resume and suffix == f"bytes={resume_start}-"
+            if seeking:
+                start = resume_start
+            elif mode == "mp4-resume-recover" and suffix == "bytes=96000-":
+                start = 96_000
             assert mode != "mp4-front" and suffix == f"bytes={start}-"
             assert self.headers["If-Range"] == stamp
             self.send_response(206)
-            first = start + (mode == "mp4-invalid-range")
+            first = start + (mode == "mp4-invalid-range" or (seeking and mode == "mp4-resume-reject"))
             self.send_header("Content-Range", f"bytes {first}-{len(data) - 1}/{len(data)}")
             data = data[start:]
         else:
@@ -85,10 +99,16 @@ class Fixture(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if suffix:
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (OSError, ssl.SSLError):
+                pass  # The client closes ignored ranges and completed prefixes.
             return
         try:
             self.wfile.write(data[:96_000])
+            if mode == "mp4-resume-recover":
+                time.sleep(0.25)
+                return
             time.sleep(2.5)  # Distinguish playable prefix from full download.
             self.wfile.write(data[96_000:])
         except (OSError, ssl.SSLError):
@@ -318,7 +338,8 @@ def main():
                 raise RuntimeError(f"{mode} exited {result.returncode}\n{logs.decode(errors='replace')}")
             if mode.startswith("mp4-"):
                 cached = list((card_path / ".local/subsonic-stream").glob("*.m4a"))
-                assert len(cached) == 1 and cached[0].read_bytes() == mp4_fixture(mode == "mp4-front")
+                assert len(cached) == 1 and cached[0].read_bytes() == mp4_fixture(
+                    mode == "mp4-front", mode.startswith("mp4-resume"))
                 cached[0].unlink()
                 print(result.stdout.decode().strip())
 
@@ -355,7 +376,8 @@ def main():
             run("proxy-track-short", url + "/proxy-track-short")
             run("proxy-track-recover", url + "/proxy-track-recover")
             assert server.proxy_attempts == {"proxy-track": 1, "proxy-track-short": 2, "proxy-track-recover": 2}
-            for mode in ("mp4-front", "mp4-tail", "mp4-invalid-range"):
+            for mode in ("mp4-front", "mp4-tail", "mp4-invalid-range", "mp4-resume",
+                         "mp4-resume-reject", "mp4-resume-recover"):
                 run(mode, f"{url}/{mode}")
             run("drip", url + "/drip")
             run("cancel-before-headers", url + "/slow-headers")

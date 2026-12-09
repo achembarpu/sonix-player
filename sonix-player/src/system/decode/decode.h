@@ -149,6 +149,7 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index);
 // Callers must consult this first and clamp their request, so the position they
 // show and the position the music resumes at are the same.
 uint64_t decoder_seekable_limit(decoder_t *dec);
+bool decoder_seek_needs_data(decoder_t *dec, uint64_t frame_index, uint64_t reachable);
 
 // True if this file is still growing while being read.
 //
