@@ -1285,6 +1285,7 @@ static void organize_leave_cb(lv_event_t *e) {
 
 static void build_scan_page(gui_config_t *cfg) {
 	scan_screen = lv_obj_create(NULL);
+	artistexceptions_init(cfg, organize_touched);
 	lv_obj_t *container = settingsrow_page(scan_screen, cfg, "musicsettings_scan_options");
 	settingsrow_title_corner_slots(settingsrow_page_title(scan_screen), cfg, 0);
 
@@ -1762,10 +1763,6 @@ static void build_dsd_page(gui_config_t *cfg) {
 	dsd_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(dsd_screen, cfg, "musicsettings_dsd");
 
-	// The DAC is the only thing that plays DSD here, so this is the only place
-	// its level can be touched at all. Loaded before the row: the row paints
-	// itself from what the audio side holds.
-	alsa_set_dsd_gain_index((int)config_get_int("audio", "dsd_gain", 0));
 	settingsrow_toggle_pills(container, "musicsettings_dsd_gain", dsd_gain_toggle_cb, &dsd_gain_switch,
 							 &dsd_gain_pills);
 	for (int i = 0; i < DSD_GAIN_MAX_DB; i++) {
@@ -1898,22 +1895,39 @@ static void musicsettings_loaded_cb(lv_event_t *e) {
 	rg_refresh();
 }
 
+typedef struct {
+	lv_obj_t **screen;
+	void (*build)(gui_config_t *);
+} musicsettings_page_t;
+
+static const musicsettings_page_t scan_page = {&scan_screen, build_scan_page};
+static const musicsettings_page_t library_page = {&library_screen, build_library_page};
+static const musicsettings_page_t nowplaying_page = {&nowplaying_screen, build_nowplaying_page};
+static const musicsettings_page_t dsd_page = {&dsd_screen, build_dsd_page};
+static gui_config_t *page_cfg;
+
+static void open_page_cb(lv_event_t *e) {
+	if (player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active()) {
+		return;
+	}
+	const musicsettings_page_t *page = lv_event_get_user_data(e);
+	if (!*page->screen) {
+		page->build(page_cfg);
+	}
+	switch_screen(*page->screen);
+}
+
 void musicsettings_init(gui_config_t *cfg) {
+	page_cfg = cfg;
 	lv_obj_t *container = settingsrow_page(musicsettings_screen, cfg, "music");
 
 	// In groups: the library, what playback does around a track, the sound from
 	// the engine's gains to the effects, the volume, and the DAC's own switches
 	// at the end.
 	settingsrow_heading(container, "musicsettings_section_library");
-	artistexceptions_init(cfg, organize_touched);
-	build_scan_page(cfg);
-	settingsrow_add(container, "musicsettings_scan_options", NULL, switch_screen_cb, scan_screen);
-
-	build_library_page(cfg);
-	settingsrow_add(container, "musicsettings_library", NULL, switch_screen_cb, library_screen);
-
-	build_nowplaying_page(cfg);
-	settingsrow_add(container, "musicsettings_now_playing", NULL, switch_screen_cb, nowplaying_screen);
+	settingsrow_add(container, "musicsettings_scan_options", NULL, open_page_cb, (void *)&scan_page);
+	settingsrow_add(container, "musicsettings_library", NULL, open_page_cb, (void *)&library_page);
+	settingsrow_add(container, "musicsettings_now_playing", NULL, open_page_cb, (void *)&nowplaying_page);
 
 	lastfmsettings_init(cfg);
 	settingsrow_add(container, "lastfm", NULL, switch_screen_cb, lastfmsettings_screen());
@@ -1998,8 +2012,7 @@ void musicsettings_init(gui_config_t *cfg) {
 		}
 	}
 
-	build_dsd_page(cfg);
-	settingsrow_add(container, "musicsettings_dsd", NULL, switch_screen_cb, dsd_screen);
+	settingsrow_add(container, "musicsettings_dsd", NULL, open_page_cb, (void *)&dsd_page);
 
 	theme_register_refresh(rg_refresh);
 	theme_register_refresh(dsd_gain_refresh);
@@ -2009,6 +2022,7 @@ void musicsettings_init(gui_config_t *cfg) {
 	// already written a volume by this point, so the gain is re-applied here to
 	// keep the two consistent.
 	fade_apply_setting();
+	alsa_set_dsd_gain_index((int)config_get_int("audio", "dsd_gain", 0));
 
 	set_dac_filter((int)config_get_int("audio", "dac_filter", 0));
 	set_dac_dre((int)config_get_int("audio", "dac_dre", 1));
