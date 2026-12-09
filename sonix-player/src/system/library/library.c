@@ -430,6 +430,7 @@ typedef enum {
 	SCAN_REORGANIZE,
 } scan_mode_t;
 static volatile scan_mode_t scan_mode;
+static void (*scan_finished)(bool);
 
 // Settings changed while the scan thread was busy: it files the index again
 // under `pending_rules` before it finishes.
@@ -6796,6 +6797,9 @@ static void *scan_thread_func(void *arg) {
 			if (scan_mode == SCAN_UPDATE && update_listener) {
 				update_listener(update_outcome, update_added, update_removed, update_replaced);
 			}
+			if (scan_finished) {
+				scan_finished(update_outcome == LIBRARY_UPDATE_FINISHED && !scan_cancel && !scan_db_failed);
+			}
 			scan_running = false;
 			pthread_mutex_unlock(&rules_lock);
 			break;
@@ -6807,8 +6811,10 @@ static void *scan_thread_func(void *arg) {
 	return NULL;
 }
 
-static bool scan_launch(const char *root, scan_mode_t mode) {
+static bool scan_launch(const char *root, scan_mode_t mode, void (*finished)(bool)) {
+	pthread_mutex_lock(&rules_lock);
 	if (!db || scan_running || ((!root || !root[0]) && mode != SCAN_REORGANIZE)) {
+		pthread_mutex_unlock(&rules_lock);
 		return false;
 	}
 
@@ -6818,6 +6824,7 @@ static bool scan_launch(const char *root, scan_mode_t mode) {
 	scan_folders_load();
 	rules_load(&rules);
 	scan_mode = mode;
+	scan_finished = finished;
 	scan_id_base = 0;
 	scan_found = 0;
 	scan_cancel = false;
@@ -6838,11 +6845,13 @@ static bool scan_launch(const char *root, scan_mode_t mode) {
 
 	if (pthread_create(&scan_thread, NULL, scan_thread_func, NULL) != 0) {
 		scan_running = false;
+		pthread_mutex_unlock(&rules_lock);
 		fprintf(stderr, "library: could not start the scan thread\n");
 		return false;
 	}
 
 	pthread_detach(scan_thread);
+	pthread_mutex_unlock(&rules_lock);
 	return true;
 }
 
@@ -6853,7 +6862,11 @@ bool library_scan_start(const char *root) {
 	if (db_damaged && !scan_running) {
 		replace_damaged();
 	}
-	return scan_launch(root, SCAN_FULL);
+	return scan_launch(root, SCAN_FULL, NULL);
+}
+
+bool library_refresh_after_sync(const char *root, void (*finished)(bool)) {
+	return scan_launch(root, SCAN_UPDATE, finished);
 }
 
 // Leaves the settings as they are now for the scan thread to file the index
@@ -6885,7 +6898,7 @@ bool library_reorganize(void) {
 	if (update_listener) {
 		update_listener(LIBRARY_UPDATE_REORGANIZING, 0, 0, 0);
 	}
-	if (scan_launch(NULL, SCAN_REORGANIZE) || reorganize_when_done(false)) {
+	if (scan_launch(NULL, SCAN_REORGANIZE, NULL) || reorganize_when_done(false)) {
 		return true;
 	}
 	if (update_listener) {
@@ -6941,7 +6954,7 @@ bool library_card_returned(const char *root) {
 	if (update_listener) {
 		update_listener(LIBRARY_UPDATE_LOOKING, 0, 0, 0);
 	}
-	if (!scan_launch(root, SCAN_UPDATE)) {
+	if (!scan_launch(root, SCAN_UPDATE, NULL)) {
 		if (update_listener) {
 			update_listener(LIBRARY_UPDATE_STOPPED, 0, 0, 0);
 		}

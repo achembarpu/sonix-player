@@ -116,6 +116,8 @@ typedef struct {
 
 	// Sensitive form requests must use HTTPS and never follow a redirect.
 	bool direct_https;
+	// Keep credentials scoped to the requested endpoint, including loopback.
+	bool no_redirect;
 	http_watch_fd_fn watch_fd;
 	void *watch_context;
 
