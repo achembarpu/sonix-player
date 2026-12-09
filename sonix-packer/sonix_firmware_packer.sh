@@ -63,6 +63,7 @@ FONT_CODEC=zopfli
 R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
 INCLUDE_TAILSCALE=0
+R1_RELEASE_KEY=
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--strip-elf-symbols)
@@ -78,6 +79,9 @@ while [ $# -gt 0 ]; do
 	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
 	--tailscale) INCLUDE_TAILSCALE=1 ;;
+	--r1-release-key)
+		[ "$#" -ge 2 ] || { echo "--r1-release-key requires a public PEM file" >&2; exit 1; }
+		R1_RELEASE_KEY=$2; shift ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
 	esac
@@ -107,6 +111,12 @@ die()  { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
 # Where everything lives
 # ==========================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+if [ -n "$R1_RELEASE_KEY" ]; then
+	[ -r "$R1_RELEASE_KEY" ] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "$R1_RELEASE_KEY" &&
+		! grep -q 'PRIVATE KEY' "$R1_RELEASE_KEY" || die "Expected an R1 release public key in PEM format."
+	R1_RELEASE_KEY="$(cd "$(dirname "$R1_RELEASE_KEY")" && pwd)/$(basename "$R1_RELEASE_KEY")"
+fi
 
 PLAYER_BIN="$SCRIPT_DIR/sonix_player"
 LAUNCH_BIN="$SCRIPT_DIR/sonix_launch"
@@ -1154,6 +1164,9 @@ build_one() {
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
+	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_RELEASE_KEY" ]; then
+		install -D -m 644 "$R1_RELEASE_KEY" "$SQUASH_DIR/usr/share/sonix/r1-release.pem"
+	fi
 	if [ "$MODEL_DIR" = R1 ] && [ "$INCLUDE_TAILSCALE" -eq 1 ]; then
 		install -m 755 "$DAEMON_BIN" "$SQUASH_DIR/usr/bin/tailscaled"
 		mkdir -p "$SQUASH_DIR/usr/share/tailscale"

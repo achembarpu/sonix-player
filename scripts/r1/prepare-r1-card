@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Seal or stage a local signed HiBy R1 firmware and add-on bundle."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+
+FILES = {
+    "firmware": ("r1.upt", "firmware-r1-broadcom", ""),
+    "tailscale": ("tailscale.squashfs", "tailscale-r1-v1", "Tailscale Setup"),
+    "syncthing": ("syncthing.squashfs", "syncthing-r1-v1", "Syncthing Setup"),
+}
+
+
+def openssl(*args):
+    subprocess.run(["openssl", "pkeyutl", *args], check=True, stdout=subprocess.DEVNULL)
+
+
+def manifest(payload, kind):
+    with payload.open("rb") as source:
+        return f"{kind} {hashlib.file_digest(source, 'sha256').hexdigest()}\n".encode("ascii")
+
+
+def copy_file(source, dest):
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise ValueError(f"refusing to replace {dest}")
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as handle:
+        temp = Path(handle.name)
+        try:
+            with source.open("rb") as data:
+                shutil.copyfileobj(data, handle)
+            handle.close()
+            temp.replace(dest)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def seal(args):
+    with tempfile.TemporaryDirectory(dir=args.bundle.parent) as work:
+        new = Path(work)
+        for option, (name, kind, _) in FILES.items():
+            source = getattr(args, option)
+            if source is None:
+                continue
+            payload, metadata, signature = (new / (name + extra) for extra in ("", ".sha256", ".sig"))
+            shutil.copyfile(source, payload)
+            metadata.write_bytes(manifest(payload, kind))
+            openssl("-sign", "-rawin", "-inkey", args.key, "-in", metadata, "-out", signature)
+        args.bundle.mkdir()
+        for item in new.iterdir():
+            item.replace(args.bundle / item.name)
+
+
+def stage(args):
+    if not args.card.is_dir() or not args.bundle.is_dir():
+        raise ValueError("the bundle and microSD mount must exist")
+    selected = args.only or [option for option, (name, _, _) in FILES.items()
+                             if (args.bundle / name).is_file()]
+    if not selected:
+        raise ValueError("the bundle has no R1 payloads")
+    with tempfile.TemporaryDirectory() as work:
+        verified = Path(work)
+        for option in dict.fromkeys(selected):
+            name, kind, directory = FILES[option]
+            payload, metadata, signature = (verified / (name + extra) for extra in ("", ".sha256", ".sig"))
+            for item in (payload, metadata, signature):
+                source = args.bundle / item.name
+                if not stat.S_ISREG(source.lstat().st_mode):
+                    raise ValueError(f"expected a regular bundle file: {source}")
+                shutil.copyfile(source, item)
+            openssl("-verify", "-rawin", "-pubin", "-inkey", args.key, "-in", metadata, "-sigfile", signature)
+            if metadata.read_bytes() != manifest(payload, kind):
+                raise ValueError(f"wrong target or digest for {name}")
+            dest = args.card / directory
+            if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+                raise ValueError(f"expected a directory: {dest}")
+        # Publish additive files first. The OTA becomes visible only after all
+        # of its selected add-ons have reached the card.
+        for option in ("tailscale", "syncthing", "firmware"):
+            if option not in selected:
+                continue
+            name, _, directory = FILES[option]
+            dest = args.card / directory
+            dest.mkdir(exist_ok=True)
+            for extra in ((".sha256", ".sig", "") if directory else ("",)):
+                copy_file(verified / (name + extra), dest / (name + extra))
+            print(dest / name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    pack = commands.add_parser("seal", help="sign local release artifacts with an Ed25519 private key")
+    pack.add_argument("bundle", type=Path)
+    pack.add_argument("--key", required=True, type=Path)
+    for artifact in FILES:
+        pack.add_argument(f"--{artifact}", type=Path)
+    copy = commands.add_parser("stage", help="verify and copy artifacts for the Broadcom BCM43430 R1")
+    copy.add_argument("bundle", type=Path)
+    copy.add_argument("card", type=Path)
+    copy.add_argument("--key", required=True, type=Path, help="trusted Ed25519 public key")
+    copy.add_argument("--device", required=True, choices=["r1-broadcom"])
+    copy.add_argument("--only", action="append", choices=FILES)
+    args = parser.parse_args()
+    try:
+        if args.action == "seal":
+            if not any(getattr(args, artifact) for artifact in FILES):
+                parser.error("select an artifact to sign")
+            seal(args)
+        else:
+            stage(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
