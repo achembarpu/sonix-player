@@ -86,6 +86,12 @@ long growfile_tell(growfile_t *g);
 // indistinguishable from a normal one.
 bool growfile_take_starved(growfile_t *g);
 
+// A progressive MP4 can use a detached index from the end of the original
+// file. The writer owns footer until finish, and each MP4 reader duplicates it.
+void growfile_mp4_index(const char *path, long start, long end, int footer, long footer_start);
+bool growfile_mp4_layout(growfile_t *g, long *total, long *start, long *end, int *footer, long *footer_start);
+bool growfile_read_at(growfile_t *g, void *out, size_t bytes, long offset);
+
 // How much has arrived and how much there will be in total, for the reader.
 // False when that file is no longer growing (it is all there) or when the
 // server never stated the final size.

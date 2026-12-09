@@ -1170,11 +1170,24 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
-						   int *status_out, http_watch_fd_fn watch, void *context) {
+						   int *status_out, http_watch_fd_fn watch, void *context, const http_file_range_t *range) {
 	memset(st, 0, sizeof(*st));
 	st->fd = -1;
 	*status_out = 0;
 	clear_last_error();
+
+	char extra[128], expected[96];
+	if (range) {
+		const http_stream_t *original = range->original;
+		long total = original->content_length;
+		if (range->start <= 0 || range->start >= total || !original->accepts_ranges ||
+			strlen(original->last_modified) != 29 ||
+			strspn(original->last_modified, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,: ") != 29) {
+			return false;
+		}
+		snprintf(extra, sizeof(extra), "Range: bytes=%ld-\r\nIf-Range: %s\r\n", range->start, original->last_modified);
+		snprintf(expected, sizeof(expected), "bytes %ld-%ld/%ld", range->start, total - 1, total);
+	}
 
 	url_t u;
 	conn_t conn;
@@ -1182,7 +1195,7 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	if (!url_parse(url, &u) || !u.secure || !conn_open(&conn, &u, timeout_secs, err, sizeof(err), watch, context)) {
 		return false;
 	}
-	const http_req_t req = {.method = "POST", .body = form};
+	const http_req_t req = {.method = "POST", .body = form, .extra_headers = range ? extra : NULL};
 	if (!send_request(&conn, &u, &req, true)) {
 		conn_close(&conn);
 		return false;
@@ -1192,9 +1205,26 @@ bool http_stream_post_file(http_stream_t *st, const char *url, const char *form,
 	*status_out = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len, true);
 	size_t bytes = 0;
 	bool chunked, sized;
-	if (*status_out != 200 || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
+	if (*status_out != (range ? 206 : 200) || !response_framing(headers, (size_t)LONG_MAX, &chunked, &sized, &bytes) ||
 		(!sized && !chunked) || (sized && (!bytes || bytes < (size_t)st->lead_len)) ||
 		!recv_timeout(conn.fd, conn.idle_timeout_us)) {
+		conn_close(&conn);
+		return false;
+	}
+	char range_header[96];
+	st->accepts_ranges = find_header(headers, "Accept-Ranges", range_header, sizeof(range_header), true) == 1 &&
+		strcasecmp(range_header, "bytes") == 0;
+	if (find_header(headers, "Last-Modified", st->last_modified, sizeof(st->last_modified), true) != 1) {
+		st->last_modified[0] = '\0';
+	}
+	if (find_header(headers, "ETag", st->etag, sizeof(st->etag), true) != 1) {
+		st->etag[0] = '\0';
+	}
+	if (range && (!sized || bytes != (size_t)(range->original->content_length - range->start) ||
+				  find_header(headers, "Content-Range", range_header, sizeof(range_header), true) != 1 ||
+				  strcmp(range_header, expected) != 0 ||
+				  strcmp(st->last_modified, range->original->last_modified) != 0 ||
+				  strcmp(st->etag, range->original->etag) != 0)) {
 		conn_close(&conn);
 		return false;
 	}

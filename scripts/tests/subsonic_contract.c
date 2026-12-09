@@ -9,6 +9,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/decode/mp4.h"
 #include "src/system/streaming/subsonic.h"
 #include "src/system/streaming/subsonicplay.h"
 #include "src/system/streaming/subsonicsession.h"
@@ -230,6 +231,45 @@ static void check_proxy_track(const subsonic_profile_t *profile, bool truncated)
 	}
 }
 
+static void check_mp4_start(const subsonic_profile_t *profile, const char *mode) {
+	proxy_track_case = true;
+	assert(subsonic_session_set(profile, false));
+	subsonic_play_init();
+	subsonic_item_t item = {.id = SONG, .suffix = "m4a", .duration = 200};
+	subsonic_list_t list = {.items = &item, .count = 1};
+
+	struct timespec start, ready;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	assert(subsonic_play_list(&list, 0));
+	posted_t result = take_post();
+	result.call(result.arg);
+	assert(resumed == 1 && !subsonic_play_waiting());
+
+	growfile_t *source = NULL;
+	mp4_file_t *mp4 = mp4_open_growing(paths[0], &source);
+	unsigned char packet[4];
+	assert(mp4 && mp4_read_audio_frame(mp4, 0, packet, sizeof(packet)) == sizeof(packet));
+	assert(memcmp(packet, "song", sizeof(packet)) == 0);
+	bool early = strcmp(mode, "mp4-invalid-range") != 0;
+	assert((source != NULL) == early);
+	clock_gettime(CLOCK_MONOTONIC, &ready);
+	long elapsed = (ready.tv_sec - start.tv_sec) * 1000 + (ready.tv_nsec - start.tv_nsec) / 1000000;
+	mp4_close(mp4);
+
+	// Once the sequential download completes, the cache must still be the
+	// original full MP4, usable by the ordinary reader.
+	struct timespec delay = {.tv_nsec = 10000000};
+	for (int i = 0; subsonic_play_network_wanted() && i < 400; i++) {
+		nanosleep(&delay, NULL);
+	}
+	assert(!subsonic_play_network_wanted() && !subsonic_play_failed(paths[0]));
+	mp4 = mp4_open(paths[0]);
+	assert(mp4 && mp4_read_audio_frame(mp4, 0, packet, sizeof(packet)) == sizeof(packet));
+	assert(memcmp(packet, "song", sizeof(packet)) == 0);
+	mp4_close(mp4);
+	printf("PASS %s first packet at %ld ms%s\n", mode, elapsed, early ? " during transfer" : " after complete download");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 7);
 	const char *mode = argv[1], *url = argv[2], *ca = argv[3], *settings = argv[4], *user = argv[6];
@@ -256,6 +296,8 @@ int main(int argc, char **argv) {
 		check_sign_in(mode, settings, &profile);
 	} else if (!strncmp(mode, "proxy-track", sizeof("proxy-track") - 1)) {
 		check_proxy_track(&profile, !strcmp(mode, "proxy-track-short"));
+	} else if (strncmp(mode, "mp4-", 4) == 0) {
+		check_mp4_start(&profile, mode);
 	} else if (strcmp(mode, "browse") == 0) {
 		browse(&profile);
 	} else if (strcmp(mode, "invalid-id") == 0) {

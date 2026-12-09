@@ -157,6 +157,9 @@ typedef struct {
 	// Content-Length, or 0 when the server does not send it -- always the case
 	// for a radio station, and almost never for a downloaded file.
 	long content_length;
+	bool accepts_ranges;
+	char last_modified[32];
+	char etag[128];
 	// Used by authenticated file downloads through HTTP/1.1 proxies.
 	bool chunked, chunk_done;
 	long chunk_left;
@@ -190,10 +193,15 @@ typedef struct {
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
-// For authenticated file transfers. Direct HTTPS POST, identity encoding,
-// and a positive Content-Length are required. No ICY or redirects.
+typedef struct {
+	long start;
+	const http_stream_t *original;
+} http_file_range_t;
+
+// Authenticated audio over direct HTTPS POST, with no redirects or ICY. An
+// optional suffix range must match the framing and validators of the original.
 bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
-						   int *status_out, http_watch_fd_fn watch, void *context);
+						   int *status_out, http_watch_fd_fn watch, void *context, const http_file_range_t *range);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

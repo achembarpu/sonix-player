@@ -384,8 +384,9 @@ static void stream_error_body(http_stream_t *stream, subsonic_error_t *error) {
 	}
 }
 
-bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
-					 subsonic_error_t *error, http_watch_fd_fn watch, void *context) {
+static bool open_stream(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
+						subsonic_error_t *error, http_watch_fd_fn watch, void *context,
+						const http_file_range_t *range) {
 	*error = (subsonic_error_t){.code = -1};
 	char url[sizeof(profile->server) + 48], form[2200];
 	char encoded[SUBSONIC_ID_SIZE * 3 + 4];
@@ -396,9 +397,12 @@ bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_str
 	size_t used = strlen(form);
 	snprintf(form + used, sizeof(form) - used, "&id=%s&format=raw", encoded);
 	snprintf(url, sizeof(url), "%s/rest/stream.view", profile->server);
-	bool ok = http_stream_post_file(stream, url, form, TIMEOUT_SECS, &error->status, watch, context);
+	bool ok = http_stream_post_file(stream, url, form, range ? 2 : TIMEOUT_SECS, &error->status, watch, context, range);
 	subsonic_clear(form, sizeof(form));
 	if (!ok) {
+		if (range) {
+			return false;
+		}
 		if (error->status == 404) {
 			error_text(error, tr("subsonic_missing"));
 		} else if (error->status == 200) {
@@ -416,4 +420,15 @@ bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_str
 		return false;
 	}
 	return true;
+}
+
+bool subsonic_stream(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
+					subsonic_error_t *error, http_watch_fd_fn watch, void *context) {
+	return open_stream(profile, id, stream, error, watch, context, NULL);
+}
+
+bool subsonic_stream_range(const subsonic_profile_t *profile, const char *id, http_stream_t *stream,
+						   http_watch_fd_fn watch, void *context, const http_file_range_t *range) {
+	subsonic_error_t error;
+	return open_stream(profile, id, stream, &error, watch, context, range);
 }

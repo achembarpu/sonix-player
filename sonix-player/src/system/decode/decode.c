@@ -2253,7 +2253,7 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 		// The container is opened before deciding which decoder to build: .m4a
 		// and .m4b can hold either AAC or ALAC, and the sample entry is the
 		// only place that says which.
-		mp4_file_t *mp4 = mp4_open(filepath);
+		mp4_file_t *mp4 = mp4_open_growing(filepath, &dec->growing);
 		if (!mp4) {
 			fprintf(stderr, "decode: %s is not an MP4 with audio we know how to play\n", filepath);
 			free(dec);
@@ -2954,12 +2954,14 @@ void decoder_close(decoder_t *dec) {
 		stb_vorbis_close(dec->impl.vorbis);
 		break;
 	case DECODE_FORMAT_AAC_MP4:
+		growing = NULL; // The MP4 reader owns its growing source.
 		aac_state_free(dec->impl.aac);
 		break;
 	case DECODE_FORMAT_AAC_ADTS:
 		adts_state_free(dec->impl.adts);
 		break;
 	case DECODE_FORMAT_ALAC_MP4:
+		growing = NULL;
 		alac_state_free(dec->impl.alac);
 		break;
 	case DECODE_FORMAT_OPUS:

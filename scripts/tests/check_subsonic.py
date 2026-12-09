@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
+import time
 from urllib.parse import parse_qs
 
 REPO = Path(__file__).resolve().parents[2]
@@ -21,6 +23,29 @@ SECOND_SONG = "song:second"
 USER = "fixture+listener"
 PASSWORD = "fixture-secret"
 TIME_MS = "1796000123000"
+
+
+def mp4_fixture(front):
+    """Build a sample-table fixture with one known packet and a long media box."""
+    def box(kind, data):
+        return struct.pack(">I4s", 8 + len(data), kind) + data
+
+    def words(*values):
+        return struct.pack(f">{len(values)}I", *values)
+
+    def index(offset):
+        sample = box(b"alac", bytes(28) + box(b"alac", bytes(28)))
+        tables = (box(b"stsd", words(0, 1) + sample) + box(b"stts", words(0, 1, 1, 4096))
+                  + box(b"stsz", words(0, 4, 1)) + box(b"stsc", words(0, 1, 1, 1, 1))
+                  + box(b"stco", words(0, 1, offset)))
+        media = box(b"hdlr", bytes(8) + b"soun") + box(b"minf", box(b"stbl", tables))
+        return box(b"moov", box(b"trak", box(b"mdia", media)))
+
+    head = box(b"ftyp", b"M4A ")
+    body = box(b"mdat", b"song" + bytes(3_200_000))
+    if front:
+        return head + index(len(head) + len(index(0)) + 8) + body
+    return head + body + index(len(head) + 8)
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -38,6 +63,36 @@ class Fixture(BaseHTTPRequestHandler):
         self.send(json.dumps({"subsonic-response": {
             "status": "ok", "version": "1.16.1", "type": "Aurral", "openSubsonic": True, **payload,
         }}).encode())
+
+    def serve_mp4(self, mode):
+        data = mp4_fixture(front=mode == "mp4-front")
+        start = 12 + 8 + 4 + 3_200_000
+        stamp = "Wed, 01 Jan 2020 00:00:00 GMT"
+        suffix = self.headers.get("Range")
+        if suffix:
+            assert mode != "mp4-front" and suffix == f"bytes={start}-"
+            assert self.headers["If-Range"] == stamp
+            self.send_response(206)
+            first = start + (mode == "mp4-invalid-range")
+            self.send_header("Content-Range", f"bytes {first}-{len(data) - 1}/{len(data)}")
+            data = data[start:]
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "audio/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Last-Modified", stamp)
+        self.send_header("ETag", 'W/"synthetic-fixture"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if suffix:
+            self.wfile.write(data)
+            return
+        try:
+            self.wfile.write(data[:96_000])
+            time.sleep(2.5)  # Distinguish playable prefix from full download.
+            self.wfile.write(data[96_000:])
+        except (OSError, ssl.SSLError):
+            pass
 
     def do_POST(self):
         form = {k: v[0] for k, v in parse_qs(
@@ -92,6 +147,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.json(playlist={"entry": [dict(item, id="flow-song:slow"), item, dict(item, id="shared-song:short")]})
         elif self.path.endswith("/stream.view"):
             assert form["format"] == "raw"
+            if self.path.startswith("/mp4-"):
+                assert form["id"] == SONG
+                self.serve_mp4(self.path.split("/")[1])
+                return
             if form["id"] == "flow-song:slow":
                 self.server.release_slow.clear()
                 if self.path.startswith("/slow-headers/"):
@@ -225,7 +284,7 @@ def main():
         sources = [
             "core/config", "core/json", "core/md5", "core/sha256", "net/http", "net/tls",
             "streaming/subsonic", "streaming/subsonicsession", "streaming/subsonicplay",
-            "streaming/streamturn", "decode/growfile",
+            "streaming/streamturn", "decode/growfile", "decode/mp4",
         ]
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
@@ -257,6 +316,11 @@ def main():
             assert PASSWORD.encode() not in logs and b"&t=" not in logs and b"&s=" not in logs, logs
             if result.returncode:
                 raise RuntimeError(f"{mode} exited {result.returncode}\n{logs.decode(errors='replace')}")
+            if mode.startswith("mp4-"):
+                cached = list((card_path / ".local/subsonic-stream").glob("*.m4a"))
+                assert len(cached) == 1 and cached[0].read_bytes() == mp4_fixture(mode == "mp4-front")
+                cached[0].unlink()
+                print(result.stdout.decode().strip())
 
         def remember(mode):
             run(f"remember-{mode}", "https://music.fixture.invalid")
@@ -291,6 +355,8 @@ def main():
             run("proxy-track-short", url + "/proxy-track-short")
             run("proxy-track-recover", url + "/proxy-track-recover")
             assert server.proxy_attempts == {"proxy-track": 1, "proxy-track-short": 2, "proxy-track-recover": 2}
+            for mode in ("mp4-front", "mp4-tail", "mp4-invalid-range"):
+                run(mode, f"{url}/{mode}")
             run("drip", url + "/drip")
             run("cancel-before-headers", url + "/slow-headers")
             run("auth-fail", url, user="other")
