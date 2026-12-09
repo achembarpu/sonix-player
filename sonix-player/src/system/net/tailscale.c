@@ -251,7 +251,8 @@ static bool wait_for_endpoint_refresh(int64_t reconnect_deadline, bool (*watch)(
 	}
 }
 
-int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
+static int dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context,
+				bool recover) {
 	if (!tailnet_hostname(host)) {
 		*error = "tailscale_hostname";
 		return -1;
@@ -260,7 +261,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 	bool allowed = enabled && !forget_pending && !stop_requested && !shutting_down;
 	unsigned started_at = revision;
 	int64_t now = monotonic_ms();
-	int64_t retry_deadline = has_identity && reconnect_until > now ? reconnect_until : 0;
+	int64_t retry_deadline = recover && has_identity && reconnect_until > now ? reconnect_until : 0;
 	pthread_mutex_unlock(&lock);
 	int64_t retry_limit = now + TAILSCALE_RECONNECT_MS;
 	if (!allowed) {
@@ -310,7 +311,7 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 		bool unchanged = revision == started_at && !stop_requested && !shutting_down;
 		// Address acquisition can follow radio wake by several seconds.
 		// Give the daemon a chance to reconnect after that notification too.
-		retry_deadline = has_identity ? reconnect_until : 0;
+		retry_deadline = recover && has_identity ? reconnect_until : 0;
 		if (retry_deadline > retry_limit) {
 			retry_deadline = retry_limit;
 		}
@@ -338,6 +339,15 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 	}
 	*error = code ? "tailscale_service_unreachable" : "tailscale_unavailable";
 	return -1;
+}
+
+int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
+	return dial(host, port, timeout, error, watch, context, true);
+}
+
+int tailscale_try_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *),
+					  void *context) {
+	return dial(host, port, timeout, error, watch, context, false);
 }
 
 bool tailscale_available(void) {

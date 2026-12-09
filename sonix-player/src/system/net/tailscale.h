@@ -50,6 +50,9 @@ bool tailscale_routes_host(const char *host);
 // Returns a private, tailnet-only tunnel to the host. The caller still owns
 // origin TLS, including SNI and hostname verification.
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context);
+// Try the existing tunnel route once, within the supplied dial timeout.
+int tailscale_try_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *),
+					  void *context);
 
 // Zero outside enrolled Wi-Fi recovery. A retry in one request uses the
 // same CLOCK_MONOTONIC deadline even if later network events extend recovery.
