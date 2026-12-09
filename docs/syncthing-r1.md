@@ -37,6 +37,11 @@ the receipt arrived, the folder has no pending files, and the index
 refresh finished. You can turn Wi-Fi off and keep playing. The screen
 shows the last completed update for the current card session.
 
+The player watches local Syncthing events and periodically reconciles status.
+When the event history is complete, the library refresh can start in the
+common parent of the changed music files. After a restart or missed events,
+the normal library refresh checks the whole card or the selected scan folders.
+
 With an ordinary Syncthing share, **Connected** means the peer is online.
 Use Sonix's library scan to add music from that share to the music index.
 
@@ -60,3 +65,20 @@ The binary, Syncthing configuration, GUI API key, and device identity stay
 in root-only internal storage. The received music and sync index live on
 the card. The card package can be removed after installation. Deletions
 on the source device also propagate to the R1.
+
+## Browser asset trials
+
+The player uses the Syncthing REST API on loopback. To compare package sizes
+from the same verified upstream source, supply a vendored source tree, Go,
+Zig, a MIPS strip tool and the SquashFS tools.
+
+```sh
+MIPS_STRIP=/path/to/mipsel-linux-gnu-strip \
+    scripts/r1/build-syncthing-variants /path/to/syncthing v2.2.0 ./variants
+```
+
+The `full` profile retains the upstream browser UI. The `lean` profile
+retains the UI and uses only WOFF2 for its icon font. The `api` profile
+uses the upstream `noassets` build and provides the REST API for the Sonix
+wizard. All use the same sync engine and the normal 64 KiB LZO add-on
+format. See the [release tool](r1-card-release.md) to sign a selected package.
