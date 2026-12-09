@@ -163,6 +163,8 @@ bool library_organize_check(void);
 // other settings than the current ones (library_reorganize) is filed again as
 // well: after the run, or on its own when the setting is off.
 bool library_card_returned(const char *root);
+// Refresh after a completed file sync. Called back on the scan thread.
+bool library_refresh_after_sync(const char *root, void (*finished)(bool));
 
 // Told about a Detect changes run: LOOKING as soon as it is asked for, on the
 // thread that asked; then, on the scan thread, ADDING with the number of new

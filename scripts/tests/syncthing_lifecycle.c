@@ -10,10 +10,53 @@
 #include <unistd.h>
 
 #include "src/system/core/config.h"
+#include "src/system/net/http.h"
 #include "src/system/net/syncthing.h"
 #include "src/system/net/tailscale.h"
 
 static bool wifi = true, card = true, tailnet = true, tailnet_online = true;
+static bool connected;
+static unsigned pending, scans;
+static void (*scan_done)(bool);
+
+#define RECEIPT FIXTURE_CARD "/Syncthing Music/_sonix_playlists/sync-receipt.json"
+
+bool http_request(const char *url, const http_req_t *req, char **out, size_t *len, size_t limit, int timeout, int *status) {
+	(void)len;
+	(void)limit;
+	(void)timeout;
+	(void)status;
+	assert(req->no_redirect && strstr(req->extra_headers, "X-API-Key: "));
+	if (strstr(url, "system/connections")) {
+		*out = strdup(connected ?
+			"{\"connections\":{\"BAAAAAA-AAAAAA7-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA-AAAAAAA\":{\"connected\":true}}}" : "{}");
+		return true;
+	}
+	assert(strstr(url, "db/status?folder=fixture"));
+	*out = strdup(pending ? "{\"state\":\"syncing\",\"needTotalItems\":1,\"pullErrors\":0}"
+						  : "{\"state\":\"idle\",\"needTotalItems\":0,\"pullErrors\":0}");
+	return true;
+}
+
+bool library_refresh_after_sync(const char *root, void (*finished)(bool)) {
+	assert(!strcmp(root, FIXTURE_CARD));
+	assert(!scan_done);
+	scan_done = finished;
+	scans++;
+	return true;
+}
+
+static void receipt(char digit, char audio) {
+	char generation[33], revision[65];
+	memset(generation, digit, 32);
+	generation[32] = '\0';
+	memset(revision, audio, 64);
+	revision[64] = '\0';
+	FILE *file = fopen(RECEIPT, "w");
+	assert(file);
+	fprintf(file, "{\"generation\":\"%s\",\"audio\":\"%s\"}\n", generation, revision);
+	assert(fclose(file) == 0);
+}
 
 bool storage_sd_ready(void) { return card; }
 bool storage_sd_writable(void) { return card; }
@@ -124,6 +167,42 @@ int main(int argc, char **argv) {
 	save_peer(&peer, "[fd7a:115c:a1e0::8]");
 	check_stopped(proxy);
 	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	assert(mkdir(FIXTURE_CARD "/Syncthing Music/_sonix_playlists", 0700) == 0);
+	receipt('1', 'a');
+	syncthing_sync_now();
+	syncthing_poll();
+	check_stopped(proxy);
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	connected = true;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_CONNECTED && !scans && !syncthing_last_sync());
+	receipt('2', 'a');
+	pending = 1;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_SYNCING && !scans);
+	pending = 0;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_SYNCING && !scans);
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_INDEXING && scans == 1);
+	scan_done(true);
+	scan_done = NULL;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_CURRENT && syncthing_last_sync());
+	receipt('3', 'a');
+	syncthing_poll();
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_CURRENT && scans == 1);
+	receipt('4', 'b');
+	syncthing_poll();
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_INDEXING && scans == 2);
+	scan_done(false);
+	scan_done = NULL;
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_SYNC_ERROR);
+	syncthing_poll();
+	assert(syncthing_status() == SYNCTHING_SYNC_ERROR && scans == 2);
 	card = false;
 	assert(syncthing_release_card());
 	check_stopped(proxy);

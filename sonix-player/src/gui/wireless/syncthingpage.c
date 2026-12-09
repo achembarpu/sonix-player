@@ -17,7 +17,7 @@
 #include "src/system/net/syncthing.h"
 
 lv_obj_t *syncthing_screen;
-static lv_obj_t *connection, *form, *enabled_row, *enabled_switch, *install_row, *pair_row, *home_status;
+static lv_obj_t *connection, *form, *enabled_row, *enabled_switch, *install_row, *pair_row, *home_status, *sync_row, *last_sync_label;
 static lv_obj_t *fields[3], *save_row, *import_row, *feedback, *pair_status, *spinner;
 static lv_obj_t *identity_row, *id_panel, *id_label, *id_qr;
 static keyboard_t *keyboard;
@@ -41,6 +41,11 @@ static void refresh_home(lv_timer_t *timer) {
 		[SYNCTHING_WIFI] = "tailscale_wait_wifi",
 		[SYNCTHING_TAILNET] = "syncthing_tailnet_wait",
 		[SYNCTHING_RUNNING] = "syncthing_running",
+		[SYNCTHING_CONNECTED] = "connected",
+		[SYNCTHING_SYNCING] = "syncthing_syncing",
+		[SYNCTHING_INDEXING] = "syncthing_indexing",
+		[SYNCTHING_CURRENT] = "syncthing_current",
+		[SYNCTHING_SYNC_ERROR] = "syncthing_sync_error",
 		[SYNCTHING_FAILED] = "syncthing_failed",
 	};
 	syncthing_setup_t result = syncthing_setup_result(NULL);
@@ -58,10 +63,29 @@ static void refresh_home(lv_timer_t *timer) {
 	lv_obj_set_state(install_row, LV_STATE_DISABLED, busy);
 	lv_obj_set_state(pair_row, LV_STATE_DISABLED, busy);
 	lv_obj_set_state(enabled_switch, LV_STATE_CHECKED, syncthing_enabled());
+	syncthing_status_t status = syncthing_status();
+	lv_obj_set_hidden(sync_row, !installed || !paired || !syncthing_enabled());
+	lv_obj_set_state(sync_row, LV_STATE_DISABLED, busy || status < SYNCTHING_CONNECTED ||
+					 status == SYNCTHING_SYNCING || status == SYNCTHING_INDEXING);
 	const char *current = busy ? "syncthing_working" : !installed && result == SYNCTHING_SETUP_ERROR ?
-		"syncthing_package_failed" : labels[syncthing_status()];
+		"syncthing_package_failed" : labels[status];
 	label_text(home_status, *current ? tr(current) : "");
 	lv_obj_set_hidden(home_status, !*current);
+	time_t last = syncthing_last_sync();
+	struct tm local;
+	char date[32], message[96];
+	bool dated = last > 0 && localtime_r(&last, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local);
+	if (dated) {
+		snprintf(message, sizeof(message), tr("syncthing_last_sync"), date);
+		label_text(last_sync_label, message);
+	}
+	lv_obj_set_hidden(last_sync_label, !dated);
+}
+
+static void sync_now(lv_event_t *event) {
+	(void)event;
+	syncthing_sync_now();
+	refresh_home(NULL);
 }
 
 static void reload_home(lv_event_t *event) {
@@ -339,10 +363,14 @@ static void load(lv_event_t *event) {
 	enabled_row = settingsrow_toggle(rows, "syncthing_use", &enabled_switch, toggle);
 	install_row = settingsrow_action(rows, "syncthing_install_from_card", install_clicked, NULL);
 	pair_row = settingsrow_add(rows, "syncthing_pair_device", NULL, open_pair, NULL);
+	sync_row = settingsrow_action(rows, "syncthing_sync_now", sync_now, NULL);
 	home_status = settingsrow_heading(rows, "");
 	lv_obj_set_style_margin_top(home_status, 8, 0);
 	lv_obj_set_width(home_status, lv_pct(100));
 	lv_label_set_long_mode(home_status, LV_LABEL_LONG_WRAP);
+	last_sync_label = settingsrow_heading(rows, "");
+	lv_obj_set_width(last_sync_label, lv_pct(100));
+	lv_label_set_long_mode(last_sync_label, LV_LABEL_LONG_WRAP);
 	build_pair(cfg);
 	pagetimer_bind(lv_timer_create(refresh_home, 500, NULL), syncthing_screen, NULL);
 	lv_obj_add_event_cb(syncthing_screen, reload_home, LV_EVENT_SCREEN_LOADED, NULL);

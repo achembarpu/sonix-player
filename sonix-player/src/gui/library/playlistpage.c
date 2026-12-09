@@ -16,6 +16,7 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/confirm.h"
+#include "src/gui/shell/pagetimer.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
@@ -23,6 +24,7 @@
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
 #include "src/system/library/playlists.h"
+#include "src/system/net/syncthing.h"
 #include "src/system/core/utils.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
@@ -340,6 +342,7 @@ typedef struct {
 
 static atomic_bool synced_loading;
 static unsigned synced_generation;
+static time_t playlists_synced_at;
 
 static void synced_open_clear(synced_open_t *job) {
 	playlists_synced_clear(&job->tracks);
@@ -1434,7 +1437,18 @@ void playlistpage_add_tracks(const char *const *paths, int count) {
 
 static void screen_loaded_cb(lv_event_t *e) {
 	(void)e;
+	playlists_synced_at = syncthing_last_sync();
 	if (!picking || rows_revision != library_revision(LIBRARY_LIST_PLAYLIST)) {
+		rebuild_rows();
+	}
+}
+
+static void refresh_synced_rows(lv_timer_t *timer) {
+	(void)timer;
+	time_t synced_at = syncthing_last_sync();
+	if (synced_at != playlists_synced_at && !picking && lv_obj_is_hidden(name_layer) &&
+		lv_obj_is_hidden(import_layer) && !switcher_back_drag_active()) {
+		playlists_synced_at = synced_at;
 		rebuild_rows();
 	}
 }
@@ -1610,6 +1624,7 @@ void playlistpage_init(gui_config_t *cfg) {
 
 	lv_obj_add_event_cb(playlistpage_screen, screen_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	lv_obj_add_event_cb(playlistpage_screen, screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
+	pagetimer_bind(lv_timer_create(refresh_synced_rows, 1000, NULL), playlistpage_screen, NULL);
 	switcher_attach_back_gesture(playlistpage_screen);
 	player_sheet_attach_drag(playlistpage_screen, true);
 }

@@ -23,15 +23,30 @@
    port, enter `host:port` or `[IPv6-address]:port`. Select **Pair**. The
    **Use Syncthing** switch controls when the player syncs. Open **Edit
    connection** to update the source later.
-5. The R1 receives music into **Syncthing Music** on the card. Scan the
-   folder in Sonix after the first transfer. Keep the player awake and on
-   Wi-Fi for large initial transfers.
+5. The R1 receives music into **Syncthing Music** on the card. Keep the
+   player awake and on Wi-Fi for large initial transfers.
 
 To avoid typing the IDs, put a UTF-8 `pairing.txt` in the
 `Syncthing Setup` folder on the card. Use three lines in order: the other
 device's ID, its address, and the shared folder ID. Select **Import from
 microSD** and review the fields before saving. Remove the file from
 the card after pairing if you want to keep those details private.
+
+## Sync music and playlists
+
+Turn on **Use Syncthing** to receive updates. **Sync now** reconnects the
+peer so a source running the Sonix playlist exporter can publish a fresh
+update immediately.
+
+On that source, the exporter publishes relative M3Us and a sync receipt
+in `_sonix_playlists`. Sonix reads the lists under **Music → Playlists**
+and refreshes the music index after audio changes. **Up to date** means
+the receipt arrived, the folder has no pending files, and the index
+refresh finished. You can turn Wi-Fi off and keep playing. The screen
+shows the last completed update for the current card session.
+
+With an ordinary Syncthing share, **Connected** means the peer is online.
+Use Sonix's library scan to add music from that share to the music index.
 
 ## Network and storage
 

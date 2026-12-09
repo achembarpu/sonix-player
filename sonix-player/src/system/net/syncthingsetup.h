@@ -24,6 +24,7 @@ bool syncthing_package_install(const atomic_bool *cancel);
 bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel);
 bool syncthing_peer_validate(syncthing_peer_t *peer, bool *tailnet);
 bool syncthing_peer_read(syncthing_peer_t *peer);
+bool syncthing_api_key(char key[49]);
 bool syncthing_peer_import(syncthing_peer_t *peer);
 bool syncthing_peer_write(const syncthing_peer_t *peer);
 

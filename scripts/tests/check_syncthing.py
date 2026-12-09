@@ -58,11 +58,11 @@ def main():
              f'-DFIXTURE_CARD="{card}"', "-I.",
              REPO / "scripts/tests/syncthing_lifecycle.c", "src/system/net/syncthing.c",
              "src/system/net/syncthingsetup.c", "src/system/core/sha256.c",
-             "src/system/core/config.c", "-pthread", "-o", exe],
+             "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-o", exe],
             cwd=REPO / "sonix-player", check=True,
         )
         subprocess.run([exe, expected, fake, work / "settings.ini"], check=True, timeout=15)
-    print("PASS checksum rollback, private identity, automatic routing, reconnect and card release")
+    print("PASS pairing, reconnect, fresh receipt and library refresh, and card release")
 
 
 if __name__ == "__main__":

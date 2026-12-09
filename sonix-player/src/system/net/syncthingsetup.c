@@ -379,25 +379,44 @@ static bool span_copy(char *out, size_t size, const char *start, const char *end
 // The one-peer receiver config (including the older offline installer and
 // Syncthing's canonical rewrite) has exactly one explicit TCP peer address.
 // A fresh generated config has none and must never be used to start a daemon.
-bool syncthing_peer_read(syncthing_peer_t *peer) {
+static char *read_config(void) {
 	if (!syncthing_package_installed() || !private_path(SYNCTHING_XML, 0600, false)) {
-		return false;
+		return NULL;
 	}
 	int fd = open_regular_at(AT_FDCWD, SYNCTHING_XML, CONFIG_LIMIT);
 	if (fd < 0) {
-		return false;
+		return NULL;
 	}
 	FILE *file = fdopen(fd, "r");
 	if (!file) {
 		close(fd);
-		return false;
+		return NULL;
 	}
 	char *xml = malloc(CONFIG_LIMIT + 1);
 	size_t n = xml ? fread(xml, 1, CONFIG_LIMIT, file) : 0;
 	bool ok = n && !ferror(file);
 	fclose(file);
+	if (!ok) {
+		free(xml);
+		return NULL;
+	}
+	xml[n] = '\0';
+	return xml;
+}
+
+bool syncthing_api_key(char key[49]) {
+	char *xml = read_config();
+	const char *tag = xml ? strstr(xml, "<apikey>") : NULL;
+	bool ok = tag && span_copy(key, 49, tag + 8, strstr(tag + 8, "</apikey>")) &&
+			  strlen(key) == 48 && strspn(key, "0123456789abcdefABCDEF") == 48;
+	free(xml);
+	return ok;
+}
+
+bool syncthing_peer_read(syncthing_peer_t *peer) {
+	char *xml = read_config();
+	bool ok = xml != NULL;
 	if (ok) {
-		xml[n] = '\0';
 		char *address = strstr(xml, "<address>tcp://");
 		char *folder = strstr(xml, "<folder id=\"");
 		char *device = NULL;
