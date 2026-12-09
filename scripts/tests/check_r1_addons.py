@@ -11,8 +11,10 @@ REPO = Path(__file__).resolve().parents[2]
 TOOL = REPO / "scripts/r1/prepare-r1-card"
 SOURCE = """
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #include "src/system/device/cardaddon.h"
 bool storage_sd_ready(void) { return true; }
 const char *storage_sd_root(void) { return TEST_CARD; }
@@ -25,6 +27,21 @@ int __wrap_fstatvfs(int fd, struct statvfs *space) {
         return 0;
     }
     return __real_fstatvfs(fd, space);
+}
+ssize_t __real_write(int fd, const void *data, size_t count);
+ssize_t __wrap_write(int fd, const void *data, size_t count) {
+    static bool partial;
+    if (getenv("SONIX_TEST_PARTIAL_WRITE")) {
+        if (partial) {
+            errno = ENOSPC;
+            return -1;
+        }
+        partial = true;
+        if (count > 8) {
+            count = 8;
+        }
+    }
+    return __real_write(fd, data, count);
 }
 static bool prepare(void *context) {
     unsigned *calls = context;
@@ -73,7 +90,7 @@ def main():
         run(os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I.",
             f'-DCARDADDON_KEY="{pub}"', f'-DCARDADDON_STATE="{addons}"', f'-DTEST_CARD="{card}"',
             f'-DSYNCTHING_HOME="{home}"', fixture, "src/system/device/cardaddon.c",
-            "src/system/core/sha256.c", "-Wl,--wrap=fstatvfs", "-ldl", "-o", exe, cwd=REPO / "sonix-player")
+            "src/system/core/sha256.c", "-Wl,--wrap=fstatvfs,--wrap=write", "-ldl", "-o", exe, cwd=REPO / "sonix-player")
 
         legacy, identity = home / "syncthing", home / "key.pem"
         legacy.write_bytes(b"installed executable")
@@ -96,8 +113,9 @@ def main():
         installed.chmod(0o600)
         # Reject both an initial shortfall and a later space decrease before
         # publishing, without touching either form of the existing executable.
-        for call in ("1", "2"):
-            env = dict(os.environ, SONIX_TEST_SPACE=call)
+        conditions = ({"SONIX_TEST_SPACE": "1"}, {"SONIX_TEST_SPACE": "2"}, {"SONIX_TEST_PARTIAL_WRITE": "1"})
+        for condition in conditions:
+            env = dict(os.environ, **condition)
             assert subprocess.run([exe], env=env).returncode == 2
             assert installed.read_bytes() == b"hsqs previous installed image"
             assert legacy.read_bytes() == b"installed executable"
