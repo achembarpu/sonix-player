@@ -137,9 +137,11 @@ def main():
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              f'-DFIXTURE_STATE="{state}"', f'-DTAILSCALE_STATE_DIR="{state}"',
-             f'-DTAILSCALE_RUN_DIR="{run}"', f'-DTAILSCALE_DAEMON="{daemon}"', "-I.",
+             f'-DTAILSCALE_RUN_DIR="{run}"', f'-DTAILSCALE_DAEMON="{daemon}"',
+             f'-DCARDADDON_STATE="{work / "addons"}"', f'-DCARDADDON_KEY="{work / "release.pem"}"', "-I.",
              REPO / "scripts/tests/tailscale_lifecycle.c", "src/system/net/tailscale.c",
-             "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-o", exe],
+             "src/system/device/cardaddon.c", "src/system/core/sha256.c",
+             "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-ldl", "-o", exe],
             cwd=REPO / "sonix-player", check=True,
         )
         state.mkdir(mode=0o700)
