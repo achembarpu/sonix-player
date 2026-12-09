@@ -49,8 +49,7 @@ bool wifitransfer_available(void);
 void wifitransfer_set_accent(uint32_t rgb);
 
 // Starts or stops the server. Returns immediately: the work happens on a
-// detached thread, because the first start copies the web tree into the
-// writable partition and that is not something to do on the interface thread.
+// detached thread. The LAN page and CGI links are prepared in runtime storage.
 void wifitransfer_set_enabled(bool on);
 
 // What was last asked for.

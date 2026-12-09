@@ -45,8 +45,7 @@
 #define CGIC_DISABLE "/usr/bin/cgic_disable"
 
 #define WEB_SRC "/usr/share/web"	   // read-only, as shipped
-#define WEB_PARENT "/usr/data/share"   // where the stock script puts its copy
-#define WEB_DIR WEB_PARENT "/web"
+#define WEB_DIR "/run/sonix-wifitransfer-lan"
 #define TAILNET_WEB_DIR "/run/sonix-wifitransfer"
 
 // The two colour literals the template carries, and what a replacement must
@@ -198,34 +197,8 @@ static void unbind_card(void) {
 // ---------------------------------------------------------------------------
 // the document root
 //
-// There are two places the stock page lives, which is worth being clear about:
-//
-//   /usr/share/web        as shipped, read-only, with the six CGI programs
-//   /usr/data/share/web   the copy thttpd is actually pointed at
-//                         (dir= in /etc/thttpd.conf), made once by cgic_enable
-//
-// cgic_enable copies the first onto the second only when the second is missing,
-// then overwrites index.html and js/index.js with the Chinese or English
-// variant from pages/, chosen from /usr/data/region. So a player that has ever
-// had the feature on keeps whatever tree it got the first time -- which is why
-// the stock page can be several firmware versions old.
-//
-// The copy still has to happen here, because the CGI programs must sit in the
-// document root and the shipped directory is where they are. What does not
-// happen here is the language dance: the page written into the root is this
-// player's own (webpage.h, generated from web/index.html), every start. It has
-// no CSS or JS files of its own -- everything is in the one file -- so the
-// css/, js/ and pages/ directories that come along with the copy are simply
-// never asked for.
-//
-// The one thing the page does fetch is the typeface, and that is why fonts/
-// gets built below.
-//
-// If the copy will not go -- a full userdata partition being the realistic
-// reason -- the shipped tree is served read-only instead, and then the page is
-// whatever HiBy shipped, in Chinese. Everything still works.
-// ---------------------------------------------------------------------------
-
+// Keep the generated page and links on tmpfs. The vendor CGI programs
+// remain in firmware and keep their original URL aliases on the LAN.
 // The player draws with /usr/resource/sonix/fonts/default.otf (MiSans Regular, see
 // src/gui/fonts/fonts.c). The page asks for it as fonts/default.otf so it can
 // render in the same face as the screen it came from.
@@ -521,90 +494,22 @@ static bool install_page(const char *web_root) {
 	return ok;
 }
 
-// thttpd serves nothing that "others" may not read, root or not: a directory
-// without o+r and o+x, the document root above all, answers 403 "resolves to
-// a file which is not world-readable", and a CGI without o+x is not run.
-//
-// The tree is only as open as it arrived. The copy under /usr/data is made
-// once, by `cp -a`, and keeps the modes of the shipped tree at that moment --
-// which a firmware image packed from a checkout made under a strict umask
-// carries as 700 and 600 -- for as long as the copy exists. So the modes are
-// put right here, every start, rather than trusted: read for everyone, and
-// execute for everyone wherever the owner has it. Nothing is taken away.
-// Symbolic links are left alone; they have no mode of their own.
-#define WEB_TREE_DEPTH 4
-
-static int open_up_tree(const char *path, int depth) {
-	struct stat st;
-	if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode)) {
-		return 0;
+static bool prepare_web_root(void) {
+	static const char *const operations[] = {"list", "upload", "download", "create", "move", "delete"};
+	struct stat dir;
+	if ((mkdir(WEB_DIR, 0755) != 0 && errno != EEXIST) ||
+		lstat(WEB_DIR, &dir) != 0 || !S_ISDIR(dir.st_mode) || dir.st_uid != geteuid() ||
+		chmod(WEB_DIR, 0755) != 0) {
+		return false;
 	}
-	int fixed = 0;
-	mode_t want = st.st_mode | S_IRUSR | S_IRGRP | S_IROTH;
-	if (S_ISDIR(st.st_mode) || (st.st_mode & S_IXUSR)) {
-		want |= S_IXUSR | S_IXGRP | S_IXOTH;
+	link_cgi(WEB_DIR, "cgi-bin", WEB_SRC "/cgi-bin");
+	for (size_t i = 0; i < sizeof(operations) / sizeof(operations[0]); i++) {
+		char path[sizeof(WEB_SRC "/cgi-bin/download.cgi")];
+		snprintf(path, sizeof(path), WEB_SRC "/cgi-bin/%s.cgi", operations[i]);
+		link_cgi(WEB_DIR, operations[i], path);
 	}
-	if ((want & 07777) != (st.st_mode & 07777)) {
-		if (chmod(path, want & 07777) == 0) {
-			fixed++;
-		} else if (errno != EROFS) { // the shipped tree, served as it is
-			printf("wifitransfer: cannot open up %s: %s\n", path, strerror(errno));
-		}
-	}
-	if (!S_ISDIR(st.st_mode) || depth >= WEB_TREE_DEPTH) {
-		return fixed;
-	}
-	DIR *dir = opendir(path);
-	if (!dir) {
-		return fixed;
-	}
-	struct dirent *de;
-	while ((de = readdir(dir)) != NULL) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-			continue;
-		}
-		char child[PATH_MAX];
-		if (snprintf(child, sizeof(child), "%s/%s", path, de->d_name) >= (int)sizeof(child)) {
-			continue;
-		}
-		fixed += open_up_tree(child, depth + 1);
-	}
-	closedir(dir);
-	return fixed;
-}
-
-static void open_up_web_root(const char *web_root) {
-	int fixed = open_up_tree(web_root, 0);
-	if (fixed > 0) {
-		printf("wifitransfer: %d entr%s under %s made readable for the server\n", fixed, fixed == 1 ? "y" : "ies",
-			   web_root);
-	}
-}
-
-static const char *prepare_web_root(void) {
-	if (!exists(WEB_DIR)) {
-		mkdir(WEB_PARENT, 0755);
-
-		char *const argv[] = {(char *)"cp", (char *)"-a", (char *)WEB_SRC, (char *)WEB_PARENT "/", NULL};
-		int rc = run("/bin/cp", argv);
-		if (rc != 0) {
-			// Serve the shipped tree instead. This player's page still goes in
-			// if that partition happens to be mounted writable; if it does not,
-			// what gets served is HiBy's own page, in Chinese, and everything
-			// still works. That is the one case where dropping web/index.html
-			// into /usr/share/web by hand is worth doing.
-			printf("wifitransfer: could not copy the web tree (cp -> %d); serving %s\n", rc, WEB_SRC);
-			install_page(WEB_SRC);
-			link_self_as_cgi(WEB_SRC, link_fonts(WEB_SRC));
-			open_up_web_root(WEB_SRC);
-			return WEB_SRC;
-		}
-	}
-
-	install_page(WEB_DIR);
 	link_self_as_cgi(WEB_DIR, link_fonts(WEB_DIR));
-	open_up_web_root(WEB_DIR);
-	return WEB_DIR;
+	return install_page(WEB_DIR);
 }
 
 // Everything /etc/thttpd.conf says, plus a cgipat that also matches the six
@@ -645,7 +550,7 @@ static bool write_config(const char *web_root, int port, const char *conf_path, 
 	// anything that ends up outside the document root -- "The requested URL
 	// resolves to a file outside the permitted web server directory tree". The
 	// listing program IS such a symlink: it points at the player binary, which
-	// lives nowhere near /usr/data/share/web. The check normally defaults to
+	// lives outside the runtime document root. The check normally defaults to
 	// on, because the stock config leaves `nosymlink` commented out.
 	//
 	// Nothing is given away by switching it off here that the server does not
@@ -705,7 +610,11 @@ static bool start_server(void) {
 		return true; // already up; nothing to do
 	}
 
-	const char *web_root = prepare_web_root();
+	if (!prepare_web_root()) {
+		unbind_card();
+		return false;
+	}
+	const char *web_root = WEB_DIR;
 
 	// The beacon first, the way cgic_enable orders them. It daemonises itself,
 	// so this returns straight away. Not fatal if it is missing: it is only
@@ -800,7 +709,7 @@ static void *apply_thread(void *arg) {
 
 bool wifitransfer_available(void) {
 	return wifitransfer_tailnet_preferred() ? tailscale_available() :
-		   exists(THTTPD_BIN) && (exists(WEB_DIR) || exists(WEB_SRC));
+		   exists(THTTPD_BIN) && exists(WEB_SRC "/cgi-bin");
 }
 
 // Bumped by every change of intent, so the cached answer below is thrown away
