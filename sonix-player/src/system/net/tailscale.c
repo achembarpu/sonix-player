@@ -52,6 +52,7 @@ static unsigned revision;
 static unsigned wake_serial;
 static bool watching_status;
 static bool has_identity;
+static bool endpoint_refresh_pending;
 static int64_t reconnect_until;
 static bool transfer_wanted;
 // Protected by transfer_rpc_lock. Set before sending an enable that could
@@ -65,6 +66,7 @@ static char transfer_url[320];
 #define TAILSCALE_IDLE_POLL_SECS 10
 #define TAILSCALE_RECONNECT_MS 60000
 #define TAILSCALE_RECONNECT_POLL_MS 200
+#define TAILSCALE_ENDPOINT_REFRESH_WAIT_MS 2500
 #define TAILSCALE_STARTUP_GRACE_MS 60000
 #define TAILSCALE_MISSING_SOCKET_GRACE_MS 8000
 static tailscale_status_t status;
@@ -230,6 +232,25 @@ bool tailscale_wait_reconnect(int64_t limit, bool (*watch)(int, void *), void *c
 	return remaining > 0 && wait_for_retry(remaining, watch, context);
 }
 
+static bool wait_for_endpoint_refresh(int64_t reconnect_deadline, bool (*watch)(int, void *), void *context) {
+	int64_t limit = monotonic_ms() + TAILSCALE_ENDPOINT_REFRESH_WAIT_MS;
+	if (reconnect_deadline < limit) {
+		limit = reconnect_deadline;
+	}
+	for (;;) {
+		pthread_mutex_lock(&lock);
+		bool pending = endpoint_refresh_pending;
+		pthread_mutex_unlock(&lock);
+		int64_t remaining = limit - monotonic_ms();
+		if (!pending || remaining <= 0) {
+			return true;
+		}
+		if (!wait_for_retry(remaining, watch, context)) {
+			return false;
+		}
+	}
+}
+
 int tailscale_dial(const char *host, int port, int timeout, const char **error, bool (*watch)(int, void *), void *context) {
 	if (!tailnet_hostname(host)) {
 		*error = "tailscale_hostname";
@@ -266,6 +287,13 @@ int tailscale_dial(const char *host, int port, int timeout, const char **error, 
 			*error = "tailscale_unavailable";
 			return -1;
 		}
+	}
+	// A retained daemon refreshes its endpoints after DHCP restores routing.
+	// Give that operation a head start so it cannot interrupt the first dial.
+	// Bound the wait for networks that reach the tailnet without a default route.
+	if (retry_deadline && !wait_for_endpoint_refresh(retry_deadline, watch, context)) {
+		*error = "tailscale_unavailable";
+		return -1;
 	}
 	for (;;) {
 		int64_t deadline = monotonic_ms() + (int64_t)timeout * 1000;
@@ -736,6 +764,9 @@ static void *daemon_worker(void *unused) {
 				fprintf(stderr, "tailscale: wake endpoint refresh %s in %lld ms\n",
 						rebound ? "acknowledged" : "unavailable", (long long)(monotonic_ms() - began));
 				rebind = false;
+				pthread_mutex_lock(&lock);
+				endpoint_refresh_pending = false;
+				pthread_mutex_unlock(&lock);
 			}
 
 			if (retry > 0) {
@@ -829,6 +860,7 @@ static void *daemon_worker(void *unused) {
 		}
 
 		pthread_mutex_lock(&lock);
+		endpoint_refresh_pending = pid > 0 && rebind;
 		if (publish) {
 			snprintf(transfer_url, sizeof(transfer_url), "%s", shared && transfer_wanted ? share_url : "");
 		}
