@@ -368,13 +368,14 @@ def main():
         sources = [
             "core/config", "core/json", "core/md5", "core/sha256", "net/http", "net/tls", "net/tailscale",
             "streaming/subsonic", "streaming/subsonicsession", "streaming/subsonicplay",
-            "streaming/streamturn", "decode/growfile", "decode/mp4",
+            "streaming/streamturn", "decode/growfile", "decode/mp4", "device/cardaddon",
         ]
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              f'-DTAILSCALE_SOCKET="{control}"', f'-DTAILSCALE_STATE_DIR="{work / "state"}"',
              f'-DTAILSCALE_DAEMON="{work / "missing-daemon"}"', "-D_FILE_OFFSET_BITS=64", "-DLV_CONF_INCLUDE_SIMPLE=1", "-I.", "-Ilvgl",
-             f'-DSUBSONIC_DATA_ROOT="{work}"',
+             f'-DSUBSONIC_DATA_ROOT="{work}"', f'-DCARDADDON_STATE="{work / "addons"}"',
+             f'-DCARDADDON_KEY="{work / "release.pem"}"',
              REPO / "scripts/tests/subsonic_contract.c", *(f"src/system/{p}.c" for p in sources),
              "-pthread", "-ldl", "-o", exe], cwd=PLAYER, check=True,
         )
