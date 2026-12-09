@@ -46,8 +46,12 @@ static bool private_directory(const char *path) {
 		   S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
 }
 
+bool cardaddon_supported(void) {
+	return access(CARDADDON_KEY, R_OK) == 0;
+}
+
 static int open_package(const struct addon *addon) {
-	if (!storage_sd_ready() || access(CARDADDON_KEY, R_OK) != 0) {
+	if (!storage_sd_ready() || !cardaddon_supported()) {
 		return -1;
 	}
 	int root = open(storage_sd_root(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
