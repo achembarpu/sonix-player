@@ -2,18 +2,10 @@
 
 ## Install and pair
 
-1. Download the Linux `mipsle` archive from the
-   [official Syncthing releases](https://github.com/syncthing/syncthing/releases).
-   Verify the release's signed checksum list. With the card mounted on your
-   computer, put the package on it using the matching archive digest.
-
-   ```sh
-   python3 scripts/syncthing/stage-r1.py "$archive" "$archive_sha256" "$card_mount"
-   ```
-
-2. On the R1, open **Wireless → Syncthing → Install from microSD**. Approve
-   the install if you trust the card package. Sonix checks the copied
-   executable against its SHA-256 file before installing it.
+1. Stage the signed Syncthing package with the [R1 release tool](r1-card-release.md).
+2. On the R1, open **Wireless → Syncthing → Install from microSD**.
+   For an existing installation, use **Update from microSD**. The update
+   pauses sync, replaces the executable, and retains the current pairing.
 3. Open **Pair device** and expand **This player’s Device ID**. Scan the
    QR code or copy the ID into Syncthing on the other device. Share its
    music folder with the player and copy that device's ID and the shared

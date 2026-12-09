@@ -1,0 +1,49 @@
+# Signed card updates for the Broadcom HiBy R1
+
+The release bundle carries the firmware and optional Tailscale and Syncthing
+packages. A release public key is part of the read-only player firmware. Keep
+the matching private key on the build machine, outside the checkout and the
+release. Card packages contain executables and licenses. Their signatures
+bind the digest to the firmware variant or add-on type.
+
+## Prepare and apply the card
+
+On the computer, use the public key from your trusted build configuration.
+The staging command checks each selected package and copies it to the mounted
+card. Eject the card cleanly before using it on the player.
+
+```sh
+scripts/r1/prepare-r1-card stage ./release /Volumes/R1 \
+    --key /path/to/trusted-release.pub.pem --device r1-broadcom
+```
+
+Open **Settings → System → Update firmware → From SD card** with the card
+inserted. If Tailscale was enabled, the new firmware imports the signed
+package on its first normal boot and starts with the existing identity.
+Otherwise, select **Wireless → Tailscale → Install from microSD** when needed.
+The installed service can run with the card removed.
+
+On **Wireless → Syncthing**, choose **Install from microSD** or **Update from
+microSD**. An update pauses sync and verifies the card package before replacing
+the executable. Pairing keys and configuration stay in internal storage.
+Music and the sync index stay on the card. Keep the package on the card until
+the receiver starts. If the copy is interrupted, apply the package again.
+
+For a Syncthing-only release, add `--only syncthing` to the staging command.
+The same action in Wireless applies the update without a firmware reboot.
+
+## Build a local release
+
+Build the firmware with `sonix_firmware_packer.sh --r1-broadcom-only
+--r1-release-key /path/to/release.pub.pem` and the normal Broadcom packaging
+options. Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
+Use the verified official Linux `mipsle` Syncthing executable. Make the
+read-only packages with the corresponding license files.
+
+```sh
+scripts/r1/make-addon tailscale tailscaled tailscaled.LICENSE tailscale.squashfs
+scripts/r1/make-addon syncthing syncthing syncthing.LICENSE syncthing.squashfs
+scripts/r1/prepare-r1-card seal ./release --key /path/to/release.pem \
+    --firmware r1-broadcom.upt --tailscale tailscale.squashfs \
+    --syncthing syncthing.squashfs
+```
