@@ -292,7 +292,11 @@ static bool card_data_dir(char *arg, size_t size) {
 }
 
 static pid_t launch(const char *data, bool tailnet) {
-	const char *args[] = {SYNCTHING_BIN, "serve", "--config=" SYNCTHING_HOME, data,
+	const char *binary = syncthing_executable();
+	if (!binary) {
+		return -1;
+	}
+	const char *args[] = {binary, "serve", "--config=" SYNCTHING_HOME, data,
 						  "--gui-address=127.0.0.1:8384", "--no-browser", "--no-restart", "--no-upgrade",
 						  "--log-file=/dev/null", NULL};
 	const char *env[] = {"PATH=/usr/bin:/bin", "HOME=" SYNCTHING_HOME, "STMONITORED=1",
@@ -310,7 +314,7 @@ static pid_t launch(const char *data, bool tailnet) {
 			_exit(127);
 		}
 		umask(077);
-		execve(SYNCTHING_BIN, (char *const *)args, (char *const *)env);
+		execve(binary, (char *const *)args, (char *const *)env);
 		_exit(127);
 	}
 	return pid;
@@ -355,7 +359,12 @@ static void setup_locked(void) {
 
 	bool ok = !atomic_load(&setup_cancel);
 	if (ok && action == SYNCTHING_INSTALL_PACKAGE) {
-		ok = syncthing_package_install(&setup_cancel);
+		ok = stop_locked() && syncthing_package_install(&setup_cancel);
+		if (ok) {
+			id[0] = '\0';
+			profile_loaded = false;
+			retry_at = 0;
+		}
 	}
 	if (ok && !id[0]) {
 		ok = syncthing_identity(id, &setup_cancel);

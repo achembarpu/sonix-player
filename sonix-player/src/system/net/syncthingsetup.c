@@ -4,10 +4,8 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
-#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,17 +13,14 @@
 #include <strings.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "src/system/core/childfds.h"
-#include "src/system/core/sha256.h"
+#include "src/system/device/cardaddon.h"
 #include "src/system/device/system.h"
 
-#define INTERNAL_RESERVE (8 * 1024 * 1024ULL)
-#define PACKAGE_LIMIT (64 * 1024 * 1024)
 #define CONFIG_LIMIT (32 * 1024)
 #define CLI_SLEEP_MS 25
 #define CLI_TIMEOUT_MS 20000
@@ -37,7 +32,19 @@ static bool private_path(const char *path, mode_t mode, bool directory) {
 }
 
 bool syncthing_package_installed(void) {
-	return private_path(SYNCTHING_HOME, 0700, true) && private_path(SYNCTHING_BIN, 0700, false);
+	return private_path(SYNCTHING_HOME, 0700, true) &&
+		   (cardaddon_installed(CARDADDON_SYNCTHING) || private_path(SYNCTHING_BIN, 0700, false));
+}
+
+const char *syncthing_executable(void) {
+	if (cardaddon_installed(CARDADDON_SYNCTHING)) {
+		return cardaddon_executable(CARDADDON_SYNCTHING);
+	}
+	return private_path(SYNCTHING_BIN, 0700, false) ? SYNCTHING_BIN : NULL;
+}
+
+bool syncthing_package_available(void) {
+	return cardaddon_available(CARDADDON_SYNCTHING);
 }
 
 static int open_card_package(void) {
@@ -63,27 +70,6 @@ static int open_regular_at(int dir, const char *name, off_t limit) {
 	return fd;
 }
 
-static bool write_all(int fd, const void *buf, size_t count) {
-	const char *p = buf;
-	while (count) {
-		ssize_t written = write(fd, p, count);
-		if (written < 0 && errno == EINTR) {
-			continue;
-		}
-		if (written <= 0) {
-			return false;
-		}
-		count -= (size_t)written;
-		p += written;
-	}
-	return true;
-}
-
-static bool internal_space(int fd) {
-	struct statvfs space;
-	return fstatvfs(fd, &space) == 0 && (unsigned long long)space.f_bavail * space.f_frsize >= INTERNAL_RESERVE;
-}
-
 static bool sync_directory(void) {
 	int dir = open(SYNCTHING_HOME, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (dir < 0) {
@@ -94,87 +80,9 @@ static bool sync_directory(void) {
 	return ok;
 }
 
-static bool copy_package(int source, int output, const char *checksum, const atomic_bool *cancel) {
-	unsigned char buffer[16384];
-	sha256_ctx hash;
-	sha256_init(&hash);
-	size_t total = 0, pending = 0;
-	for (;;) {
-		if (atomic_load(cancel)) {
-			return false;
-		}
-		ssize_t n = read(source, buffer, sizeof(buffer));
-		if (n < 0 && errno == EINTR) {
-			continue;
-		}
-		if (n < 0 || total + (size_t)n > PACKAGE_LIMIT) {
-			return false;
-		}
-		if (n == 0) {
-			break;
-		}
-		if (!total && (n < EI_NIDENT + 4 || memcmp(buffer, ELFMAG, SELFMAG) ||
-					   buffer[EI_CLASS] != ELFCLASS32 || buffer[EI_DATA] != ELFDATA2LSB ||
-					   buffer[18] != EM_MIPS || buffer[19] != 0)) {
-			return false;
-		}
-		sha256_update(&hash, buffer, (size_t)n);
-		if (!write_all(output, buffer, (size_t)n)) {
-			return false;
-		}
-		total += (size_t)n;
-		pending += (size_t)n;
-		if (pending >= 2 * 1024 * 1024) {
-			if (fdatasync(output) != 0 || !internal_space(output)) {
-				return false;
-			}
-			pending = 0;
-		}
-	}
-	char actual[SHA256_HEX_LEN];
-	sha256_final_hex(&hash, actual);
-	return total > 0 && !strcmp(checksum, actual) && fchmod(output, 0700) == 0 && fsync(output) == 0 &&
-		   internal_space(output) && !atomic_load(cancel);
-}
-
 bool syncthing_package_install(const atomic_bool *cancel) {
-	if (syncthing_package_installed()) {
-		return true;
-	}
-	if ((mkdir(SYNCTHING_HOME, 0700) != 0 && errno != EEXIST) ||
-		!private_path(SYNCTHING_HOME, 0700, true)) {
-		return false;
-	}
-	int package = open_card_package();
-	if (package < 0) {
-		return false;
-	}
-	int source = open_regular_at(package, "syncthing", PACKAGE_LIMIT);
-	int sums = open_regular_at(package, "syncthing.sha256", SHA256_HEX_LEN);
-	close(package);
-	char checksum[SHA256_HEX_LEN + 1];
-	ssize_t length = sums < 0 ? -1 : read(sums, checksum, sizeof(checksum));
-	if (sums >= 0) {
-		close(sums);
-	}
-	bool ok = length == SHA256_HEX_LEN - 1 || (length == SHA256_HEX_LEN && checksum[length - 1] == '\n');
-	char temp[] = SYNCTHING_HOME "/.install.XXXXXX";
-	int output = source >= 0 && ok ? mkostemp(temp, O_CLOEXEC) : -1;
-	if (output >= 0) {
-		checksum[SHA256_HEX_LEN - 1] = '\0';
-		ok = internal_space(output) && copy_package(source, output, checksum, cancel);
-		if (close(output) != 0) {
-			ok = false;
-		}
-		ok = ok && rename(temp, SYNCTHING_BIN) == 0 && sync_directory();
-		unlink(temp);
-	} else {
-		ok = false;
-	}
-	if (source >= 0) {
-		close(source);
-	}
-	return ok;
+	return (mkdir(SYNCTHING_HOME, 0700) == 0 || errno == EEXIST) &&
+		   private_path(SYNCTHING_HOME, 0700, true) && cardaddon_install(CARDADDON_SYNCTHING, cancel);
 }
 
 static bool valid_id(const char *id) {
@@ -221,7 +129,7 @@ static bool cli(const char *const *args, char *out, size_t size, const atomic_bo
 		const char *env[] = {"PATH=/usr/bin:/bin", "HOME=" SYNCTHING_HOME, "STNODEFAULTFOLDER=1",
 							 "GOMAXPROCS=1", "GOMEMLIMIT=20MiB", NULL};
 		umask(077);
-		execve(SYNCTHING_BIN, (char *const *)args, (char *const *)env);
+		execve(args[0], (char *const *)args, (char *const *)env);
 		_exit(127);
 	}
 	close(channel[1]);
@@ -257,7 +165,8 @@ static bool cli(const char *const *args, char *out, size_t size, const atomic_bo
 }
 
 bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel) {
-	if (!syncthing_package_installed()) {
+	const char *binary = syncthing_executable();
+	if (!binary) {
 		return false;
 	}
 	const char *cert = SYNCTHING_HOME "/cert.pem", *key = SYNCTHING_HOME "/key.pem";
@@ -268,14 +177,14 @@ bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel) {
 		if (lstat(cert, &st) == 0 || errno != ENOENT || lstat(key, &st) == 0 || errno != ENOENT) {
 			return false;
 		}
-		const char *args[] = {SYNCTHING_BIN, "generate", "--home=" SYNCTHING_HOME, "--no-port-probing", NULL};
+		const char *args[] = {binary, "generate", "--home=" SYNCTHING_HOME, "--no-port-probing", NULL};
 		if (!cli(args, NULL, 0, cancel) || !private_path(cert, 0600, false) || !private_path(key, 0600, false)) {
 			unlink(cert);
 			unlink(key);
 			return false;
 		}
 	}
-	const char *args[] = {SYNCTHING_BIN, "device-id", "--home=" SYNCTHING_HOME, NULL};
+	const char *args[] = {binary, "device-id", "--home=" SYNCTHING_HOME, NULL};
 	char result[SYNCTHING_ID_SIZE + 1];
 	if (!cli(args, result, sizeof(result), cancel) || !valid_id(result)) {
 		return false;
