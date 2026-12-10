@@ -23,7 +23,7 @@ void wireless_init(gui_config_t *cfg) {
 		{"wi_fi", &icon_menu_wifi_settings, &wifisettings_screen, NULL},
 		{"bluetooth", &icon_menu_bluetooth, &btsettings_screen, NULL},
 		{"Tailscale", &icon_menu_tailscale, &tailscale_screen, NULL},
-		{"Syncthing", &icon_menu_sonixlink, &syncthing_screen, NULL},
+		{"Syncthing", &icon_menu_syncthing, &syncthing_screen, NULL},
 		{"airplay", &icon_menu_airplay, &airplay_screen, NULL},
 		{"transfer", &icon_menu_wifi_transfer, &wifitransfer_screen, NULL},
 		{"sonixlink", &icon_menu_sonixlink, &sonixlink_screen, NULL},
