@@ -14,6 +14,7 @@
 #include <time.h>
 #include <ucontext.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "src/gui/nowplaying/cover.h"
@@ -510,7 +511,7 @@ static void park(const char *reason) {
 // boots can be compared.
 static void report_memory(const char *when) {
 	// For the process: VmSize is how much is mapped, VmRSS how much is really
-	// in RAM, VmLck how much is pinned there and cannot be freed. VmLck is the
+	// in RAM, VmLck how much address space is under a lock. VmLck is the
 	// line that counts: it should be the code and nothing else.
 	FILE *st = fopen("/proc/self/status", "r");
 	if (st) {
@@ -563,9 +564,10 @@ static void report_memory(const char *when) {
 //
 // in a single mapping. The linker places `etext` between .fini and .rodata, so
 // the one mapping that holds this very function is locked only as far as
-// etext and the read-only tail behind it is left to the kernel. Every other
-// mapping, libraries included, is pinned whole: reading the marker wrong must
-// cost protection, never correctness.
+// etext and the read-only tail behind it is left to the kernel. On the R1,
+// pin the playback and renderer section and let the kernel reclaim cold code.
+// For shared libraries on the R1, pin pages as they are used. Avoid making
+// every code page resident at boot just because a library is linked.
 //
 // If /proc/self/maps cannot be read, mlockall(MCL_CURRENT) is the fallback --
 // pinning too much costs memory, never correctness.
@@ -575,7 +577,20 @@ extern char etext[];
 extern char __sonix_hot_start[] __attribute__((weak));
 extern char __sonix_hot_end[] __attribute__((weak));
 
+// The R1 kernel provides mlock2, but the glibc 2.22 toolchain predates its
+// wrapper and syscall definition. This is the Linux MIPS o32 syscall number.
+#if !defined(SYS_mlock2) && defined(__mips__) && _MIPS_SIM == _ABIO32
+#define SYS_mlock2 (__NR_Linux + 359)
+#endif
+#ifndef MLOCK_ONFAULT
+#define MLOCK_ONFAULT 1
+#endif
+
 static void lock_code_pages(void) {
+	const sysinfo_model_t *model = sysinfo_model();
+	const unsigned long hot_start = (unsigned long)__sonix_hot_start;
+	const unsigned long hot_end = (unsigned long)__sonix_hot_end;
+	const bool r1_hot_layout = model && !strcmp(model->update_stem, "r1") && hot_end > hot_start;
 	FILE *maps = fopen("/proc/self/maps", "r");
 	if (!maps) {
 		if (mlockall(MCL_CURRENT) != 0) {
@@ -593,6 +608,7 @@ static void lock_code_pages(void) {
 	unsigned long locked = 0;
 	unsigned long writable = 0;
 	unsigned long readonly = 0;
+	unsigned long on_fault = 0;
 	int regions = 0;
 	int refused = 0;
 
@@ -614,27 +630,32 @@ static void lock_code_pages(void) {
 		}
 
 		unsigned long stop = end;
+		bool player_mapping = here >= start && here < end;
 		// The player's own mapping, and the marker inside it: everything past
 		// etext is .rodata and the unwind tables.
-		if (here >= start && here < end && code_end > start && code_end < end) {
+		if (player_mapping && code_end > start && code_end < end) {
 			stop = (code_end + page - 1) & ~(page - 1);
 			if (stop > end) {
 				stop = end;
 			}
 			readonly += end - stop;
-			unsigned long hot_start = (unsigned long)__sonix_hot_start;
-			unsigned long hot_end = (unsigned long)__sonix_hot_end;
-			// Only the opt-in R1 linker layout supplies these page-aligned
-			// bounds. Keep the usual lock if the layout could not be applied.
-			if (hot_start >= start && hot_end <= stop && hot_end > hot_start &&
+			// Keep the full code lock if the layout could not be applied.
+			if (r1_hot_layout && hot_start >= start && hot_end <= stop &&
 				hot_start % page == 0 && hot_end % page == 0) {
-				fprintf(stderr, "memory: R1 trial locks %lu KiB of %lu KiB of player code\n",
+				fprintf(stderr, "memory: R1 locks %lu KiB of %lu KiB of player code\n",
 						(hot_end - hot_start) / 1024, (stop - start) / 1024);
 				start = hot_start;
 				stop = hot_end;
 			}
 		}
 
+#ifdef SYS_mlock2
+		if (r1_hot_layout && !player_mapping &&
+			syscall(SYS_mlock2, (void *)start, (size_t)(stop - start), MLOCK_ONFAULT) == 0) {
+			on_fault += stop - start;
+			continue;
+		}
+#endif
 		if (mlock((void *)start, (size_t)(stop - start)) == 0) {
 			locked += stop - start;
 			regions++;
@@ -648,8 +669,8 @@ static void lock_code_pages(void) {
 
 	fprintf(stderr,
 			"memory: %d code regions locked in RAM (%lu kB), %d refused, "
-			"left %lu kB writable and %lu kB read-only\n",
-			regions, locked / 1024, refused, writable / 1024, readonly / 1024);
+			"%lu kB locked on fault; left %lu kB writable and %lu kB read-only\n",
+			regions, locked / 1024, refused, on_fault / 1024, writable / 1024, readonly / 1024);
 }
 
 // Tells the kernel who to kill when memory runs out. The player is the last
@@ -1895,6 +1916,8 @@ int main(int argc, char **argv) {
 	boot_mark("process started", boot_started);
 
 	printf("Starting sonix_player...\n");
+	// Select the device's memory policy and, on the host, the panel size.
+	sysinfo_load();
 
 	// After logging_init and not before it: both of these say what they did,
 	// and anything printed before the log is holding output goes to whatever
@@ -1984,12 +2007,6 @@ int main(int argc, char **argv) {
 	// What the three side keys do: the table is read once here, and the key
 	// threads consult it on every press.
 	keymap_init();
-
-	// Which player this is. Before the display, because on the simulator the
-	// window opens at the panel size of the model named in the file; on the
-	// device the framebuffer answers that question itself and this is read for
-	// the update file's name, the converter's name and the serial number.
-	sysinfo_load();
 
 	// The streaming services' application keys, and Qobuz with them. Before
 	// the GUI builds its pages, because the Qobuz page is drawn one way or

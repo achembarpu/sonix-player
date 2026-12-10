@@ -156,6 +156,7 @@ HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell p
 # --gc-sections: the other half of -ffunction-sections (see TARGET_CFLAGS).
 TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
 				 $(GB_LDFLAGS) -Wl,--gc-sections
+R1_HOT_CODE_LOCK ?= 1
 ifeq ($(R1_HOT_CODE_LOCK),1)
 TARGET_LINK_LAYOUT = tools/r1-hot-code.ld
 TARGET_LDFLAGS += -Wl,-T,$(TARGET_LINK_LAYOUT)
