@@ -428,6 +428,7 @@ COLOR_ICONS = [
     ("sonixlink.png", "menu_sonixlink", SECTION_ICON_SIZE),
     ("dlna.png", "menu_dlna", SECTION_ICON_SIZE),
     ("tailscale-tile.svg", "menu_tailscale", SECTION_ICON_SIZE),
+    ("syncthing-tile.svg", "menu_syncthing", SECTION_ICON_SIZE),
     # The Streaming section's own grid.
     ("tidal.png", "menu_tidal", SECTION_ICON_SIZE),
     ("qobuz.png", "menu_qobuz", SECTION_ICON_SIZE),
