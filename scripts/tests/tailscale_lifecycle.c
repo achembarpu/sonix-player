@@ -249,15 +249,10 @@ int main(int argc, char **argv) {
 	assert(stat(FIXTURE_STATE "/rebinds", &rebinds) == 0 && rebinds.st_size == 1);
 
 	route = false;
-	parked = true;
-	radio = network = false;
+	network = false;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_WAIT_WIFI, false);
 	assert(daemon_pid() == first && kill(first, 0) == 0);
-	radio = true;
-	parked = false;
-	tailscale_network_changed();
-	wait_for(TAILSCALE_WAIT_WIFI, false);
 
 	pthread_t dial;
 	int tunnel;
@@ -293,11 +288,13 @@ int main(int argc, char **argv) {
 	assert(!cancelled);
 	assert(tailscale_dial("audio.fixture.ts.net", 443, 1, &error, cancel_retry, &cancelled) < 0);
 	assert(cancelled);
+	parked = true;
 	radio = network = false;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_WAIT_WIFI, false);
 	assert_stopped(first);
 	assert(unlink(FIXTURE_STATE "/daemon.pid") == 0);
+	parked = false;
 	radio = network = true;
 	tailscale_network_changed();
 	wait_for(TAILSCALE_CONNECTED, false);

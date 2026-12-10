@@ -27,6 +27,7 @@ const char *syncthing_executable(void);
 cardaddon_result_t syncthing_package_install(const atomic_bool *cancel, cardaddon_prepare_fn prepare);
 bool syncthing_identity(char id[SYNCTHING_ID_SIZE], const atomic_bool *cancel);
 bool syncthing_peer_validate(syncthing_peer_t *peer, bool *tailnet);
+bool syncthing_peer_route_ready(const syncthing_peer_t *peer, bool tailnet);
 bool syncthing_peer_read(syncthing_peer_t *peer);
 bool syncthing_api_key(char key[49]);
 bool syncthing_peer_import(syncthing_peer_t *peer);

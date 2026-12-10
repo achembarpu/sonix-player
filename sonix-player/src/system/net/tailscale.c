@@ -767,14 +767,12 @@ static void *daemon_worker(void *unused) {
 			retry = 0;
 		}
 
-		// Hold an enrolled daemon through standby so it can reuse its map
-		// and sessions when the radio returns. A manual Wi-Fi disable
-		// still stops it, and standby never starts a new process.
 		bool available = tailscale_available();
 		bool wifi_wanted = run && available && !stopping && wifi_get_enabled_or_parked();
-		bool radio_on = wifi_wanted && wifi_get_enabled();
-		bool wanted = radio_on || (wifi_wanted && enrolled && pid > 0);
-		bool wifi_ready = radio_on && wifi_interface_address(NULL, 0);
+		// Short display sleeps leave the radio and tunnel up. A parked
+		// radio has no route and can release the daemon's working set.
+		bool wanted = wifi_wanted && wifi_get_enabled();
+		bool wifi_ready = wanted && wifi_interface_address(NULL, 0);
 		tailscale_status_t next = {.state = run ? TAILSCALE_WAIT_WIFI : TAILSCALE_OFF};
 		if (stopping && run) {
 			next.state = TAILSCALE_STARTING;
@@ -810,7 +808,7 @@ static void *daemon_worker(void *unused) {
 
 		if (wanted) {
 			next.state = wifi_ready ? TAILSCALE_STARTING : TAILSCALE_WAIT_WIFI;
-			if (radio_on && pid < 0 && retry == 0 && current_revision(started_at)) {
+			if (pid < 0 && retry == 0 && current_revision(started_at)) {
 				pid = start_daemon();
 				status_unavailable_since = 0;
 				served = false;
@@ -948,7 +946,7 @@ static void *daemon_worker(void *unused) {
 		}
 		if (!stopping && revision == started_at && wake_serial == woke_at && !new_request &&
 			!forget_requested && !shutting_down) {
-			if ((!enabled && pid < 0) || (wifi_wanted && !radio_on)) {
+			if ((!enabled && pid < 0) || (wifi_wanted && !wanted)) {
 				pthread_cond_wait(&changed, &lock);
 			} else {
 				struct timespec deadline;

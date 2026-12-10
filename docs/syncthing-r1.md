@@ -15,8 +15,9 @@
    port, enter `host:port` or `[IPv6-address]:port`. Select **Pair**. The
    **Use Syncthing** switch controls when the player syncs. Open **Edit
    connection** to update the source later.
-5. The R1 receives music into **Syncthing Music** on the card. Keep the
-   player awake and on Wi-Fi for large initial transfers.
+5. The R1 receives music into **Syncthing Music** on the card. The
+   screen can turn off during a transfer. The player stays awake while
+   files are moving or a scan is making progress.
 
 To avoid typing the IDs, put a UTF-8 `pairing.txt` in the
 `Syncthing Setup` folder on the card. Use three lines in order: the other
@@ -26,9 +27,10 @@ the card after pairing if you want to keep those details private.
 
 ## Sync music and playlists
 
-Turn on **Use Syncthing** to receive updates. **Sync now** reconnects the
-peer so a source running the Sonix playlist exporter can publish a fresh
-update immediately.
+Turn on **Use Syncthing** to receive updates when the player is awake.
+**Sync now** requests a session immediately, subject to network and
+memory availability. An active transfer continues. A new session lets a
+source running the Sonix playlist exporter publish a fresh update.
 
 On that source, the exporter publishes relative M3Us and a sync receipt
 in `_sonix_playlists`. Sonix reads the lists under **Music → Playlists**
@@ -59,7 +61,12 @@ The R1 uses one receive-only folder and one known peer. Discovery, relays,
 WAN port mapping, telemetry, and auto-updates are disabled. The daemon runs
 at reduced CPU priority and uses one copy worker, one hash worker, and a
 soft Go memory target of 10 MiB. The administration API and peer listener
-bind to loopback. Sync stops for suspend and USB card export.
+bind to loopback. The player checks the peer's TCP route before starting
+Syncthing and gives foreground streaming priority. The receiver releases
+its memory after 30 seconds without progress, then retries with a delay.
+After a completed sync it checks again on wake or after five minutes
+while the player is already awake. Sync also stops for suspend and USB
+card export.
 
 The binary, Syncthing configuration, GUI API key, and device identity stay
 in root-only internal storage. The received music and sync index live on

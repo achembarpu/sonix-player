@@ -66,7 +66,7 @@ static void refresh_home(lv_timer_t *timer) {
 	lv_obj_set_state(enabled_switch, LV_STATE_CHECKED, syncthing_enabled());
 	syncthing_status_t status = syncthing_status();
 	lv_obj_set_hidden(sync_row, !installed || !paired || !syncthing_enabled());
-	lv_obj_set_state(sync_row, LV_STATE_DISABLED, busy || status < SYNCTHING_CONNECTED ||
+	lv_obj_set_state(sync_row, LV_STATE_DISABLED, busy || status < SYNCTHING_TAILNET ||
 					 status == SYNCTHING_SYNCING || status == SYNCTHING_INDEXING);
 	const char *current = labels[status];
 	if (busy) {

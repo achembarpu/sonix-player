@@ -616,7 +616,8 @@ static bool streaming_playback_active(void) {
 	if (radio_is_playing()) {
 		return true;
 	}
-	if (audio_get_status() == AUDIO_STATUS_STOPPED) {
+	audio_status_t status = audio_get_status();
+	if (status == AUDIO_STATUS_STOPPED) {
 		return false;
 	}
 
@@ -625,7 +626,13 @@ static bool streaming_playback_active(void) {
 	if (!path[0]) {
 		return false;
 	}
-	return qobuzcache_owns(path) || tidalcache_owns(path) || podcastcache_owns(path);
+	return qobuzcache_owns(path) || tidalcache_owns(path) || podcastcache_owns(path) ||
+		   (status == AUDIO_STATUS_PLAYING && subsonic_play_owns(path));
+}
+
+static bool foreground_network_active(void) {
+	return streaming_playback_active() || subsonic_play_network_wanted() || qobuzcache_network_wanted() ||
+		   tidalcache_network_wanted() || podcastcache_network_wanted() || podcastdl_busy();
 }
 
 // Whether the network is the point rather than an idle drain: an AirPlay
@@ -647,7 +654,7 @@ static bool wifi_in_use(void) {
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   lastfm_network_wanted() || listenbrainz_network_wanted() || subsonic_play_network_wanted() ||
-		   subsonic_reporting_busy() || syncthing_status() == SYNCTHING_SYNCING || ota_busy();
+		   subsonic_reporting_busy() || syncthing_transfer_active() || ota_busy();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
@@ -1496,6 +1503,7 @@ void power_screen_off(void) {
 		return;
 	}
 	g_screen_on = false;
+	syncthing_screen_changed(false);
 	g_screen_off_at = lv_tick_get();
 	// The screen going dark opens a new idle window: the standby countdown
 	// starts here, unless activity keeps pushing it back.
@@ -1592,6 +1600,7 @@ void power_screen_on(void) {
 		return;
 	}
 	g_screen_on = true;
+	syncthing_screen_changed(true);
 
 	// And disarms the automatic-shutdown RTC alarm: there is a user. The
 	// shutdown timer goes back to zero here and stays there until the screen is
@@ -1725,6 +1734,7 @@ void power_bluetooth_off(void) {
 static void power_timer_cb(lv_timer_t *timer) {
 	(void)timer;
 	uint32_t now = lv_tick_get();
+	syncthing_set_foreground_busy(foreground_network_active());
 
 	// 1. consume a queued power-button short-press
 	bool btn;

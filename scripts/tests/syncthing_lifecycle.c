@@ -19,7 +19,10 @@
 
 static atomic_bool wifi = true, card = true, tailnet = true, tailnet_online = true;
 static atomic_bool connected;
+static atomic_bool route_ready = true;
+static atomic_uint route_probes;
 static atomic_bool emit_item;
+static atomic_uint download_bytes;
 static atomic_uint pending, scans, event_id, progress_calls, event_waiters;
 static _Atomic(void (*)(bool)) scan_done;
 
@@ -52,12 +55,16 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *le
 		if (!current) {
 			return false;
 		}
-		char body[160] = "[]";
+		char body[256] = "[]";
 		unsigned id = event_id;
 		if (id != since) {
 			if (atomic_exchange(&emit_item, false)) {
 				snprintf(body, sizeof(body), "[{\"id\":%u,\"type\":\"ItemFinished\","
 						 "\"data\":{\"folder\":\"fixture\",\"item\":\"Album/song.flac\"}}]", id);
+			} else if (download_bytes) {
+				snprintf(body, sizeof(body), "[{\"id\":%u,\"type\":\"DownloadProgress\","
+						 "\"data\":{\"fixture\":{\"Album/song.flac\":{\"bytesDone\":%u}}}}]",
+						 id, atomic_load(&download_bytes));
 			} else {
 				snprintf(body, sizeof(body), "[{\"id\":%u,\"type\":\"StateChanged\"}]", id);
 			}
@@ -82,7 +89,11 @@ static void await_status(syncthing_status_t expected) {
 	for (int i = 0; i < 500 && syncthing_status() != expected; i++) {
 		nanosleep(&delay, NULL);
 	}
-	assert(syncthing_status() == expected);
+	syncthing_status_t actual = syncthing_status();
+	if (actual != expected) {
+		fprintf(stderr, "expected Syncthing status %d, got %d\n", expected, actual);
+	}
+	assert(actual == expected);
 }
 
 static void signal_progress(void) { atomic_fetch_add(&event_id, 1); }
@@ -122,13 +133,21 @@ bool wifi_interface_address(char *addr, size_t size) {
 	return wifi;
 }
 bool tailscale_enabled(void) { return tailnet; }
+bool syncthing_peer_route_ready(const syncthing_peer_t *peer, bool tailnet_route) {
+	assert(!strncmp(peer->address, "tcp://", 6));
+	assert(tailnet_route == (strstr(peer->address, ".ts.net") || strstr(peer->address, "100.64.") ||
+							strstr(peer->address, "[fd7a:")));
+	atomic_fetch_add(&route_probes, 1);
+	return route_ready;
+}
+
 void tailscale_get_status(tailscale_status_t *out) {
 	*out = (tailscale_status_t){.state = tailnet_online ? TAILSCALE_CONNECTED : TAILSCALE_STARTING};
 }
 
 static int started(const char *mode) {
 	const struct timespec delay = {.tv_nsec = 10000000};
-	for (int i = 0; i < 250; i++) {
+	for (int i = 0; i < 400; i++) {
 		FILE *ready = fopen(FIXTURE_HOME "/running", "r");
 		if (ready) {
 			int pid;
@@ -141,6 +160,7 @@ static int started(const char *mode) {
 				return pid;
 			}
 		}
+		syncthing_poll();
 		nanosleep(&delay, NULL);
 	}
 	assert(false);
@@ -207,9 +227,19 @@ int main(int argc, char **argv) {
 	assert(syncthing_status() == SYNCTHING_TAILNET);
 	check_stopped(direct);
 	tailnet = true;
+	route_ready = false;
 	int ignore_term = open(FIXTURE_HOME "/ignore-term", O_CREAT | O_WRONLY, 0600);
 	assert(ignore_term >= 0 && close(ignore_term) == 0);
 	syncthing_poll();
+	unsigned probes = route_probes;
+	syncthing_sync_now();
+	for (int i = 0; i < 250 && route_probes == probes; i++) {
+		struct timespec delay = {.tv_nsec = 5000000};
+		nanosleep(&delay, NULL);
+	}
+	assert(route_probes > probes && access(FIXTURE_HOME "/running", F_OK) < 0);
+	route_ready = true;
+	syncthing_sync_now();
 	int proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
 	set_swap_free(15000);
 	assert(!syncthing_yield_for_tailscale());
@@ -219,13 +249,12 @@ int main(int argc, char **argv) {
 	check_stopped(proxy);
 	assert(unlink(FIXTURE_HOME "/ignore-term") == 0);
 	assert(syncthing_status() == SYNCTHING_TAILNET);
-	for (int tick = 0; tick < 14; tick++) {
-		syncthing_poll();
-		if (syncthing_status() == SYNCTHING_RUNNING) {
-			break;
-		}
-		sleep(1);
-	}
+	syncthing_set_foreground_busy(true);
+	set_swap_free(15000);
+	syncthing_sync_now();
+	syncthing_poll();
+	assert(access(FIXTURE_HOME "/running", F_OK) < 0);
+	syncthing_set_foreground_busy(false);
 	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
 	tailnet_online = false;
 	syncthing_poll();
@@ -238,15 +267,13 @@ int main(int argc, char **argv) {
 	save_peer(&peer, "100.64.0.8");
 	check_stopped(proxy);
 	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	assert(mkdir(FIXTURE_CARD "/Syncthing Music/_sonix_playlists", 0700) == 0);
+	receipt('1', 'a');
 	save_peer(&peer, "[fd7a:115c:a1e0::8]");
 	check_stopped(proxy);
 	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
-	assert(mkdir(FIXTURE_CARD "/Syncthing Music/_sonix_playlists", 0700) == 0);
-	receipt('1', 'a');
 	syncthing_sync_now();
-	int previous = proxy;
-	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS); // No card-supervisor tick.
-	check_stopped(previous);
+	assert(kill(proxy, 0) == 0); // Keep the receiver through a redundant request.
 	connected = true;
 	signal_progress();
 	await_status(SYNCTHING_CONNECTED);
@@ -299,6 +326,31 @@ int main(int argc, char **argv) {
 	atomic_exchange(&scan_done, NULL)(true);
 	signal_progress();
 	await_status(SYNCTHING_CURRENT);
+	pending = 1;
+	signal_progress();
+	await_status(SYNCTHING_SYNCING);
+	syncthing_screen_changed(false);
+	sleep(4);
+	download_bytes = 32768;
+	signal_progress();
+	sleep(5);
+	syncthing_poll();
+	assert(syncthing_transfer_active() && kill(proxy, 0) == 0);
+	signal_progress(); // A repeated snapshot is not progress.
+	sleep(4);
+	syncthing_poll();
+	assert(!syncthing_transfer_active());
+	check_stopped(proxy);
+	syncthing_poll();
+	assert(access(FIXTURE_HOME "/running", F_OK) < 0);
+	syncthing_screen_changed(true);
+	set_swap_free(4000);
+	syncthing_sync_now();
+	syncthing_poll();
+	assert(access(FIXTURE_HOME "/running", F_OK) < 0);
+	set_swap_free(15000);
+	syncthing_sync_now();
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
 	card = false;
 	assert(syncthing_release_card());
 	check_stopped(proxy);

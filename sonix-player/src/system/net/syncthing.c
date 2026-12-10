@@ -5,6 +5,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,27 +29,47 @@
 #ifndef SYNCTHING_MEMINFO
 #define SYNCTHING_MEMINFO "/proc/meminfo"
 #endif
+#ifndef SYNCTHING_PROGRESS_GRACE
+#define SYNCTHING_PROGRESS_GRACE 30
+#endif
+#define SYNCTHING_IDLE_RECHECK 300
+#ifndef SYNCTHING_MEMORY_SETTLE
+#define SYNCTHING_MEMORY_SETTLE 3
+#endif
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t monitor_wake = PTHREAD_COND_INITIALIZER;
-static bool monitor_started, monitoring, control_requested;
+static bool monitor_started, monitoring, control_requested, probe_requested, probing;
 static unsigned monitor_epoch;
 static int event_socket = -1;
 static pid_t daemon_pid = -1;
 static bool daemon_uses_tailnet, shutting_down;
 static time_t retry_at;
-static time_t yield_until;
+static unsigned retry_delay;
+static time_t memory_ready_at;
+static time_t manual_until;
+static _Atomic(time_t) progress_until;
+static _Atomic(unsigned) screen_wakes;
+static unsigned seen_wake;
+static atomic_bool screen_on = true, foreground_busy, indexing;
 static _Atomic syncthing_status_t status;
 static bool profile_loaded, paired, uses_tailnet;
 static syncthing_peer_t active_peer;
 static char api_headers[64];
-static atomic_bool restart_requested;
+static atomic_bool manual_sync;
 static _Atomic(time_t) last_sync;
 static bool freshly_connected;
 static char previous_generation[33], observed_generation[33];
 static char indexing_revision[65], failed_revision[65];
 static char changed_dir[512];
 static bool delta_valid, delta_seen, delta_unsettled;
+// The R1 build runs one puller. Keep a few cursors for normal upstream
+// packages as well. A repeated snapshot or a forget event is not progress.
+static struct {
+	uint32_t item;
+	long long bytes;
+} downloads[4];
+static long long scanned_bytes;
 static atomic_int index_result;
 static pthread_mutex_t setup_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool setup_cancel;
@@ -60,6 +81,28 @@ static char device_id[SYNCTHING_ID_SIZE];
 bool syncthing_enabled(void) { return config_get_bool("syncthing", "enabled", true); }
 
 static void *monitor_daemon(void *unused);
+
+static time_t monotonic_seconds(void) {
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return now.tv_sec;
+}
+
+static void note_progress(time_t now) { atomic_store(&progress_until, now + SYNCTHING_PROGRESS_GRACE); }
+
+bool syncthing_transfer_active(void) {
+	time_t until = atomic_load(&progress_until);
+	return atomic_load(&indexing) || (until && monotonic_seconds() < until);
+}
+
+void syncthing_screen_changed(bool on) {
+	atomic_store(&screen_on, on);
+	if (on) {
+		atomic_fetch_add(&screen_wakes, 1);
+	}
+}
+
+void syncthing_set_foreground_busy(bool busy) { atomic_store(&foreground_busy, busy); }
 
 static void wake_monitor_locked(void) {
 	monitor_epoch++;
@@ -177,6 +220,8 @@ static bool read_receipt(char generation[33], char revision[65]) {
 }
 
 static void reset_completion(void) {
+	memset(downloads, 0, sizeof(downloads));
+	scanned_bytes = 0;
 	char revision[65];
 	if (!read_receipt(previous_generation, revision)) {
 		previous_generation[0] = '\0';
@@ -216,6 +261,21 @@ static bool save_indexed_revision(const char *revision) {
 	}
 	close(dir);
 	return ok;
+}
+
+static void finish_index_locked(void) {
+	if (!indexing_revision[0]) {
+		return;
+	}
+	int result = atomic_exchange(&index_result, 0);
+	if (!result) {
+		return;
+	}
+	if (result < 0 || !save_indexed_revision(indexing_revision)) {
+		strcpy(failed_revision, indexing_revision);
+	}
+	indexing_revision[0] = '\0';
+	atomic_store(&indexing, false);
 }
 
 static syncthing_status_t read_progress(const syncthing_peer_t *peer, const char *headers) {
@@ -302,19 +362,9 @@ static syncthing_status_t sync_progress(syncthing_status_t live) {
 		return SYNCTHING_SYNCING;
 	}
 	freshly_connected = false;
+	finish_index_locked();
 	if (indexing_revision[0]) {
-		int result = atomic_exchange(&index_result, 0);
-		if (!result) {
-			return SYNCTHING_INDEXING;
-		}
-		bool saved = result > 0 && save_indexed_revision(indexing_revision);
-		if (!saved) {
-			strcpy(failed_revision, indexing_revision);
-		}
-		indexing_revision[0] = '\0';
-		if (!saved) {
-			return SYNCTHING_SYNC_ERROR;
-		}
+		return SYNCTHING_INDEXING;
 	}
 	if (!revision_indexed(revision)) {
 		if (!strcmp(revision, failed_revision)) {
@@ -325,6 +375,8 @@ static syncthing_status_t sync_progress(syncthing_status_t live) {
 		const char *scope = delta_tree(subtree) ? subtree : NULL;
 		if (!library_refresh_after_sync(storage_sd_root(), scope, library_index_finished)) {
 			indexing_revision[0] = '\0';
+		} else {
+			atomic_store(&indexing, true);
 		}
 		return SYNCTHING_INDEXING;
 	}
@@ -347,15 +399,18 @@ static bool exited(void) {
 	return false;
 }
 
-static bool low_swap_headroom(void) {
+static bool memory_pressure(bool resuming) {
 	FILE *file = fopen(SYNCTHING_MEMINFO, "r");
 	if (!file) {
 		return false;
 	}
 	char line[128];
-	unsigned long total = 0, free = 0;
+	unsigned long total = 0, free = 0, available = ULONG_MAX;
 	bool found = false;
 	while (fgets(line, sizeof(line), file)) {
+		if (sscanf(line, "MemAvailable: %lu", &available) == 1) {
+			continue;
+		}
 		if (sscanf(line, "SwapTotal: %lu", &total) == 1) {
 			continue;
 		}
@@ -365,12 +420,17 @@ static bool low_swap_headroom(void) {
 		}
 	}
 	fclose(file);
-	// Give the retained tunnel room to fault its working set back in.
+	// A stopped receiver has already returned its working set. Reserve
+	// room for the audio buffers and tunnel while it opens the index.
+	if (resuming) {
+		return available < 8192 || (total && found && free < total / 3);
+	}
 	return total && found && free < total / 2;
 }
 
 static bool stop_locked(void) {
 	clear_monitor_locked();
+	atomic_store(&progress_until, 0);
 	if (daemon_pid < 0 || exited()) {
 		return true;
 	}
@@ -393,16 +453,15 @@ static bool stop_locked(void) {
 }
 
 bool syncthing_yield_for_tailscale(void) {
-	if (!low_swap_headroom()) {
+	if (!memory_pressure(false)) {
 		return false;
 	}
 	pthread_mutex_lock(&lock);
 	bool released = !shutting_down && daemon_pid > 0 && !exited() && stop_locked();
 	if (released) {
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		yield_until = now.tv_sec + 12;
-		atomic_store(&status, SYNCTHING_TAILNET);
+		memory_ready_at = 0;
+		retry_at = 0;
+		atomic_store(&status, uses_tailnet ? SYNCTHING_TAILNET : SYNCTHING_RUNNING);
 		fprintf(stderr, "syncthing: released RAM for Tailscale wake\n");
 	}
 	pthread_mutex_unlock(&lock);
@@ -550,25 +609,52 @@ static void setup_locked(void) {
 	pthread_mutex_unlock(&setup_lock);
 }
 
-void syncthing_poll(void) {
+static void postpone(time_t now) {
+	retry_delay = retry_delay < 60 ? (retry_delay ? retry_delay * 2 : 4) : 120;
+	retry_at = now + retry_delay;
+}
+
+static bool receiver_admitted(time_t now) {
+	if ((!atomic_load(&screen_on) && !manual_until) || atomic_load(&foreground_busy) ||
+		memory_pressure(true)) {
+		memory_ready_at = 0;
+		return false;
+	}
+	if (!memory_ready_at) {
+		memory_ready_at = now;
+	}
+	return manual_until || now - memory_ready_at >= SYNCTHING_MEMORY_SETTLE;
+}
+
+static void supervise(bool can_probe) {
 	pthread_mutex_lock(&lock);
+	if (storage_sd_ready()) {
+		finish_index_locked();
+	}
 	if (!shutting_down) {
 		setup_locked();
 	}
 	if (shutting_down || !syncthing_enabled()) {
-		yield_until = 0;
+		manual_until = retry_at = memory_ready_at = 0;
+		retry_delay = 0;
+		atomic_store(&manual_sync, false);
 		atomic_store(&status, stop_locked() ? SYNCTHING_OFF : SYNCTHING_FAILED);
 		pthread_mutex_unlock(&lock);
 		return;
 	}
-	struct timespec now;
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	if (now.tv_sec < yield_until) {
-		if (daemon_pid > 0) {
-			exited();
-		}
-		pthread_mutex_unlock(&lock);
-		return;
+	time_t now = monotonic_seconds();
+	unsigned wake = atomic_load(&screen_wakes);
+	if (seen_wake != wake) {
+		seen_wake = wake;
+		retry_at = memory_ready_at = 0;
+	}
+	if (manual_until && now >= manual_until) {
+		manual_until = 0;
+	}
+	bool sync_now = atomic_exchange(&manual_sync, false);
+	if (sync_now) {
+		manual_until = now + SYNCTHING_PROGRESS_GRACE;
+		retry_at = 0;
 	}
 	bool installed = syncthing_package_installed();
 	if (installed && !profile_loaded) {
@@ -601,31 +687,85 @@ void syncthing_poll(void) {
 		current = SYNCTHING_RUNNING;
 	}
 	if (daemon_pid > 0 && exited()) {
-		retry_at = now.tv_sec + 30;
-	}
-	if (current == SYNCTHING_RUNNING && atomic_exchange(&restart_requested, false) && !stop_locked()) {
-		current = SYNCTHING_FAILED;
+		atomic_store(&progress_until, 0);
+		postpone(now);
 	}
 	if (current == SYNCTHING_TAILNET && daemon_pid > 0 && !freshly_connected) {
 		reset_completion();
 	}
-	// A temporary tailnet reconnect doesn't require re-opening the index.
-	// An explicit Tailscale disable still stops the tailnet-only receiver.
-	bool keep = current == SYNCTHING_RUNNING || (current == SYNCTHING_TAILNET && tailscale_enabled());
+	// Give an interrupted transfer its remaining progress grace to recover.
+	bool keep = current == SYNCTHING_RUNNING || (current == SYNCTHING_TAILNET && tailscale_enabled()) ||
+				(current == SYNCTHING_WIFI && wifi_get_enabled() && storage_sd_ready());
 	if (!keep || (daemon_pid > 0 && uses_tailnet != daemon_uses_tailnet)) {
+		memory_ready_at = 0;
 		if (!stop_locked()) {
 			current = SYNCTHING_FAILED;
 		}
-	} else if (current == SYNCTHING_RUNNING && daemon_pid < 0) {
-		if (now.tv_sec >= retry_at) {
-			reset_completion();
-			daemon_pid = launch(data, uses_tailnet);
-			daemon_uses_tailnet = uses_tailnet;
-			retry_at = daemon_pid < 0 ? now.tv_sec + 30 : 0;
-		}
-		if (daemon_pid < 0) {
+	} else if (daemon_pid > 0 &&
+			   (!syncthing_transfer_active() || (sync_now && atomic_load(&status) == SYNCTHING_CURRENT))) {
+		syncthing_status_t previous = atomic_load(&status);
+		if (!stop_locked()) {
 			current = SYNCTHING_FAILED;
+		} else if (previous == SYNCTHING_CURRENT) {
+			retry_delay = 0;
+			retry_at = now + SYNCTHING_IDLE_RECHECK;
+			current = previous;
+		} else {
+			postpone(now);
 		}
+		if (current != SYNCTHING_FAILED) {
+			fprintf(stderr, "syncthing: stopped idle receiver\n");
+		}
+		if (manual_until) {
+			retry_at = 0;
+		}
+	}
+	if (current == SYNCTHING_RUNNING && daemon_pid < 0) {
+		if (now < retry_at && atomic_load(&status) == SYNCTHING_CURRENT) {
+			current = SYNCTHING_CURRENT;
+		}
+		if (now >= retry_at && !probing && receiver_admitted(now)) {
+			if (!can_probe) {
+				probe_requested = true;
+				start_monitor_locked();
+				pthread_cond_signal(&monitor_wake);
+			} else {
+				unsigned epoch = monitor_epoch;
+				syncthing_peer_t peer = active_peer;
+				bool tailnet = uses_tailnet;
+				probing = true;
+				pthread_mutex_unlock(&lock);
+				bool reachable = syncthing_peer_route_ready(&peer, tailnet);
+				pthread_mutex_lock(&lock);
+				probing = false;
+				now = monotonic_seconds();
+				if (epoch != monitor_epoch || shutting_down || !syncthing_enabled() ||
+					!wifi_get_enabled() || !wifi_interface_address(NULL, 0) ||
+					(tailnet && !tailscale_enabled()) || !card_data_dir(data, sizeof(data)) ||
+					!receiver_admitted(now)) {
+					pthread_mutex_unlock(&lock);
+					return;
+				}
+				if (reachable) {
+					reset_completion();
+					daemon_pid = launch(data, tailnet);
+					daemon_uses_tailnet = tailnet;
+					if (daemon_pid > 0) {
+						manual_until = 0;
+						note_progress(now);
+						fprintf(stderr, "syncthing: started receiver after peer route check\n");
+					} else {
+						current = SYNCTHING_FAILED;
+						postpone(now);
+					}
+				} else {
+					postpone(now);
+				}
+			}
+		}
+	}
+	if (daemon_pid > 0 && current == SYNCTHING_RUNNING) {
+		manual_until = 0;
 	}
 	if (current == SYNCTHING_RUNNING && daemon_pid >= 0 && api_headers[0]) {
 		if (!monitoring) {
@@ -640,6 +780,8 @@ void syncthing_poll(void) {
 	}
 	pthread_mutex_unlock(&lock);
 }
+
+void syncthing_poll(void) { supervise(false); }
 
 typedef struct {
 	unsigned epoch;
@@ -699,10 +841,39 @@ static bool remember_parent(char *item) {
 	return true;
 }
 
+static bool record_downloads(const json_doc_t *doc, int data) {
+	int folder = json_get(doc, data, active_peer.folder);
+	if (folder < 0 || doc->toks[folder].type != JSON_OBJECT) {
+		return false;
+	}
+	bool advanced = false;
+	for (int i = folder + 1; i < doc->count && doc->toks[i].start < doc->toks[folder].end; i++) {
+		const json_tok_t *name = &doc->toks[i];
+		if (name->parent != folder || name->type != JSON_STRING) {
+			continue;
+		}
+		long long bytes = json_obj_llong(doc, i + 1, "bytesDone", 0);
+		uint32_t item = UINT32_C(2166136261);
+		for (int pos = name->start; pos < name->end; pos++) {
+			item = (item ^ (unsigned char)doc->text[pos]) * UINT32_C(16777619);
+		}
+		size_t slot = item % (sizeof(downloads) / sizeof(downloads[0]));
+		if (downloads[slot].item == item ? bytes > downloads[slot].bytes : bytes > 0) {
+			advanced = true;
+		}
+		downloads[slot].item = item;
+		downloads[slot].bytes = bytes;
+	}
+	return advanced;
+}
+
 static void record_event_paths(const json_doc_t *doc, int root, event_request_t *events) {
 	long id = events->since;
-	for (int i = 0; i < json_len(doc, root); i++) {
-		int entry = json_at(doc, root, i);
+	bool advanced = false;
+	for (int entry = root + 1; entry < doc->count && doc->toks[entry].start < doc->toks[root].end; entry++) {
+		if (doc->toks[entry].parent != root) {
+			continue;
+		}
 		long next = json_obj_long(doc, entry, "id", -1);
 		if (id < 0 || next <= id || next - id != 1) {
 			delta_valid = false;
@@ -710,9 +881,23 @@ static void record_event_paths(const json_doc_t *doc, int root, event_request_t 
 		id = next;
 		char type[32], folder[64], item[sizeof(changed_dir)];
 		int data = json_get(doc, entry, "data");
-		if (json_obj_str(doc, entry, "type", type, sizeof(type)) &&
-			strcmp(type, "ItemFinished") == 0 && json_obj_str(doc, data, "folder", folder, sizeof(folder)) &&
-			strcmp(folder, active_peer.folder) == 0) {
+		if (!json_obj_str(doc, entry, "type", type, sizeof(type))) {
+			continue;
+		}
+		if (!strcmp(type, "DownloadProgress")) {
+			advanced |= record_downloads(doc, data);
+		}
+		if (!json_obj_str(doc, data, "folder", folder, sizeof(folder)) || strcmp(folder, active_peer.folder)) {
+			continue;
+		}
+		if (!strcmp(type, "FolderScanProgress")) {
+			long long bytes = json_obj_llong(doc, data, "current", scanned_bytes);
+			advanced |= bytes > scanned_bytes;
+			scanned_bytes = bytes;
+		}
+		if (!strcmp(type, "ItemFinished")) {
+			int error = json_get(doc, data, "error");
+			advanced |= error < 0 || doc->toks[error].type == JSON_NULL;
 			if (indexing_revision[0]) {
 				delta_valid = false;
 				delta_unsettled = true;
@@ -722,13 +907,18 @@ static void record_event_paths(const json_doc_t *doc, int root, event_request_t 
 			}
 		}
 	}
+	if (advanced) {
+		note_progress(monotonic_seconds());
+		retry_delay = 0;
+	}
 }
 
 static bool wait_for_events(event_request_t *events, int seconds) {
-	char url[256];
+	char url[320];
 	snprintf(url, sizeof(url),
 			 "http://127.0.0.1:8384/rest/events?since=%ld&timeout=%d&limit=64"
-			 "&events=DeviceConnected,DeviceDisconnected,StateChanged,RemoteIndexUpdated,ItemFinished",
+			 "&events=DeviceConnected,DeviceDisconnected,StateChanged,RemoteIndexUpdated,ItemFinished,DownloadProgress"
+			 ",FolderScanProgress",
 			 events->since, seconds);
 	const http_req_t request = {.extra_headers = events->headers, .no_redirect = true,
 								.watch_fd = watch_events, .watch_context = events};
@@ -765,10 +955,11 @@ static void *monitor_daemon(void *unused) {
 	event_request_t events = {0};
 	pthread_mutex_lock(&lock);
 	while (!shutting_down) {
-		if (control_requested) {
+		if (control_requested || probe_requested) {
 			control_requested = false;
+			probe_requested = false;
 			pthread_mutex_unlock(&lock);
-			syncthing_poll();
+			supervise(true);
 			pthread_mutex_lock(&lock);
 			continue;
 		}
@@ -829,13 +1020,19 @@ bool syncthing_set_enabled(bool on) {
 }
 
 syncthing_status_t syncthing_status(void) {
-	syncthing_status_t current = atomic_load(&status);
-	return current >= SYNCTHING_RUNNING && atomic_load(&restart_requested) ? SYNCTHING_SYNCING : current;
+	return atomic_load(&status);
 }
 
 void syncthing_sync_now(void) {
-	atomic_store(&restart_requested, true);
-	request_control();
+	atomic_store(&manual_sync, true);
+	pthread_mutex_lock(&lock);
+	control_requested = true;
+	start_monitor_locked();
+	if (event_socket >= 0) {
+		shutdown(event_socket, SHUT_RDWR);
+	}
+	pthread_cond_signal(&monitor_wake);
+	pthread_mutex_unlock(&lock);
 }
 
 time_t syncthing_last_sync(void) { return atomic_load(&last_sync); }
@@ -845,9 +1042,13 @@ bool syncthing_release_card(void) {
 	pthread_mutex_lock(&lock);
 	bool stopped = stop_locked();
 	if (stopped) {
+		wake_monitor_locked();
 		retry_at = 0;
-		yield_until = 0;
+		retry_delay = 0;
+		memory_ready_at = manual_until = 0;
+		atomic_store(&manual_sync, false);
 		indexing_revision[0] = '\0';
+		atomic_store(&indexing, false);
 		atomic_store(&last_sync, 0);
 		atomic_store(&status, syncthing_enabled() ? SYNCTHING_CARD : SYNCTHING_OFF);
 	}
