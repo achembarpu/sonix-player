@@ -1628,6 +1628,11 @@ void power_screen_on(void) {
 	// draw them as they came.
 	lv_refr_now(g_disp);
 
+	// Unblanking restores the PWM before the next page flip. Keep it dark
+	// while the panel and framebuffer mode are coming back up.
+	if (g_cfg.brightness_path) {
+		write_long_to_file(g_cfg.brightness_path, 0);
+	}
 	screen_power(true);			 // panel, backlight and touch controller back up
 	usleep(SCREEN_ON_SETTLE_US); // let the panel + backlight finish re-initializing
 	set_indevs_enabled(true);
@@ -1671,11 +1676,8 @@ void power_screen_on(void) {
 	lv_refr_now(g_disp);
 	display_wake_end(g_disp);
 
-	// The panel came back at its pre-blank (dim) level, and the backlight driver
-	// may not have restored the configured brightness on unblank. Forcing the
-	// tracked value to MIN and fading up guarantees every ramp step is written
-	// to sysfs after the unblank and settle, so the backlight reliably returns.
-	g_hw_brightness = BRIGHTNESS_MIN;
+	// Reveal the freshly drawn frame, then return to the saved level.
+	g_hw_brightness = 0;
 	fade_up_quickly(g_cfg.brightness);
 	lv_display_trigger_activity(g_disp);
 
