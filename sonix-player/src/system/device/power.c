@@ -647,7 +647,7 @@ static bool wifi_in_use(void) {
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   lastfm_network_wanted() || listenbrainz_network_wanted() || subsonic_play_network_wanted() ||
-		   subsonic_reporting_busy() || ota_busy();
+		   subsonic_reporting_busy() || syncthing_status() == SYNCTHING_SYNCING || ota_busy();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
