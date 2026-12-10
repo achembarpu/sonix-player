@@ -566,8 +566,9 @@ static void report_memory(const char *when) {
 // the one mapping that holds this very function is locked only as far as
 // etext and the read-only tail behind it is left to the kernel. On the R1,
 // pin the playback and renderer section and let the kernel reclaim cold code.
-// For shared libraries on the R1, pin pages as they are used. Avoid making
-// every code page resident at boot just because a library is linked.
+// For shared libraries on the R1, pin ALSA code as it is used. General-purpose
+// libraries serve the entire UI and can otherwise accumulate cold locked
+// pages each time a new feature is used.
 //
 // If /proc/self/maps cannot be read, mlockall(MCL_CURRENT) is the fallback --
 // pinning too much costs memory, never correctness.
@@ -616,7 +617,8 @@ static void lock_code_pages(void) {
 		unsigned long start = 0;
 		unsigned long end = 0;
 		char perms[8] = "";
-		if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3 || end <= start) {
+		int path_offset = 0;
+		if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %n", &start, &end, perms, &path_offset) != 3 || end <= start) {
 			continue;
 		}
 		if (perms[2] != 'x') {
@@ -631,6 +633,13 @@ static void lock_code_pages(void) {
 
 		unsigned long stop = end;
 		bool player_mapping = here >= start && here < end;
+		if (r1_hot_layout && !player_mapping) {
+			const char *name = path_offset > 0 ? strrchr(line + path_offset, '/') : NULL;
+			static const char alsa_name[] = "/libasound.so.";
+			if (!name || strncmp(name, alsa_name, sizeof(alsa_name) - 1)) {
+				continue;
+			}
+		}
 		// The player's own mapping, and the marker inside it: everything past
 		// etext is .rodata and the unwind tables.
 		if (player_mapping && code_end > start && code_end < end) {
