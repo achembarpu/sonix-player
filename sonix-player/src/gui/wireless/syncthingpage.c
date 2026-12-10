@@ -91,6 +91,9 @@ static void sync_now(lv_event_t *event) {
 
 static void reload_home(lv_event_t *event) {
 	(void)event;
+	if (syncthing_setup_result(NULL) != SYNCTHING_SETUP_BUSY) {
+		installing = false;
+	}
 	syncthing_peer_t peer;
 	paired = syncthing_peer_read(&peer);
 	refresh_home(NULL);

@@ -467,12 +467,13 @@ static void setup_locked(void) {
 	if (ok && action == SYNCTHING_INSTALL_PACKAGE) {
 		ok = stop_locked() && syncthing_package_install(&setup_cancel);
 		if (ok) {
-			id[0] = '\0';
 			profile_loaded = false;
 			retry_at = 0;
 		}
 	}
-	if (ok && !id[0]) {
+	// Pairing and showing the device ID need the CLI. A published package
+	// already succeeded, and a slow identity query must not report it failed.
+	if (ok && action != SYNCTHING_INSTALL_PACKAGE && !id[0]) {
 		ok = syncthing_identity(id, &setup_cancel);
 	}
 	if (ok && action == SYNCTHING_SAVE_PEER) {
