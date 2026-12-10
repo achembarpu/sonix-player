@@ -62,6 +62,7 @@
 #include "src/system/playback/playlist.h"
 #include "src/system/library/playlists.h"
 #include "src/system/device/power.h"
+#include "src/system/device/r1i2c.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/device/screenshot.h"
 #include "src/system/device/sysinfo.h"
@@ -1861,6 +1862,12 @@ static void *warm_tls_after_boot(void *unused) {
 }
 
 int main(int argc, char **argv) {
+#ifndef HOST_BUILD
+	// The R1 module init script clears a stuck bus before probing the PMIC.
+	if (argc == 3 && !strcmp(argv[1], "--recover-r1-i2c0")) {
+		return r1_i2c0_recover(argv[2]);
+	}
+#endif
 	// Before anything at all -- before the signal guards, before the allocator
 	// is tuned, before a display is opened. thttpd runs this same binary as the
 	// transfer page's directory listing and font responses, then it exits.
