@@ -58,6 +58,8 @@ static bool watching_status;
 static bool has_identity;
 static bool endpoint_refresh_pending;
 static int64_t reconnect_until;
+static bool (*prepare_display_wake)(void);
+static int64_t display_prepare_until;
 static bool transfer_wanted;
 // Protected by transfer_rpc_lock. Set before sending an enable that could
 // succeed even if its response is lost.
@@ -71,6 +73,7 @@ static char transfer_url[320];
 #define TAILSCALE_RECONNECT_MS 60000
 #define TAILSCALE_RECONNECT_POLL_MS 200
 #define TAILSCALE_ENDPOINT_REFRESH_WAIT_MS 2500
+#define TAILSCALE_DISPLAY_PREPARE_MS 10000
 #define TAILSCALE_STARTUP_GRACE_MS 60000
 #define TAILSCALE_MISSING_SOCKET_GRACE_MS 8000
 static tailscale_status_t status;
@@ -734,8 +737,18 @@ static void *daemon_worker(void *unused) {
 		install_requested = false;
 		unsigned started_at = revision;
 		unsigned woke_at = wake_serial;
+		int64_t preparing_until = display_prepare_until;
+		bool (*prepare)(void) = monotonic_ms() < preparing_until ? prepare_display_wake : NULL;
 		login = forget_requested = false;
 		pthread_mutex_unlock(&lock);
+
+		if (prepare && run && !stopping && enrolled && pid > 0 && prepare()) {
+			pthread_mutex_lock(&lock);
+			if (preparing_until == display_prepare_until) {
+				display_prepare_until = 0;
+			}
+			pthread_mutex_unlock(&lock);
+		}
 
 		if (migrate && !tailscale_available() && tailscale_package_available()) {
 			pthread_mutex_lock(&lock);
@@ -940,7 +953,8 @@ static void *daemon_worker(void *unused) {
 			} else {
 				struct timespec deadline;
 				clock_gettime(CLOCK_MONOTONIC, &deadline);
-				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status && !rebind;
+				bool preparing = monotonic_ms() < display_prepare_until;
+				bool steady = status.state == TAILSCALE_CONNECTED && !watching_status && !rebind && !preparing;
 				if (login_deadline) {
 					deadline.tv_nsec += 200000000;
 					deadline.tv_sec += deadline.tv_nsec / 1000000000;
@@ -1100,6 +1114,18 @@ void tailscale_network_changed(void) {
 	pthread_mutex_lock(&lock);
 	reconnect_until = enabled && wifi_on ? monotonic_ms() + TAILSCALE_RECONNECT_MS : 0;
 	wake_worker();
+	pthread_mutex_unlock(&lock);
+}
+
+void tailscale_display_woke(bool (*prepare)(void)) {
+	pthread_mutex_lock(&lock);
+	if (enabled && has_identity) {
+		int64_t now = monotonic_ms();
+		reconnect_until = now + TAILSCALE_RECONNECT_MS;
+		display_prepare_until = now + TAILSCALE_DISPLAY_PREPARE_MS;
+		prepare_display_wake = prepare;
+		wake_worker();
+	}
 	pthread_mutex_unlock(&lock);
 }
 

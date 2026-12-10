@@ -148,6 +148,13 @@ static int started(const char *mode) {
 
 static void check_stopped(int pid) { assert(kill(pid, 0) < 0 && errno == ESRCH); }
 
+static void set_swap_free(unsigned kib) {
+	FILE *file = fopen(SYNCTHING_MEMINFO, "w");
+	assert(file);
+	fprintf(file, "SwapTotal: 24572 kB\nSwapFree: %u kB\n", kib);
+	assert(fclose(file) == 0);
+}
+
 static void save_peer(syncthing_peer_t *peer, const char *address) {
 	snprintf(peer->address, sizeof(peer->address), "%s", address);
 	assert(syncthing_setup_request(SYNCTHING_SAVE_PEER, peer));
@@ -200,8 +207,26 @@ int main(int argc, char **argv) {
 	assert(syncthing_status() == SYNCTHING_TAILNET);
 	check_stopped(direct);
 	tailnet = true;
+	int ignore_term = open(FIXTURE_HOME "/ignore-term", O_CREAT | O_WRONLY, 0600);
+	assert(ignore_term >= 0 && close(ignore_term) == 0);
 	syncthing_poll();
 	int proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	set_swap_free(15000);
+	assert(!syncthing_yield_for_tailscale());
+	assert(kill(proxy, 0) == 0);
+	set_swap_free(4000);
+	assert(syncthing_yield_for_tailscale());
+	check_stopped(proxy);
+	assert(unlink(FIXTURE_HOME "/ignore-term") == 0);
+	assert(syncthing_status() == SYNCTHING_TAILNET);
+	for (int tick = 0; tick < 14; tick++) {
+		syncthing_poll();
+		if (syncthing_status() == SYNCTHING_RUNNING) {
+			break;
+		}
+		sleep(1);
+	}
+	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
 	tailnet_online = false;
 	syncthing_poll();
 	assert(syncthing_status() == SYNCTHING_TAILNET);

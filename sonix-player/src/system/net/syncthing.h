@@ -26,6 +26,7 @@ time_t syncthing_last_sync(void);
 bool syncthing_setup_request(syncthing_action_t action, const syncthing_peer_t *peer);
 syncthing_setup_t syncthing_setup_result(char id[SYNCTHING_ID_SIZE]);
 void syncthing_poll(void);
+bool syncthing_yield_for_tailscale(void);
 bool syncthing_release_card(void);
 void syncthing_shutdown(void);
 

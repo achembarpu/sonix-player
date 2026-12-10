@@ -11,6 +11,7 @@ REPO = Path(__file__).resolve().parents[2]
 FAKE = """#!/usr/bin/python3
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -29,6 +30,8 @@ assert "--no-upgrade" in sys.argv
 assert os.getenv("STMONITORED") == "1"
 if os.getenv("ALL_PROXY"):
     assert os.getenv("ALL_PROXY_NO_FALLBACK") == "1"
+if (path / "ignore-term").exists():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 tmp = path / "running.tmp"
 tmp.write_text(f"{os.getpid()} {os.getenv('ALL_PROXY') or 'direct'}")
 tmp.rename(path / "running")
@@ -49,15 +52,16 @@ def main():
         subprocess.run(
             [os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
              f'-DFIXTURE_HOME="{home}"', f'-DSYNCTHING_HOME="{home}"',
-             f'-DFIXTURE_CARD="{card}"', f'-DCARDADDON_STATE="{work / "addons"}"', "-I.",
+             f'-DFIXTURE_CARD="{card}"', f'-DCARDADDON_STATE="{work / "addons"}"',
+             f'-DSYNCTHING_MEMINFO="{work / "meminfo"}"', "-I.",
              REPO / "scripts/tests/syncthing_lifecycle.c", "src/system/net/syncthing.c",
              "src/system/net/syncthingsetup.c", "src/system/core/sha256.c",
              "src/system/device/cardaddon.c",
              "src/system/core/config.c", "src/system/core/json.c", "-pthread", "-ldl", "-o", exe],
             cwd=REPO / "sonix-player", check=True,
         )
-        subprocess.run([exe, fake, work / "settings.ini"], check=True, timeout=15)
-    print("PASS pairing, reconnect, fresh receipt and library refresh, and card release")
+        subprocess.run([exe, fake, work / "settings.ini"], check=True, timeout=32)
+    print("PASS pairing, reconnect, wake memory priority and receiver resume, fresh receipt and library refresh, and card release")
 
 
 if __name__ == "__main__":

@@ -1610,6 +1610,10 @@ void power_screen_on(void) {
 	// stack take seconds, and they may as well be the seconds the panel spends
 	// waking up.
 	unpark_radios();
+	const sysinfo_model_t *model = sysinfo_model();
+	if (model && !strcmp(model->update_stem, "r1")) {
+		tailscale_display_woke(syncthing_yield_for_tailscale);
+	}
 
 	// The level the screen comes back at is the one the user chose, however dim.
 	// No too-dim floor is applied here: that guess belongs at init, where the

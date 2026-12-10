@@ -25,6 +25,10 @@
 #include "src/system/net/tailscale.h"
 #include "src/system/net/wifi.h"
 
+#ifndef SYNCTHING_MEMINFO
+#define SYNCTHING_MEMINFO "/proc/meminfo"
+#endif
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t monitor_wake = PTHREAD_COND_INITIALIZER;
 static bool monitor_started, monitoring, control_requested;
@@ -33,6 +37,7 @@ static int event_socket = -1;
 static pid_t daemon_pid = -1;
 static bool daemon_uses_tailnet, shutting_down;
 static time_t retry_at;
+static time_t yield_until;
 static _Atomic syncthing_status_t status;
 static bool profile_loaded, paired, uses_tailnet;
 static syncthing_peer_t active_peer;
@@ -342,6 +347,28 @@ static bool exited(void) {
 	return false;
 }
 
+static bool low_swap_headroom(void) {
+	FILE *file = fopen(SYNCTHING_MEMINFO, "r");
+	if (!file) {
+		return false;
+	}
+	char line[128];
+	unsigned long total = 0, free = 0;
+	bool found = false;
+	while (fgets(line, sizeof(line), file)) {
+		if (sscanf(line, "SwapTotal: %lu", &total) == 1) {
+			continue;
+		}
+		if (sscanf(line, "SwapFree: %lu", &free) == 1) {
+			found = true;
+			break;
+		}
+	}
+	fclose(file);
+	// Give the retained tunnel room to fault its working set back in.
+	return total && found && free < 10 * 1024;
+}
+
 static bool stop_locked(void) {
 	clear_monitor_locked();
 	if (daemon_pid < 0 || exited()) {
@@ -363,6 +390,23 @@ static bool stop_locked(void) {
 		}
 	}
 	return false;
+}
+
+bool syncthing_yield_for_tailscale(void) {
+	if (!low_swap_headroom()) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	bool released = !shutting_down && daemon_pid > 0 && !exited() && stop_locked();
+	if (released) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		yield_until = now.tv_sec + 12;
+		atomic_store(&status, SYNCTHING_TAILNET);
+		fprintf(stderr, "syncthing: released RAM for Tailscale wake\n");
+	}
+	pthread_mutex_unlock(&lock);
+	return released;
 }
 
 static bool card_directory(int root, const char *name, mode_t mode, dev_t device) {
@@ -512,12 +556,20 @@ void syncthing_poll(void) {
 		setup_locked();
 	}
 	if (shutting_down || !syncthing_enabled()) {
+		yield_until = 0;
 		atomic_store(&status, stop_locked() ? SYNCTHING_OFF : SYNCTHING_FAILED);
 		pthread_mutex_unlock(&lock);
 		return;
 	}
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (now.tv_sec < yield_until) {
+		if (daemon_pid > 0) {
+			exited();
+		}
+		pthread_mutex_unlock(&lock);
+		return;
+	}
 	bool installed = syncthing_package_installed();
 	if (installed && !profile_loaded) {
 		char key[49];
@@ -794,6 +846,7 @@ bool syncthing_release_card(void) {
 	bool stopped = stop_locked();
 	if (stopped) {
 		retry_at = 0;
+		yield_until = 0;
 		indexing_revision[0] = '\0';
 		atomic_store(&last_sync, 0);
 		atomic_store(&status, syncthing_enabled() ? SYNCTHING_CARD : SYNCTHING_OFF);

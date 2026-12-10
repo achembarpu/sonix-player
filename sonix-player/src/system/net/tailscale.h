@@ -43,6 +43,8 @@ bool tailscale_set_enabled(bool enabled);
 void tailscale_sign_in(void);
 bool tailscale_forget(void);
 void tailscale_network_changed(void);
+// Request wake preparation on the supervisor, away from the display thread.
+void tailscale_display_woke(bool (*prepare)(void));
 void tailscale_watch_status(bool watching);
 void tailscale_transfer_set_active(bool active);
 bool tailscale_transfer_release_card(void);
