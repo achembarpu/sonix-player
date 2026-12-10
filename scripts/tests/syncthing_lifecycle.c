@@ -349,8 +349,13 @@ int main(int argc, char **argv) {
 	syncthing_poll();
 	assert(access(FIXTURE_HOME "/running", F_OK) < 0);
 	set_swap_free(15000);
+	connected = false;
+	download_bytes = 0;
 	syncthing_sync_now();
 	proxy = started("socks5://" TAILSCALE_LOOPBACK_SOCKS);
+	sleep(9); // A cold receiver gets a longer window than a stalled transfer.
+	syncthing_poll();
+	assert(syncthing_transfer_active() && kill(proxy, 0) == 0);
 	card = false;
 	assert(syncthing_release_card());
 	check_stopped(proxy);

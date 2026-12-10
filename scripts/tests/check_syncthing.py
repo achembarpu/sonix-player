@@ -112,6 +112,7 @@ def main():
              f'-DFIXTURE_CARD="{card}"', f'-DCARDADDON_STATE="{work / "addons"}"',
              f'-DSYNCTHING_MEMINFO="{work / "meminfo"}"', "-I.",
              "-DSYNCTHING_MEMORY_SETTLE=1", "-DSYNCTHING_PROGRESS_GRACE=8",
+             "-DSYNCTHING_STARTUP_GRACE=12",
              REPO / "scripts/tests/syncthing_lifecycle.c", "src/system/net/syncthing.c",
              "src/system/net/syncthingsetup.c", "src/system/core/sha256.c",
              "src/system/device/cardaddon.c",

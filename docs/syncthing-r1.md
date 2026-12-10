@@ -62,8 +62,10 @@ WAN port mapping, telemetry, and auto-updates are disabled. The daemon runs
 at reduced CPU priority and uses one copy worker, one hash worker, and a
 soft Go memory target of 10 MiB. The administration API and peer listener
 bind to loopback. The player checks the peer's TCP route before starting
-Syncthing and gives foreground streaming priority. The receiver releases
-its memory after 30 seconds without progress, then retries with a delay.
+Syncthing and gives foreground streaming priority. The receiver gets up
+to two minutes to open its index and start syncing. Once it is working,
+30 seconds without progress lets the player release its memory and retry
+with a delay.
 After a completed sync it checks again on wake or after five minutes
 while the player is already awake. Sync also stops for suspend and USB
 card export.

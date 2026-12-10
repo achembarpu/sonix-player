@@ -32,6 +32,9 @@
 #ifndef SYNCTHING_PROGRESS_GRACE
 #define SYNCTHING_PROGRESS_GRACE 30
 #endif
+#ifndef SYNCTHING_STARTUP_GRACE
+#define SYNCTHING_STARTUP_GRACE 120
+#endif
 #define SYNCTHING_IDLE_RECHECK 300
 #ifndef SYNCTHING_MEMORY_SETTLE
 #define SYNCTHING_MEMORY_SETTLE 3
@@ -43,7 +46,7 @@ static bool monitor_started, monitoring, control_requested, probe_requested, pro
 static unsigned monitor_epoch;
 static int event_socket = -1;
 static pid_t daemon_pid = -1;
-static bool daemon_uses_tailnet, shutting_down;
+static bool daemon_uses_tailnet, starting, shutting_down;
 static time_t retry_at;
 static unsigned retry_delay;
 static time_t memory_ready_at;
@@ -88,7 +91,10 @@ static time_t monotonic_seconds(void) {
 	return now.tv_sec;
 }
 
-static void note_progress(time_t now) { atomic_store(&progress_until, now + SYNCTHING_PROGRESS_GRACE); }
+static void note_progress(time_t now) {
+	starting = false;
+	atomic_store(&progress_until, now + SYNCTHING_PROGRESS_GRACE);
+}
 
 bool syncthing_transfer_active(void) {
 	time_t until = atomic_load(&progress_until);
@@ -430,6 +436,7 @@ static bool memory_pressure(bool resuming) {
 
 static bool stop_locked(void) {
 	clear_monitor_locked();
+	starting = false;
 	atomic_store(&progress_until, 0);
 	if (daemon_pid < 0 || exited()) {
 		return true;
@@ -704,6 +711,7 @@ static void supervise(bool can_probe) {
 	} else if (daemon_pid > 0 &&
 			   (!syncthing_transfer_active() || (sync_now && atomic_load(&status) == SYNCTHING_CURRENT))) {
 		syncthing_status_t previous = atomic_load(&status);
+		bool startup_timeout = starting;
 		if (!stop_locked()) {
 			current = SYNCTHING_FAILED;
 		} else if (previous == SYNCTHING_CURRENT) {
@@ -714,7 +722,7 @@ static void supervise(bool can_probe) {
 			postpone(now);
 		}
 		if (current != SYNCTHING_FAILED) {
-			fprintf(stderr, "syncthing: stopped idle receiver\n");
+			fprintf(stderr, "syncthing: stopped receiver (%s)\n", startup_timeout ? "startup timeout" : "idle");
 		}
 		if (manual_until) {
 			retry_at = 0;
@@ -752,7 +760,10 @@ static void supervise(bool can_probe) {
 					daemon_uses_tailnet = tailnet;
 					if (daemon_pid > 0) {
 						manual_until = 0;
-						note_progress(now);
+						// Opening the persistent index on the R1 can take
+						// longer than the ordinary no-progress timeout.
+						starting = true;
+						atomic_store(&progress_until, now + SYNCTHING_STARTUP_GRACE);
 						fprintf(stderr, "syncthing: started receiver after peer route check\n");
 					} else {
 						current = SYNCTHING_FAILED;
@@ -978,6 +989,11 @@ static void *monitor_daemon(void *unused) {
 		pthread_mutex_lock(&lock);
 		if (events.epoch != monitor_epoch) {
 			continue;
+		}
+		if (starting && live == SYNCTHING_CURRENT) {
+			// Give the source a normal progress window to send its
+			// receipt even when the initial scan finds no other changes.
+			note_progress(monotonic_seconds());
 		}
 		syncthing_status_t progress = sync_progress(live);
 		atomic_store(&status, progress);
