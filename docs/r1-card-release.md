@@ -54,7 +54,7 @@ keeps the original bold glyphs used by translations and common scripts,
 and uses synthetic weight on the full regular face for other glyphs.
 Use `--r1-rootfs-32k` for a matched 32 KiB LZO trial with the same kernel.
 The R1 pins playback and rendering code at startup. Other player code stays
-pageable, and shared-library code is pinned as it is used. For a full-lock
+pageable, and ALSA code is pinned as it is used. For a full-lock
 comparison, build a clean target with `make target R1_HOT_CODE_LOCK=0` and
 compare it under audio playback, UI activity, and network sync on the same R1.
 Use the kernel's `Mlocked` total to measure resident locked memory.
