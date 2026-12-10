@@ -1,4 +1,4 @@
-/* Keep the playback and rendering code together for the R1 lock trial. */
+/* Keep the playback and rendering code together so the R1 can pin them. */
 SECTIONS
 {
 	.sonix_hot_text ALIGN(4096) :

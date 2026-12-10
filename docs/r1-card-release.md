@@ -53,10 +53,11 @@ With FontTools installed in the packer environment, `--r1-compact-bold`
 keeps the original bold glyphs used by translations and common scripts,
 and uses synthetic weight on the full regular face for other glyphs.
 Use `--r1-rootfs-32k` for a matched 32 KiB LZO trial with the same kernel.
-To test reduced code-page locking, build the target separately with
-`make target R1_HOT_CODE_LOCK=1`. The usual target build locks the full
-player code. Compare the trial under audio playback, UI activity, and
-network sync on the R1 before using it in a release.
+The R1 pins playback and rendering code at startup. Other player code stays
+pageable, and shared-library code is pinned as it is used. For a full-lock
+comparison, build a clean target with `make target R1_HOT_CODE_LOCK=0` and
+compare it under audio playback, UI activity, and network sync on the same R1.
+Use the kernel's `Mlocked` total to measure resident locked memory.
 Build the player-matched daemon with `scripts/tailscale/build-r1.sh`.
 Use the verified official Linux `mipsle` Syncthing executable or a verified
 [browser asset trial](syncthing-r1.md#browser-asset-trials). Make the read-only
