@@ -366,7 +366,7 @@ static bool low_swap_headroom(void) {
 	}
 	fclose(file);
 	// Give the retained tunnel room to fault its working set back in.
-	return total && found && free < 10 * 1024;
+	return total && found && free < total / 2;
 }
 
 static bool stop_locked(void) {
