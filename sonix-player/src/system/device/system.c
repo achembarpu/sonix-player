@@ -8,6 +8,7 @@
 #include <linux/input.h>
 #include <linux/netlink.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1097,6 +1098,12 @@ void storage_release_for_shutdown(void) {
 	pthread_mutex_unlock(&card_lock);
 }
 
+static atomic_bool background_sync_ready;
+
+void storage_enable_background_sync(void) {
+	atomic_store(&background_sync_ready, true);
+}
+
 static void *card_supervisor_thread(void *arg) {
 	(void)arg;
 	thread_be_background("card supervisor");
@@ -1104,7 +1111,9 @@ static void *card_supervisor_thread(void *arg) {
 	for (;;) {
 		sleep(4);
 		storage_recheck_card();
-		syncthing_poll();
+		if (atomic_load(&background_sync_ready)) {
+			syncthing_poll();
+		}
 	}
 	return NULL;
 }

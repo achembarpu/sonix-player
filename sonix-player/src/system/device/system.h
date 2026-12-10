@@ -57,6 +57,9 @@ void system_suppress_charging(bool suppressed);
 
 void system_start_services(system_config_t *cfg, system_notification_cb_t notification_cb, void *user_data);
 
+// Let the card supervisor start background sync after the first UI turn.
+void storage_enable_background_sync(void);
+
 // The directory the card ended up mounted on, valid once
 // system_start_services() has returned. This is what the file browser should
 // read: hardcoding a path guesses wrong on firmwares that arrange the

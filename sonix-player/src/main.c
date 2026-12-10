@@ -2459,6 +2459,7 @@ int main(int argc, char **argv) {
 		if (first_turn) {
 			first_turn = false;
 			boot_mark("UI loop active", boot_started);
+			storage_enable_background_sync();
 			// Parse the CA bundle off the UI thread after the first event turn.
 			// TLS callers share the loader lock if a request arrives first.
 			pthread_t tls_worker;
