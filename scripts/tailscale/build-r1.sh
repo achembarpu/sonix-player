@@ -21,6 +21,8 @@ cd "$work/tailscale-$version"
 patch -p1 < "$script_dir/private-dial.patch"
 patch -p1 < "$script_dir/private-transfer.patch"
 patch -p1 < "$script_dir/control-tls-timeout.patch"
+# Bound packet queues, per-connection TCP buffers and endpoint diagnostics on the R1.
+patch -p1 < "$script_dir/r1-packet-memory.patch"
 mkdir -p ipn/ipnlocal/sonixtransfer
 cp "$script_dir/transfer/"*.go ipn/ipnlocal/sonixtransfer/
 cp "$script_dir/sonix_transfer.go" "$script_dir/sonix_transfer_test.go" ipn/ipnlocal/

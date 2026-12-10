@@ -1,0 +1,22 @@
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -2944 +2944 @@
+-		maxRingBufferSize = 4 << 20
++		maxRingBufferSize = 128 << 10
+--- a/wgengine/netstack/netstack.go
++++ b/wgengine/netstack/netstack.go
+@@ -435 +435 @@
+-	ns.linkEP = newLinkEndpoint(512, uint32(tstun.DefaultTUNMTU()), "", supportedGROKind, ns.outboundQueueForPacket)
++	ns.linkEP = newLinkEndpoint(48, uint32(tstun.DefaultTUNMTU()), "", supportedGROKind, ns.outboundQueueForPacket)
+--- a/wgengine/netstack/netstack_tcpbuf_default.go
++++ b/wgengine/netstack/netstack_tcpbuf_default.go
+@@ -14,2 +14,2 @@
+-	tcpRXBufDefSize = tcp.DefaultSendBufferSize
+-	tcpRXBufMaxSize = 8 << 20 // 8MiB
++	tcpRXBufDefSize = 128 << 10
++	tcpRXBufMaxSize = 512 << 10 // 512KiB
+@@ -18,2 +18,2 @@
+-	tcpTXBufDefSize = tcp.DefaultReceiveBufferSize
+-	tcpTXBufMaxSize = 6 << 20 // 6MiB
++	tcpTXBufDefSize = 128 << 10
++	tcpTXBufMaxSize = 256 << 10 // 256KiB
