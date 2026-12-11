@@ -1,3 +1,4 @@
+#include "src/system/net/syncthing.h"
 // nftw
 #define _GNU_SOURCE
 
@@ -146,6 +147,7 @@ bool factoryreset_supported(void) {
 }
 
 void factoryreset_run(void) {
+	syncthing_shutdown();
 #ifdef HOST_BUILD
 	printf("factoryreset: (build host) would delete %s and %s, write the note and reboot\n", CONFIG_FILE,
 		   EBOOK_CONFIG_FILE);

@@ -1,3 +1,4 @@
+#include "src/system/net/syncthing.h"
 /*
  * This file is largely LLM-written, be warned
  */
@@ -642,7 +643,7 @@ static bool wifi_in_use(void) {
 		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
-		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy();
+		   lastfm_network_wanted() || listenbrainz_network_wanted() || syncthing_transfer_active() || ota_busy();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
@@ -1083,6 +1084,10 @@ static void power_auto_off_now(const char *why) {
 }
 
 static void suspend_to_ram(void) {
+	if (!syncthing_release_card()) {
+		mem_skip("Syncthing did not stop");
+		return;
+	}
 	const char *path = g_cfg.power_state_path;
 
 	printf("power: mem: starting the sequence (screen off for %u s)\n",
@@ -1486,6 +1491,7 @@ void power_screen_off(void) {
 		return;
 	}
 	g_screen_on = false;
+	syncthing_screen_changed(false);
 	g_screen_off_at = lv_tick_get();
 	// The screen going dark opens a new idle window: the standby countdown
 	// starts here, unless activity keeps pushing it back.
@@ -1582,6 +1588,7 @@ void power_screen_on(void) {
 		return;
 	}
 	g_screen_on = true;
+	syncthing_screen_changed(true);
 
 	// And disarms the automatic-shutdown RTC alarm: there is a user. The
 	// shutdown timer goes back to zero here and stays there until the screen is
@@ -1709,6 +1716,7 @@ void power_bluetooth_off(void) {
 }
 
 static void power_timer_cb(lv_timer_t *timer) {
+	syncthing_set_foreground_busy(streaming_playback_active());
 	(void)timer;
 	uint32_t now = lv_tick_get();
 

@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Build matched Syncthing R1 packages with different browser asset profiles."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+
+
+PROFILES = ("full", "lean", "api")
+TAGS = "sqlite_omit_load_extension,sqlite_dbstat,netgo,osusergo"
+FONT = "forkawesome-webfont"
+
+
+def keep_modern_icon_font(gui):
+    vendor = gui / "default/vendor/fork-awesome"
+    css = vendor / "css/fork-awesome.css"
+    old_sources = rf"(?m)  src: url\('\.\./fonts/{FONT}\.eot[^\n]*\n  src: [^\n]*"
+    updated, count = re.subn(old_sources, f"  src: url('../fonts/{FONT}.woff2?v=1.2.0') format('woff2');",
+                             css.read_text())
+    if count != 1 or re.search(rf"{FONT}\.(?:eot|ttf|svg|woff)\b", updated):
+        raise ValueError("The upstream icon font declarations changed. Review them before removing assets.")
+    if not (vendor / "fonts" / f"{FONT}.woff2").is_file():
+        raise ValueError("The upstream WOFF2 icon font is missing.")
+    css.write_text(updated)
+    for font in (vendor / "fonts").glob(f"{FONT}.*"):
+        if font.suffix in {".eot", ".ttf", ".svg", ".woff"}:
+            font.unlink()
+
+
+def build(args, profile, work):
+    go = os.environ.get("GO", "go")
+    generated = args.source / "lib/api/auto/gui.files.go"
+    assets = work / f"{profile}.go"
+    gui = args.source / "gui"
+    if profile != "api":
+        if profile == "lean":
+            gui = work / "gui"
+            shutil.copytree(args.source / "gui", gui)
+            keep_modern_icon_font(gui)
+        subprocess.run([go, "run", "-mod=vendor", "script/genassets.go", "-o", assets, gui],
+                       cwd=args.source, check=True)
+    overlay = work / f"{profile}.json"
+    overlay.write_text(json.dumps({"Replace": {str(generated): str(assets) if profile != "api" else ""}}))
+
+    zig = os.environ.get("ZIG", "zig")
+    compiler = shlex.join([zig, "cc", "-target", "mipsel-linux-musleabi"])
+    env = dict(os.environ, GOOS="linux", GOARCH="mipsle", GOMIPS="softfloat", CGO_ENABLED="1", CC=compiler)
+    tags = f"{TAGS},noassets" if profile == "api" else TAGS
+    flags = f"-s -w -linkmode=external -extldflags=-static -X github.com/syncthing/syncthing/lib/build.Version={args.version}"
+    binary = work / profile
+    subprocess.run([go, "build", "-mod=vendor", "-buildvcs=false", "-trimpath", "-tags", tags, "-overlay", overlay,
+                    "-ldflags", flags, "-o", binary, "./cmd/syncthing"], cwd=args.source, env=env, check=True)
+    subprocess.run([os.environ.get("MIPS_STRIP", "mipsel-linux-gnu-strip"), binary], check=True)
+    package = args.output / f"syncthing-{profile}.squashfs"
+    subprocess.run([Path(__file__).with_name("make-addon"), "syncthing", binary, args.source / "LICENSE", package],
+                   check=True)
+    print(f"{package.name} {package.stat().st_size} bytes", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=lambda value: Path(value).resolve(), help="vendored upstream release source")
+    parser.add_argument("version", help="upstream release version, such as v2.2.0")
+    parser.add_argument("output", type=lambda value: Path(value).resolve())
+    parser.add_argument("--profile", choices=PROFILES, action="append", help="build selected profiles (default all)")
+    args = parser.parse_args()
+    if not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.]+)?", args.version):
+        parser.error("expected a Syncthing release version")
+    if not (args.source / "vendor/modules.txt").is_file():
+        parser.error("provide a verified upstream source tree with vendored Go dependencies")
+    args.output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sonix-syncthing-") as directory:
+        for profile in dict.fromkeys(args.profile or PROFILES):
+            build(args, profile, Path(directory))
+
+
+if __name__ == "__main__":
+    main()

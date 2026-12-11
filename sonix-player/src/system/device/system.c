@@ -1,3 +1,4 @@
+#include "src/system/net/syncthing.h"
 #include "system.h"
 
 #include <dirent.h>
@@ -806,6 +807,7 @@ bool storage_sd_ready(void) {
 }
 
 static void card_databases_detach(void) {
+	syncthing_release_card();
 	if (!card_attached) {
 		return;
 	}
@@ -1042,6 +1044,7 @@ static void log_open_on_card(void) {
 }
 
 void storage_release_for_shutdown(void) {
+	syncthing_shutdown();
 	if (!g_storage_cfg || !g_storage_cfg->manage_mount) {
 		return;
 	}
@@ -1092,6 +1095,7 @@ static void *card_supervisor_thread(void *arg) {
 	for (;;) {
 		sleep(4);
 		storage_recheck_card();
+		syncthing_poll();
 	}
 	return NULL;
 }
