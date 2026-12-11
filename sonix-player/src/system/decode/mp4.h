@@ -39,6 +39,21 @@ typedef struct {
 
 // Opens the file and reads its structure. NULL when it is not an MP4 at all,
 // when it has no audio track, or when that track is neither AAC nor ALAC.
+typedef struct growfile growfile_t;
+
+typedef struct {
+	long index_start, index_end;
+	long media_end;
+} mp4_stream_layout_t;
+
+// Inspect complete top-level headers in the downloaded prefix or a detached
+// suffix. Offsets in the returned layout are relative to the original file.
+mp4_stream_layout_t mp4_stream_layout(int fd, long base, long available, long total);
+// The first packet is needed to configure AAC. The resume window starts before
+// the seek point for decoder preroll and ends with a few seconds buffered.
+bool mp4_resume_window(int fd, long base, const mp4_stream_layout_t *layout, long total, double position,
+					   long *first_end, long *start, long *end);
+mp4_file_t *mp4_open_growing(const char *path, growfile_t **source);
 mp4_file_t *mp4_open(const char *path);
 void mp4_close(mp4_file_t *m);
 
@@ -89,6 +104,7 @@ uint32_t mp4_max_frame_size(const mp4_file_t *m);
 
 double mp4_frame_time(const mp4_file_t *m, uint32_t index);	  // when frame N starts
 uint32_t mp4_frame_at_time(const mp4_file_t *m, double secs); // which frame covers it
+bool mp4_audio_frames_available(mp4_file_t *m, uint32_t from, uint32_t to);
 
 // Chapters, from either of the two ways an audiobook carries them: the Nero
 // `chpl` list, or the QuickTime text track the audio track points at. Sorted,

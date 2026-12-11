@@ -42,6 +42,7 @@
 #include "src/system/streaming/podcaststate.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/library/library.h"
 #include "src/system/core/logging.h"
 #include "src/system/library/playlists.h"
@@ -471,6 +472,11 @@ static const char *pick_sd_device(const storage_config_t *storage_cfg) {
 // otherwise the first name that exists, otherwise the configured one (created
 // if need be).
 static const char *pick_sd_root(const storage_config_t *storage_cfg) {
+#ifdef HOST_BUILD
+	if (storage_cfg->mount_point) {
+		return storage_cfg->mount_point;
+	}
+#endif
 	size_t count = sizeof(SD_ROOT_CANDIDATES) / sizeof(SD_ROOT_CANDIDATES[0]);
 
 	if (storage_cfg->mount_point && is_mounted(storage_cfg->mount_point)) {
@@ -864,6 +870,7 @@ static void card_databases_attach(const char *root) {
 	mseb_presets_set_dir(root);
 	qobuzcache_set_root(root);
 	tidalcache_set_root(root);
+	subsonic_play_card_ready(root);
 	podcastcache_set_root(root);
 	podcastsubs_set_root(root);
 	podcaststate_set_root(root);

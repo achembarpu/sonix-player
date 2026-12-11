@@ -45,6 +45,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/remote/dlna.h"
@@ -380,7 +381,7 @@ static void refresh_now_playing_card(void) {
 		}
 	}
 	if (np_star_btn) {
-		if (book) {
+		if (book || (!state.live && subsonic_play_owns(state.current_file))) {
 			lv_obj_set_hidden(np_star_btn, true);
 		} else {
 			lv_obj_set_hidden(np_star_btn, false);
@@ -917,7 +918,7 @@ static void star_cb(lv_event_t *e) {
 
 	device_state_t state;
 	device_state_get(&state);
-	if (!state.current_file[0]) {
+	if (!state.current_file[0] || subsonic_play_owns(state.current_file)) {
 		return;
 	}
 

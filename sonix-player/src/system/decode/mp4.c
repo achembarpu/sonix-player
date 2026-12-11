@@ -1,5 +1,7 @@
 #include "mp4.h"
 
+#include "growfile.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -84,6 +86,9 @@ typedef struct {
 
 struct mp4_file {
 	int fd;
+	int footer;
+	uint64_t file_base, footer_start;
+	growfile_t *source;
 	uint64_t file_size;
 
 	track_t tracks[MAX_TRACKS];
@@ -145,9 +150,21 @@ struct mp4_file {
 // ---------------------------------------------------------------------------
 
 static bool read_at(const mp4_file_t *m, uint64_t off, void *buf, size_t len) {
+	if (off < m->file_base || off > m->file_size || len > m->file_size - off) {
+		return false;
+	}
+	int fd = m->fd;
+	uint64_t base = m->file_base;
+	if (m->source) {
+		if (m->footer < 0 || off < m->footer_start) {
+			return growfile_read_at(m->source, buf, len, (long)off);
+		}
+		fd = m->footer;
+		base = m->footer_start;
+	}
 	size_t done = 0;
 	while (done < len) {
-		ssize_t n = pread(m->fd, (char *)buf + done, len - done, (off_t)(off + done));
+		ssize_t n = pread(fd, (char *)buf + done, len - done, (off_t)(off - base + done));
 		if (n <= 0) {
 			return false;
 		}
@@ -195,7 +212,7 @@ static bool read_box(const mp4_file_t *m, uint64_t off, uint64_t limit, box_t *o
 		size = limit - off; // "to the end of the enclosing box"
 	}
 
-	if (size < content - off || off + size > limit) {
+	if (size < content - off || size > limit - off) {
 		return false;
 	}
 
@@ -203,6 +220,28 @@ static bool read_box(const mp4_file_t *m, uint64_t off, uint64_t limit, box_t *o
 	out->body_size = size - (content - off);
 	out->next = off + size;
 	return true;
+}
+
+mp4_stream_layout_t mp4_stream_layout(int fd, long base, long available, long total) {
+	mp4_stream_layout_t layout = {0};
+	mp4_file_t reader = {.fd = fd, .file_base = (uint64_t)base, .file_size = (uint64_t)available};
+	uint64_t offset = (uint64_t)base;
+	box_t box;
+	while (read_box(&reader, offset, (uint64_t)total, &box)) {
+		if (box.type == FOURCC('m', 'o', 'o', 'v')) {
+			if (box.next <= (uint64_t)available) {
+				layout.index_start = (long)offset;
+				layout.index_end = (long)box.next;
+			}
+			break;
+		}
+		if (box.type == FOURCC('m', 'd', 'a', 't')) {
+			layout.media_end = (long)box.next;
+			break;
+		}
+		offset = box.next;
+	}
+	return layout;
 }
 
 // Loads a whole box body. Only ever called for the small ones.
@@ -1296,7 +1335,56 @@ bool mp4_probe(const char *path) {
 	return ok;
 }
 
-mp4_file_t *mp4_open(const char *path) {
+static bool select_audio(mp4_file_t *m) {
+	for (int i = 0; i < m->track_count; i++) {
+		const track_t *t = &m->tracks[i];
+		if (t->handler == FOURCC('s', 'o', 'u', 'n') && t->codec != MP4_CODEC_NONE && t->asc_len > 0 &&
+			t->sample_count > 0) {
+			m->audio = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool mp4_resume_window(int fd, long base, const mp4_stream_layout_t *layout, long total, double position,
+					   long *first_end, long *start, long *end) {
+	mp4_file_t *m = calloc(1, sizeof(*m));
+	if (!m) {
+		return false;
+	}
+	m->audio = -1;
+	m->cache_track = -1;
+	m->fd = fd;
+	m->footer = -1;
+	m->file_base = (uint64_t)base;
+	m->file_size = (uint64_t)layout->index_end;
+	parse_boxes(m, (uint64_t)layout->index_start, m->file_size, NULL, 0);
+
+	uint64_t first = 0, from = 0, last = 0;
+	uint32_t first_size = 0, from_size = 0, last_size = 0;
+	bool found = select_audio(m) && position < mp4_duration_seconds(m);
+	if (found) {
+		uint32_t before = mp4_frame_at_time(m, position - 0.1);
+		uint32_t after = mp4_frame_at_time(m, position + 3.0);
+		found = frame_location(m, m->audio, 0, &first, &first_size) &&
+				frame_location(m, m->audio, before > 2 ? before - 2 : 0, &from, &from_size) &&
+				frame_location(m, m->audio, after, &last, &last_size) &&
+				first_size && from_size && last_size && first <= from && from <= last &&
+				last < (uint64_t)total && last_size <= (uint64_t)total - last &&
+				first_size <= (uint64_t)total - first;
+	}
+	m->fd = -1;
+	mp4_close(m);
+	if (found) {
+		*first_end = (long)(first + first_size);
+		*start = (long)from;
+		*end = (long)(last + last_size);
+	}
+	return found;
+}
+
+static mp4_file_t *open_mp4(const char *path, growfile_t **source) {
 	mp4_file_t *m = calloc(1, sizeof(*m));
 	if (!m) {
 		return NULL;
@@ -1304,30 +1392,29 @@ mp4_file_t *mp4_open(const char *path) {
 	m->audio = -1;
 	m->cache_track = -1;
 
-	m->fd = open(path, O_RDONLY);
-	if (m->fd < 0) {
-		free(m);
-		return NULL;
-	}
-	off_t end = lseek(m->fd, 0, SEEK_END);
-	if (end <= 0) {
-		close(m->fd);
-		free(m);
-		return NULL;
-	}
-	m->file_size = (uint64_t)end;
+	m->fd = -1;
+	m->footer = -1;
 
-	parse_boxes(m, 0, m->file_size, NULL, 0);
-
-	for (int i = 0; i < m->track_count; i++) {
-		track_t *t = &m->tracks[i];
-		if (t->handler == FOURCC('s', 'o', 'u', 'n') && t->codec != MP4_CODEC_NONE && t->asc_len > 0 &&
-			t->sample_count > 0) {
-			m->audio = i;
-			break;
+	long total, index_start, index_end, footer_start;
+	growfile_t *growing = source && growfile_is_growing(path) ? growfile_open(path) : NULL;
+	if (growfile_mp4_layout(growing, &total, &index_start, &index_end, &m->footer, &footer_start)) {
+		m->source = growing;
+		m->file_size = (uint64_t)total;
+		m->footer_start = (uint64_t)footer_start;
+		parse_boxes(m, (uint64_t)index_start, (uint64_t)index_end, NULL, 0);
+	} else {
+		growfile_close(growing);
+		m->fd = open(path, O_RDONLY);
+		off_t end = m->fd < 0 ? -1 : lseek(m->fd, 0, SEEK_END);
+		if (end <= 0) {
+			mp4_close(m);
+			return NULL;
 		}
+		m->file_size = (uint64_t)end;
+		parse_boxes(m, 0, m->file_size, NULL, 0);
 	}
-	if (m->audio < 0) {
+
+	if (!select_audio(m)) {
 		mp4_close(m);
 		return NULL;
 	}
@@ -1335,7 +1422,7 @@ mp4_file_t *mp4_open(const char *path) {
 	// Chapters: the audio track's own text track if it names one, otherwise
 	// whatever `chpl` already put in the list.
 	uint32_t chap = m->tracks[m->audio].chap_id;
-	if (chap && m->chapter_count == 0) {
+	if (!m->source && chap && m->chapter_count == 0) {
 		for (int i = 0; i < m->track_count; i++) {
 			if (m->tracks[i].id == chap && m->tracks[i].sample_count > 0) {
 				parse_chapter_track(m, &m->tracks[i]);
@@ -1360,8 +1447,15 @@ mp4_file_t *mp4_open(const char *path) {
 		m->chapter_count = 0;
 	}
 
+	if (source) {
+		*source = m->source;
+	}
 	return m;
 }
+
+mp4_file_t *mp4_open(const char *path) { return open_mp4(path, NULL); }
+
+mp4_file_t *mp4_open_growing(const char *path, growfile_t **source) { return open_mp4(path, source); }
 
 void mp4_close(mp4_file_t *m) {
 	if (!m) {
@@ -1378,6 +1472,10 @@ void mp4_close(mp4_file_t *m) {
 	if (m->fd >= 0) {
 		close(m->fd);
 	}
+	if (m->footer >= 0) {
+		close(m->footer);
+	}
+	growfile_close(m->source);
 	free(m);
 }
 
@@ -1571,6 +1669,18 @@ uint32_t mp4_frame_at_time(const mp4_file_t *m, double secs) {
 		seen += count;
 	}
 	return t->sample_count ? t->sample_count - 1 : 0;
+}
+
+bool mp4_audio_frames_available(mp4_file_t *m, uint32_t from, uint32_t to) {
+	for (uint32_t i = from; i <= to; i++) {
+		uint64_t start;
+		uint32_t size;
+		if (!frame_location(m, m->audio, i, &start, &size) || start >= m->file_size ||
+			size > m->file_size - start || !growfile_mp4_available(m->source, (long)start, (long)(start + size))) {
+			return false;
+		}
+	}
+	return true;
 }
 
 int mp4_chapter_count(const mp4_file_t *m) { return m ? m->chapter_count : 0; }

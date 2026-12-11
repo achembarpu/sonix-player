@@ -3,6 +3,7 @@
 #include "src/system/bluetooth/bluetooth.h"
 #include "src/system/decode/decode.h"
 #include "src/system/decode/growfile.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/decode/sndfile.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
@@ -516,6 +517,7 @@ static bool stop_thread = false;
 
 static double seek_target_secs = -1.0;
 static bool seek_request = false;
+static unsigned seek_serial;
 
 // Set true by the playback thread when a track plays through to its end (as
 // opposed to being stopped/replaced by the user). Consumed via
@@ -2660,9 +2662,9 @@ static void play_wav_file(const char *filepath) {
 	}
 	if (parsed != WAV_OK) {
 		fprintf(stderr, "Audio: Failed to parse WAV metadata: %s\n", filepath);
+		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
-		audio_command = AUDIO_CMD_STOP;
-		playback_status = AUDIO_STATUS_STOPPED;
+		mark_stopped_unless_replaced();
 		pthread_mutex_unlock(&audio_mutex);
 		return;
 	}
@@ -3204,9 +3206,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 	if (!dec) {
 		fprintf(stderr, "Audio: Failed to open decoder for: %s\n", filepath);
+		subsonic_play_decode_failed(filepath);
 		pthread_mutex_lock(&audio_mutex);
-		audio_command = AUDIO_CMD_STOP;
-		playback_status = AUDIO_STATUS_STOPPED;
+		mark_stopped_unless_replaced();
 		pthread_mutex_unlock(&audio_mutex);
 		return;
 	}
@@ -3405,7 +3407,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// seek: the last touch always wins).
 			uint64_t reachable = decoder_seekable_limit(dec);
 			bool dropped_while_waiting = false;
-			if (reachable > 0 && target_frame > reachable && decoder_is_growing(dec)) {
+			if (decoder_seek_needs_data(dec, target_frame, reachable)) {
 				fprintf(stderr, "audio[%ld]: the requested point has not downloaded yet: waiting for it\n", log_ms());
 				// Silence while waiting, when there is a stream to silence: a
 				// seek can arrive with the device handed back.
@@ -3430,7 +3432,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						break; // finished (or died): go as far as possible
 					}
 					reachable = decoder_seekable_limit(dec);
-					if (reachable >= target_frame) {
+					if (!decoder_seek_needs_data(dec, target_frame, reachable)) {
 						fprintf(stderr, "audio[%ld]: the requested point has downloaded, resuming from there\n", log_ms());
 						break;
 					}
@@ -3441,7 +3443,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// As far as is reachable now: if the wait was interrupted (or the
 			// download died) this is still the closest point to the requested
 			// one that actually exists.
-			if (reachable > 0 && target_frame > reachable) {
+			if (decoder_seek_needs_data(dec, target_frame, reachable) && reachable > 0 && target_frame > reachable) {
 				target_frame = reachable;
 			}
 
@@ -3785,7 +3787,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// not downloaded yet -- is truncated in turn.
 			uint64_t declared = decoder_total_pcm_frames(dec);
 			uint64_t reached = (uint64_t)(bytes_played / frame_bytes);
-			bool cut_short = declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared;
+			bool cut_short = subsonic_play_failed(filepath) ||
+							 (declared > 0 && sample_rate > 0 && reached + (uint64_t)sample_rate < declared);
 
 			pthread_mutex_lock(&audio_mutex);
 			bool natural_end = audio_command != AUDIO_CMD_STOP && !play_request && !cut_short;
@@ -4116,6 +4119,7 @@ int audio_init(void) {
 }
 
 int audio_play(const char *filepath) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: play requested '%s'\n", log_ms(), filepath);
 
 	// NO route write here: this runs on the UI thread while the previous
@@ -4162,6 +4166,7 @@ int audio_play(const char *filepath) {
 // mutex: otherwise the playback thread could open the file and push its first
 // second out of the speakers before the seek reached it.
 int audio_play_at(const char *filepath, double start_secs) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: play requested '%s' from %.1f s\n", log_ms(), filepath, start_secs);
 
 	pthread_mutex_lock(&audio_mutex);
@@ -4187,6 +4192,7 @@ int audio_play_at(const char *filepath, double start_secs) {
 }
 
 int audio_play_paused(const char *filepath, double start_secs) {
+	subsonic_play_cancel_except(filepath);
 	fprintf(stderr, "audio[%ld]: restore requested '%s' at %.1f s (paused)\n", log_ms(), filepath, start_secs);
 
 	pthread_mutex_lock(&audio_mutex);
@@ -4384,8 +4390,12 @@ void audio_resume(void) {
 }
 
 void audio_stop(void) {
+	subsonic_play_cancel_except(NULL);
 	printf("stopping\n");
 	pthread_mutex_lock(&audio_mutex);
+	play_request = false;
+	play_request_ms = 0;
+	restart_fresh_pending = false;
 	audio_command = AUDIO_CMD_STOP;
 	playback_status = AUDIO_STATUS_STOPPED;
 	seek_request = false;
@@ -4419,7 +4429,7 @@ void audio_get_current_file(char *out, size_t out_size) {
 	pthread_mutex_unlock(&audio_mutex);
 }
 
-void audio_get_progress(double *current_secs, double *total_secs) {
+void audio_get_listening_progress(double *current_secs, double *total_secs, unsigned *seek) {
 	pthread_mutex_lock(&audio_mutex);
 	double current = progress_current_secs;
 	if (progress_floor_secs >= 0.0) {
@@ -4433,7 +4443,13 @@ void audio_get_progress(double *current_secs, double *total_secs) {
 		*current_secs = current;
 	if (total_secs)
 		*total_secs = progress_total_secs;
+	if (seek)
+		*seek = seek_serial;
 	pthread_mutex_unlock(&audio_mutex);
+}
+
+void audio_get_progress(double *current_secs, double *total_secs) {
+	audio_get_listening_progress(current_secs, total_secs, NULL);
 }
 
 void audio_get_stream_info(int *sample_rate, int *channels) {
@@ -4501,6 +4517,7 @@ void audio_seek(double seconds) {
 	printf("seeking to %.2f seconds\n", seconds);
 
 	pthread_mutex_lock(&audio_mutex);
+	seek_serial++;
 	progress_current_secs = seconds; // the bar follows the finger, not the decoder
 	progress_floor_secs = -1.0;		// and a deliberate jump outranks the pause floor
 	if (restart_fresh_pending) {

@@ -32,6 +32,7 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/subsonicplay.h"
 #include "src/system/library/library.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/core/utils.h"
@@ -1537,7 +1538,7 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// which may still be downloading -- a number that grows on screen by itself
 	// and describes the download, not the track.
 	struct stat st;
-	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && stat(file, &st) == 0) {
+	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && !subsonic_play_owns(file) && stat(file, &st) == 0) {
 		snprintf(buffer, sizeof(buffer), "%.1f MB", st.st_size / (1024.0 * 1024.0));
 		details_add_row("trackmenu_size", buffer);
 	}
@@ -1545,7 +1546,9 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// The path, except for a streamed track: that lives in a cache directory
 	// nobody chose, under a numeric name, and showing it implies a file of the
 	// user's own that does not exist. The source service is shown instead.
-	if (qobuzcache_owns(file)) {
+	if (subsonic_play_owns(file)) {
+		details_add_row("trackmenu_source", "Subsonic");
+	} else if (qobuzcache_owns(file)) {
 		details_add_row("trackmenu_source", "qobuz");
 	} else if (tidalcache_owns(file)) {
 		details_add_row("trackmenu_source", "tidal");
@@ -1842,6 +1845,11 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
 	};
+	static const popover_item_t ITEMS_SUBSONIC[] = {
+		{"trackmenu_queue", open_queue_cb, NULL},
+		{"details", open_details_cb, NULL},
+		{"settings", open_settings_cb, NULL},
+	};
 	static const popover_item_t ITEMS_PODCAST[] = {
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"add_to_playlist", add_to_playlist_cb, NULL},
@@ -1854,7 +1862,11 @@ void trackmenu_open(lv_obj_t *anchor) {
 	device_state_get(&state);
 	bool podcast = state.current_file[0] && podcastcache_is_episode(state.current_file);
 
-	popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 5);
+	if (!state.live && subsonic_play_owns(state.current_file)) {
+		popover_show(anchor, ITEMS_SUBSONIC, sizeof(ITEMS_SUBSONIC) / sizeof(*ITEMS_SUBSONIC));
+	} else {
+		popover_show(anchor, podcast ? ITEMS_PODCAST : ITEMS, 5);
+	}
 }
 
 void trackmenu_init(gui_config_t *cfg) {

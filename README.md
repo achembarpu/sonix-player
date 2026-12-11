@@ -185,6 +185,49 @@ The device's buttons are on the keyboard:
 | `SONIX_AIRPODS_FAKE` | a pair of AirPods to show without any Bluetooth: model, three battery levels and the noise mode |
 
 
+## Subsonic
+
+In **Streaming → Subsonic → Sign in**, enter the server hostname
+or HTTPS base URL, username, and password. Use the certificate's DNS name.
+Sonix remembers the URL and username. **Remember sign-in** is on by default
+and saves the password after a successful connection in a root-only file in
+internal storage. Turn it off when connecting to keep the password only for
+the current session. Sonix remembers that choice. Signing out or resetting
+the player clears the saved sign-in. Use **Edit connection** to change the
+account or disconnect.
+
+If Aurral rejects a local account's token, sign in to Aurral once using the
+local password, then try again on Sonix. An account created through another
+sign-in provider needs a local password for Subsonic.
+
+The player's Wi-Fi must resolve the name to a reachable IPv4 address and reach
+the HTTPS port. The device clock must be correct, and the server's certificate
+chain and name must verify. Sonix uses its existing trust bundle. If needed, put
+a suitable CA bundle at `<card>/.local/cacert.pem` or set the absolute
+`[network] ca_bundle` path in `device_config.ini`, then restart the player.
+The connection test uses the same TLS checks as playback and does not follow
+redirects.
+
+Choose an album or playlist and tap a track to start the queue at that track.
+Playback needs a writable microSD card for the current track's temporary audio.
+FLAC and MP3 can start while buffering. Other supported formats open once the
+file is in hand. A track interrupted by a Wi-Fi drop can be restarted with
+Play. Resuming at a saved position after a card interruption waits until the
+whole track is buffered so the decoder can seek there. Sonix browses albums
+in pages and shows up to 512 items per playlist or album. The server must support form POST and original audio with a content
+length. This version was checked against Aurral v3.1.0.
+
+A track at least 30 seconds long qualifies for Aurral history after half its
+duration or four minutes of playback, whichever comes first. Sonix keeps
+pending listens on device storage and retries after reconnecting to the same
+server and account. A permission error for one listen delays that listen while
+other listens can still be submitted. Aurral v3.1.0 has no idempotent scrobble
+operation. If the response was lost after the server may have received a
+submission, Sonix shows the listen as unconfirmed and does not resend it.
+Subsonic listens go through Aurral for ListenBrainz if configured. Sonix's own
+ListenBrainz sign-in continues to handle other playback. Factory reset clears
+the Subsonic history queue from the player.
+
 ## Building for the device
 
 ### What you need

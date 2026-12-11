@@ -1115,7 +1115,7 @@ static void kb_preview_cb(lv_event_t *e) {
 	}
 	keyboard_t *kb = ref->kb;
 
-	if (lv_event_get_code(e) != LV_EVENT_PRESSED) {
+	if (lv_event_get_code(e) != LV_EVENT_PRESSED || kb_is_password(kb)) {
 		kb_preview_hide(kb);
 		return;
 	}
@@ -1882,6 +1882,13 @@ void keyboard_set_visible(keyboard_t *kb, bool visible) {
 }
 
 bool keyboard_is_visible(keyboard_t *kb) { return kb && kb->tray && !lv_obj_is_hidden(kb->tray); }
+
+void keyboard_commit(keyboard_t *kb) {
+	if (kb && kb->field) {
+		kb_kana_flush(kb);
+		kb_t9_commit(kb);
+	}
+}
 
 void keyboard_set_field(keyboard_t *kb, lv_obj_t *field) {
 	if (kb) {

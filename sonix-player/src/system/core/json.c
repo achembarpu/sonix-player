@@ -273,18 +273,19 @@ static bool key_equals(const json_doc_t *doc, int tok, const char *key) {
 		return (int)strlen(key) == len && memcmp(doc->text + t->start, key, (size_t)len) == 0;
 	}
 	char buf[256];
-	if (!json_str(doc, tok, buf, sizeof(buf))) {
+	if (!json_str_exact(doc, tok, buf, sizeof(buf))) {
 		return false;
 	}
 	return strcmp(buf, key) == 0;
 }
 
-int json_get(const json_doc_t *doc, int obj, const char *key) {
+static int get_key(const json_doc_t *doc, int obj, const char *key, bool unique) {
 	if (!valid(doc, obj) || !key || doc->toks[obj].type != JSON_OBJECT) {
 		return -1;
 	}
 
 	int obj_end = doc->toks[obj].end;
+	int value = -1;
 	for (int i = obj + 1; i < doc->count && doc->toks[i].start < obj_end; i++) {
 		// The object's direct children are its keys; a key's value has the key
 		// as its parent.
@@ -292,16 +293,21 @@ int json_get(const json_doc_t *doc, int obj, const char *key) {
 			continue;
 		}
 		if (doc->toks[i].type == JSON_STRING && key_equals(doc, i, key)) {
-			for (int v = i + 1; v < doc->count; v++) {
-				if (doc->toks[v].parent == i) {
-					return v;
-				}
+			if (value >= 0 || i + 1 >= doc->count || doc->toks[i + 1].parent != i) {
+				return -1;
 			}
-			return -1;
+			value = i + 1;
+			if (!unique) {
+				break;
+			}
 		}
 	}
-	return -1;
+	return value;
 }
+
+int json_get(const json_doc_t *doc, int obj, const char *key) { return get_key(doc, obj, key, false); }
+
+int json_get_unique(const json_doc_t *doc, int obj, const char *key) { return get_key(doc, obj, key, true); }
 
 int json_at(const json_doc_t *doc, int arr, int index) {
 	if (!valid(doc, arr) || index < 0 || doc->toks[arr].type != JSON_ARRAY) {
@@ -430,7 +436,7 @@ static int hex4(const char *s) {
 	return value;
 }
 
-bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
+static bool copy_string(const json_doc_t *doc, int tok, char *out, size_t size, bool exact) {
 	if (!out || size == 0) {
 		return false;
 	}
@@ -443,12 +449,19 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 	int len = doc->toks[tok].end - doc->toks[tok].start;
 	size_t w = 0;
 
-	for (int i = 0; i < len && w + 1 < size; i++) {
+	int i = 0;
+	for (; i < len && w + 1 < size; i++) {
 		if (src[i] != '\\') {
+			if (exact && (unsigned char)src[i] < 0x20) {
+				goto invalid;
+			}
 			out[w++] = src[i];
 			continue;
 		}
 		if (i + 1 >= len) {
+			if (exact) {
+				goto invalid;
+			}
 			break;
 		}
 		char esc = src[++i];
@@ -479,11 +492,17 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 			break;
 		case 'u': {
 			if (i + 4 >= len) {
+				if (exact) {
+					goto invalid;
+				}
 				i = len;
 				break;
 			}
 			int cp = hex4(src + i + 1);
 			if (cp < 0) {
+				if (exact) {
+					goto invalid;
+				}
 				i = len;
 				break;
 			}
@@ -498,17 +517,39 @@ bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
 					i += 6;
 				}
 			}
-			w += utf8_put(out + w, size - 1 - w, (unsigned int)cp);
+			size_t written = utf8_put(out + w, size - 1 - w, (unsigned int)cp);
+			if (exact && (!cp || !written || (cp >= 0xD800 && cp <= 0xDFFF))) {
+				goto invalid;
+			}
+			w += written;
 			break;
 		}
 		default:
+			if (exact) {
+				goto invalid;
+			}
 			out[w++] = esc; // unknown escape: keep the character as it is
 			break;
 		}
 	}
 
+	if (exact && i < len) {
+		goto invalid;
+	}
 	out[w] = '\0';
 	return true;
+
+invalid:
+	out[0] = '\0';
+	return false;
+}
+
+bool json_str(const json_doc_t *doc, int tok, char *out, size_t size) {
+	return copy_string(doc, tok, out, size, false);
+}
+
+bool json_str_exact(const json_doc_t *doc, int tok, char *out, size_t size) {
+	return copy_string(doc, tok, out, size, true);
 }
 
 long json_long(const json_doc_t *doc, int tok, long fallback) {

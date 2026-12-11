@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 // Longest wait for a chunk that never arrives. Past this the download is
 // treated as dead: a track that ends early beats an audio thread blocked
@@ -16,7 +17,11 @@ typedef struct {
 	long done;	// bytes written so far
 	long total; // final size, 0 when the server did not say
 	bool active;
-	bool failed;
+	long index_start, index_end, footer_start;
+	int footer;
+	int range_fd;
+	long range_start, range_end;
+	bool range_finished;
 } slot_t;
 
 static slot_t slots[GROWFILE_MAX];
@@ -68,7 +73,11 @@ void growfile_announce(const char *path, long total) {
 		slot->done = 0;
 		slot->total = total;
 		slot->active = true;
-		slot->failed = false;
+		slot->index_end = 0;
+		slot->footer = -1;
+		slot->range_fd = -1;
+		slot->range_end = 0;
+		slot->range_finished = false;
 		// Log the exact path being tracked: it is the reference when a caller
 		// asks whether a file is growing and gets told no for a file that is
 		// very much downloading.
@@ -96,11 +105,11 @@ void growfile_progress(const char *path, long done) {
 }
 
 void growfile_finish(const char *path, bool ok) {
+	(void)ok;
 	pthread_mutex_lock(&lock);
 	slot_t *slot = find_locked(path);
 	if (slot) {
 		slot->active = false;
-		slot->failed = !ok;
 	}
 	pthread_cond_broadcast(&grew);
 	pthread_mutex_unlock(&lock);
@@ -136,6 +145,8 @@ struct growfile {
 	FILE *f;
 	char path[512];
 	long pos;
+	int range_fd;
+	long range_start;
 
 	// Set whenever a read had to wait for data that had not been downloaded
 	// yet: the signal that the reader has caught up with the download edge.
@@ -160,6 +171,7 @@ growfile_t *growfile_open(const char *path) {
 		return NULL;
 	}
 	g->f = f;
+	g->range_fd = -1;
 	snprintf(g->path, sizeof(g->path), "%s", path);
 	return g;
 }
@@ -169,13 +181,16 @@ void growfile_close(growfile_t *g) {
 		return;
 	}
 	fclose(g->f);
+	if (g->range_fd >= 0) {
+		close(g->range_fd);
+	}
 	free(g);
 }
 
 // Waits until at least `need` bytes are on disk. Returns how many there really
 // are when it stops waiting, which can be fewer than `need` if the download
 // ended -- successfully or not -- before getting there.
-static long wait_for_bytes_timeout(growfile_t *g, long need, int timeout_ms) {
+static long wait_for_bytes_timeout(growfile_t *g, long need, int timeout_ms, bool range) {
 	pthread_mutex_lock(&lock);
 
 	slot_t *slot = find_locked(g->path);
@@ -186,7 +201,10 @@ static long wait_for_bytes_timeout(growfile_t *g, long need, int timeout_ms) {
 	}
 
 	int waited_ms = 0;
-	while (slot->active && slot->done < need) {
+	while ((range ? slot->range_end : slot->done) < need) {
+		if (range && slot->range_finished) {
+			break;
+		}
 		// A pending command -- stop, pause, another track -- outranks any
 		// missing chunk: give up immediately and let playback handle it.
 		if (reader_abort_cb && reader_abort_cb()) {
@@ -206,7 +224,7 @@ static long wait_for_bytes_timeout(growfile_t *g, long need, int timeout_ms) {
 		if (waited_ms >= timeout_ms) {
 			if (timeout_ms >= 1000) {
 				fprintf(stderr, "growfile: %s stalled for %d s at %ld bytes; giving up waiting\n", g->path,
-						waited_ms / 1000, slot->done);
+						waited_ms / 1000, range ? slot->range_end : slot->done);
 			}
 			break;
 		}
@@ -219,13 +237,13 @@ static long wait_for_bytes_timeout(growfile_t *g, long need, int timeout_ms) {
 		}
 	}
 
-	long available = slot ? slot->done : -1;
+	long available = slot ? (range ? slot->range_end : slot->done) : -1;
 	pthread_mutex_unlock(&lock);
 	return available;
 }
 
 static long wait_for_bytes(growfile_t *g, long need) {
-	return wait_for_bytes_timeout(g, need, GROWFILE_WAIT_TIMEOUT_MS);
+	return wait_for_bytes_timeout(g, need, GROWFILE_WAIT_TIMEOUT_MS, false);
 }
 
 size_t growfile_read(growfile_t *g, void *out, size_t bytes) {
@@ -304,7 +322,7 @@ bool growfile_seek(growfile_t *g, long offset, int origin) {
 	// search asks for positions scattered across the whole file. Hence the
 	// shorter seek timeout.
 	if (growfile_is_growing(g->path)) {
-		long available = wait_for_bytes_timeout(g, target, GROWFILE_SEEK_WAIT_MS);
+		long available = wait_for_bytes_timeout(g, target, GROWFILE_SEEK_WAIT_MS, false);
 		if (available >= 0 && available < target) {
 			return false;
 		}
@@ -337,7 +355,7 @@ bool growfile_span(growfile_t *g, long *done, long *total) {
 	bool growing = slot != NULL && slot->total > 0;
 	if (growing) {
 		if (done) {
-			*done = slot->done;
+			*done = slot->done > slot->range_end ? slot->done : slot->range_end;
 		}
 		if (total) {
 			*total = slot->total;
@@ -345,4 +363,105 @@ bool growfile_span(growfile_t *g, long *done, long *total) {
 	}
 	pthread_mutex_unlock(&lock);
 	return growing;
+}
+
+
+void growfile_mp4_index(const char *path, long start, long end, int footer, long footer_start) {
+	pthread_mutex_lock(&lock);
+	slot_t *slot = find_locked(path);
+	if (slot) {
+		slot->index_start = start;
+		slot->index_end = end;
+		slot->footer = footer;
+		slot->footer_start = footer_start;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+bool growfile_mp4_layout(growfile_t *g, long *total, long *start, long *end, int *footer, long *footer_start) {
+	if (!g) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	slot_t *slot = find_locked(g->path);
+	bool found = slot && slot->index_end > 0;
+	if (found) {
+		*total = slot->total;
+		*start = slot->index_start;
+		*end = slot->index_end;
+		*footer = slot->footer >= 0 ? dup(slot->footer) : -1;
+		*footer_start = slot->footer_start;
+		if (slot->range_fd >= 0 && g->range_fd < 0) {
+			g->range_fd = dup(slot->range_fd);
+			g->range_start = slot->range_start;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return found;
+}
+
+void growfile_mp4_range(const char *path, int fd, long start, long end) {
+	pthread_mutex_lock(&lock);
+	slot_t *slot = find_locked(path);
+	if (slot) {
+		slot->range_fd = fd;
+		slot->range_start = start;
+		slot->range_end = end;
+		pthread_cond_broadcast(&grew);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+void growfile_mp4_range_finished(const char *path) {
+	pthread_mutex_lock(&lock);
+	slot_t *slot = find_locked(path);
+	if (slot) {
+		slot->range_finished = true;
+		pthread_cond_broadcast(&grew);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+bool growfile_mp4_ranged(growfile_t *g) { return g && g->range_fd >= 0; }
+
+bool growfile_mp4_available(growfile_t *g, long start, long end) {
+	pthread_mutex_lock(&lock);
+	slot_t *slot = find_locked(g->path);
+	bool available = !slot || end <= slot->done ||
+					 (start >= g->range_start && end <= slot->range_end);
+	pthread_mutex_unlock(&lock);
+	return available;
+}
+
+static bool read_at(growfile_t *g, void *out, size_t bytes, long offset, bool range) {
+	int fd = range ? g->range_fd : fileno(g->f);
+	long base = range ? g->range_start : 0;
+	size_t done = 0;
+	while (done < bytes) {
+		ssize_t n = pread(fd, (char *)out + done, bytes - done, offset - base + (long)done);
+		if (n < 0) {
+			return false;
+		}
+		if (n == 0) {
+			if (!growfile_is_growing(g->path)) {
+				// The writer might have finished after the short read.
+				return pread(fileno(g->f), out, bytes, offset) == (ssize_t)bytes;
+			}
+			g->starved = true;
+			long available = wait_for_bytes_timeout(g, offset + (long)bytes, GROWFILE_WAIT_TIMEOUT_MS, range);
+			if (range && available < offset + (long)bytes && !(reader_abort_cb && reader_abort_cb())) {
+				return read_at(g, out, bytes, offset, false);
+			}
+			if (available >= 0 && available < offset + (long)bytes) {
+				return false;
+			}
+			return pread(fd, (char *)out + done, bytes - done, offset - base + (long)done) == (ssize_t)(bytes - done);
+		}
+		done += (size_t)n;
+	}
+	return true;
+}
+
+bool growfile_read_at(growfile_t *g, void *out, size_t bytes, long offset) {
+	return read_at(g, out, bytes, offset, growfile_mp4_ranged(g) && offset >= g->range_start);
 }

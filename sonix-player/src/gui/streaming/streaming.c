@@ -8,9 +8,19 @@
 #include "src/gui/streaming/qobuzpage.h"
 #include "src/gui/streaming/radiopage.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/switcher.h"
 #include "src/gui/streaming/tidalpage.h"
+#include "src/gui/streaming/subsonicpage.h"
 
 lv_obj_t *streaming_screen;
+static gui_config_t *streaming_cfg;
+
+static void open_subsonic(void) {
+	if (!subsonic_screen) {
+		subsonicpage_init(streaming_cfg);
+	}
+	switch_screen(subsonic_screen);
+}
 
 static void build_streaming(lv_event_t *event) {
 	lv_obj_remove_event_cb(streaming_screen, build_streaming);
@@ -20,7 +30,7 @@ static void build_streaming(lv_event_t *event) {
 		{"qobuz", &icon_menu_qobuz, &qobuz_screen, NULL},
 		{"radio", &icon_menu_radio, &radiopage_screen, NULL},
 		{"podcasts", &icon_menu_podcast, &podcast_screen, NULL},
-
+		{"Subsonic", &icon_menu_music, NULL, open_subsonic},
 	};
 
 	// Two columns and three rows of tile, exactly like Music and Wireless, so a
@@ -31,6 +41,7 @@ static void build_streaming(lv_event_t *event) {
 }
 
 void streaming_init(gui_config_t *cfg) {
+	streaming_cfg = cfg;
 	qobuzpage_init(cfg);
 	tidalpage_init(cfg);
 	podcastpage_init(cfg);
