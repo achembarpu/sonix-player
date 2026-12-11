@@ -62,6 +62,10 @@ typedef struct tls_conn tls_conn_t;
 // player. The socket is left alone: the caller still owns and closes it.
 tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size);
 
+// Reports a transport interruption during the handshake. Certificate
+// rejection and protocol errors are never reported as an interruption.
+tls_conn_t *tls_client_ex(int fd, const char *hostname, char *err, size_t err_size, bool *interrupted);
+
 // Same shapes as recv()/send(): >0 bytes moved, 0 for a clean end of stream,
 // -1 on error (a socket timeout included).
 int tls_read(tls_conn_t *c, void *buf, int len);

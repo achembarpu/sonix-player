@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 #include "wifi.h"
 #include "wpa_control.h"
 
@@ -1380,6 +1381,9 @@ static void poll_status(void) {
 	// time.windows.com as soon as wpa_supplicant reports COMPLETED, and it is
 	// the only clock correction the firmware makes anywhere, on a device whose
 	// RTC cannot be trusted.
+	if (now_online != was_online) {
+		tailscale_network_changed();
+	}
 	if (now_online && !was_online) {
 		clock_network_sync();
 	}
@@ -1567,6 +1571,7 @@ static void set_enabled(bool on, bool remember) {
 	}
 	pthread_mutex_unlock(&lock);
 
+	tailscale_network_changed();
 	if (remember) {
 		config_set_int("wireless", "wifi", on ? 1 : 0);
 		config_save();

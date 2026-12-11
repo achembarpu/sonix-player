@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 /*
  * This file is largely LLM-written, be warned
  */
@@ -1015,6 +1016,7 @@ static void rtc_alarm_arm(void) {
 }
 
 void power_shutdown(void) {
+	tailscale_shutdown();
 	// Where the music had got to, before anything else stops. The player's own
 	// poll writes this only every ten seconds while playing and on a change of
 	// state, so without this flush a power-off loses up to ten seconds -- and a
@@ -1600,6 +1602,7 @@ void power_screen_on(void) {
 	// stack take seconds, and they may as well be the seconds the panel spends
 	// waking up.
 	unpark_radios();
+	tailscale_display_woke(NULL);
 
 	// The level the screen comes back at is the one the user chose, however dim.
 	// No too-dim floor is applied here: that guess belongs at init, where the

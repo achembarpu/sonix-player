@@ -74,6 +74,11 @@ const char *http_last_final_url(void);
 // the decoder an empty buffer. But 204 is the right answer to removing a
 // favourite, and the caller must be able to say so without changing behaviour
 // for everyone else.
+// Publishes a borrowed descriptor for shutdown on cancellation. A negative
+// descriptor clears the registration before close. A false result on
+// publication means the caller has already canceled the request.
+typedef bool (*http_watch_fd_fn)(int fd, void *context);
+
 typedef struct {
 	// "GET", "POST", "DELETE". NULL means GET.
 	const char *method;
@@ -109,6 +114,18 @@ typedef struct {
 	// never NULL, so the caller always frees the same way.
 	bool allow_empty_body;
 
+	// Sensitive form requests must use HTTPS and never follow a redirect.
+	bool direct_https;
+	// Keep credentials scoped to the requested endpoint, including loopback.
+	bool no_redirect;
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
+
+	// Optional durable handoff immediately before sending a nonempty body.
+	// Returning false closes the connection without transmitting the body.
+	bool (*before_body)(void *user);
+	void *before_body_user;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.
@@ -122,9 +139,16 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 // the Location past the fourth kilobyte and close to a kilobyte long.
 #define HTTP_HEADER_BUFFER 8192
 
+// Lets a transfer publish a borrowed descriptor for shutdown on cancellation.
+// A negative fd clears the registration before close. A false result on
+// publication means the caller has already canceled the request.
+typedef bool (*http_watch_fd_fn)(int fd, void *context);
+
 // A stream whose body is read a piece at a time.
 typedef struct {
 	int fd;
+	http_watch_fd_fn watch_fd;
+	void *watch_context;
 
 	// The TLS session riding on that fd, or NULL for a plain http:// stream.
 	// Opaque here on purpose: http.h is included in places that have no
@@ -140,6 +164,12 @@ typedef struct {
 	// Content-Length, or 0 when the server does not send it -- always the case
 	// for a radio station, and almost never for a downloaded file.
 	long content_length;
+	bool accepts_ranges;
+	char last_modified[32];
+	char etag[128];
+	// Used by authenticated file downloads through HTTP/1.1 proxies.
+	bool chunked, chunk_done;
+	long chunk_left;
 
 	// Body bytes already read while parsing the headers. The first read has
 	// to hand these back before touching the socket again.
@@ -169,6 +199,16 @@ typedef struct {
 // https://, the host does not resolve, the connection or the TLS handshake
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
+
+typedef struct {
+	long start;
+	const http_stream_t *original;
+} http_file_range_t;
+
+// Authenticated audio over direct HTTPS POST, with no redirects or ICY. An
+// optional suffix range must match the framing and validators of the original.
+bool http_stream_post_file(http_stream_t *st, const char *url, const char *form, int timeout_secs,
+						   int *status_out, http_watch_fd_fn watch, void *context, const http_file_range_t *range);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

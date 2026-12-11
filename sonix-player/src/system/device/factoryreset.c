@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 // nftw
 #define _GNU_SOURCE
 
@@ -146,6 +147,10 @@ bool factoryreset_supported(void) {
 }
 
 void factoryreset_run(void) {
+	if (tailscale_settings_visible() && !tailscale_forget()) {
+		fprintf(stderr, "factoryreset: could not queue Tailscale identity removal\n");
+	}
+	tailscale_shutdown();
 #ifdef HOST_BUILD
 	printf("factoryreset: (build host) would delete %s and %s, write the note and reboot\n", CONFIG_FILE,
 		   EBOOK_CONFIG_FILE);

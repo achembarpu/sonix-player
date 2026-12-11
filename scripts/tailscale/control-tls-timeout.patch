@@ -1,0 +1,7 @@
+--- a/net/dnscache/dnscache.go
++++ b/net/dnscache/dnscache.go
+@@ -729 +729,3 @@
+-		handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 5*time.Second)
++		// Certificate verification on the single-core R1 can exceed five
++		// seconds under load. A shorter parent context still takes precedence.
++		handshakeCtx, handshakeTimeoutCancel := context.WithTimeout(ctx, 15*time.Second)

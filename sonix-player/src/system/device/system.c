@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 #include "system.h"
 
 #include <dirent.h>
@@ -806,6 +807,7 @@ bool storage_sd_ready(void) {
 }
 
 static void card_databases_detach(void) {
+	tailscale_transfer_release_card();
 	if (!card_attached) {
 		return;
 	}

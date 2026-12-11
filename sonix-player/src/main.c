@@ -1,3 +1,4 @@
+#include "src/system/net/tailscale.h"
 #include "lvgl/lvgl.h"
 
 #include <dirent.h>
@@ -2265,6 +2266,7 @@ int main(int argc, char **argv) {
 	// and returns at once; if a switch was on, the bring-up happens on that
 	// worker while the interface carries on drawing.
 	wifi_init();
+	tailscale_init();
 	// Before the radio, so a bring-up that fails is in the Bluetooth log from
 	// its first line.
 	btlog_init();

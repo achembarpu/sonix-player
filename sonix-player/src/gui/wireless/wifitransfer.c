@@ -1,4 +1,5 @@
 #include "wifitransfer.h"
+#include "src/system/net/tailscale.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -141,7 +142,33 @@ static void set_text(lv_obj_t *label, const char *text) {
 
 // Everything below the switch, from the state the page is actually in. Cheap
 // enough to run on every tick: it is four labels and a row.
+static lv_obj_t *tailnet_toggle;
+
+static void refresh_tailnet(void) {
+	if (!tailnet_toggle) {
+		return;
+	}
+	bool preferred = wifitransfer_tailnet_preferred();
+	if (preferred) {
+		lv_obj_add_state(tailnet_toggle, LV_STATE_CHECKED);
+	} else {
+		lv_obj_remove_state(tailnet_toggle, LV_STATE_CHECKED);
+	}
+	lv_obj_set_state(tailnet_toggle, LV_STATE_DISABLED, switch_is_on());
+}
+
+static void refresh(void);
+
+static void tailnet_toggle_cb(lv_event_t *event) {
+	(void)event;
+	if (!wifitransfer_set_tailnet_preferred(lv_obj_has_state(tailnet_toggle, LV_STATE_CHECKED))) {
+		gui_notify_popup("error");
+	}
+	refresh();
+}
+
 static void refresh(void) {
+	refresh_tailnet();
 	if (!wifitransfer_available()) {
 		set_text(status_label, tr("wifitransfer_unavailable"));
 		lv_obj_add_state(toggle, LV_STATE_DISABLED);
@@ -183,7 +210,7 @@ static void refresh(void) {
 	// also copies the web page into the writable partition. Until thttpd is
 	// actually listening there is no point printing an address for it.
 	if (!wifitransfer_running()) {
-		set_text(status_label, tr("turning_on"));
+		set_text(status_label, tr(wifitransfer_tailnet_preferred() ? "wifitransfer_tailnet_pending" : "turning_on"));
 		hide(url_label);
 		hide(addr_label);
 		hide(warn1_label);
@@ -194,7 +221,7 @@ static void refresh(void) {
 	// The name first, the address under it. Both work; the name is the one worth
 	// typing, and the address is the one that works from an Android browser,
 	// which cannot resolve a .local name at all.
-	char name[80];
+	char name[320];
 	char address[80];
 	wifitransfer_url(name, sizeof(name));
 	wifitransfer_address(address, sizeof(address));
@@ -217,7 +244,7 @@ static void refresh(void) {
 	set_text(warn1_label, tr(WT_WARN1));
 	set_text(warn2_label, tr(WT_WARN2));
 	show(url_label);
-	show(warn1_label);
+	lv_obj_set_hidden(warn1_label, wifitransfer_tailnet_preferred());
 	show(warn2_label);
 }
 
@@ -479,6 +506,9 @@ void wifitransfer_page_init(gui_config_t *cfg) {
 	lv_obj_t *container = settingsrow_page(wifitransfer_screen, cfg, "transfer");
 
 	settingsrow_toggle(container, "wifitransfer_title", &toggle, toggle_changed_cb);
+	if (tailscale_settings_visible() || wifitransfer_tailnet_preferred()) {
+		settingsrow_toggle(container, "wifitransfer_tailnet", &tailnet_toggle, tailnet_toggle_cb);
+	}
 
 	status_label = lv_label_create(container);
 	lv_obj_set_width(status_label, lv_pct(100));

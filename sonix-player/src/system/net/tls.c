@@ -309,7 +309,7 @@ void tls_set_card_root(const char *sd_root) {
 // Turns a failed handshake into something a person can act on. The order
 // matters: a verification failure is far more informative than the generic
 // protocol error that accompanies it, so it is asked about first.
-static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
+static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size, bool *interrupted) {
 	long verify = api.SSL_get_verify_result(ssl);
 	int code = api.SSL_get_error(ssl, ret);
 
@@ -347,7 +347,13 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
 		}
 	}
 
-	if (code == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+	bool timeout = (code == SSL_ERROR_SYSCALL || code == SSL_ERROR_WANT_READ || code == SSL_ERROR_WANT_WRITE) &&
+		(errno == EAGAIN || errno == EWOULDBLOCK);
+	if (interrupted) {
+		*interrupted = timeout || code == SSL_ERROR_SYSCALL || code == SSL_ERROR_ZERO_RETURN;
+	}
+
+	if (timeout) {
 		snprintf(err, err_size, "%s", tr("tls_timeout"));
 		return;
 	}
@@ -366,7 +372,10 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
 	}
 }
 
-tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+tls_conn_t *tls_client_ex(int fd, const char *hostname, char *err, size_t err_size, bool *interrupted) {
+	if (interrupted) {
+		*interrupted = false;
+	}
 	if (err && err_size) {
 		err[0] = '\0';
 	}
@@ -413,7 +422,7 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	int ret = api.SSL_connect(ssl);
 	if (ret != 1) {
 		if (err) {
-			explain_failure(ssl, ret, err, err_size);
+			explain_failure(ssl, ret, err, err_size, interrupted);
 		}
 		api.SSL_free(ssl);
 		return NULL;
@@ -426,6 +435,10 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	}
 	c->ssl = ssl;
 	return c;
+}
+
+tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+	return tls_client_ex(fd, hostname, err, err_size, NULL);
 }
 
 int tls_read(tls_conn_t *c, void *buf, int len) {
