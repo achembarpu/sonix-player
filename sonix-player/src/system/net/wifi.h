@@ -142,4 +142,7 @@ wifi_opkind_t wifi_last_op_kind(void);
 // own switch out for the second or two the script takes.
 bool wifi_busy(void);
 
+bool wifi_get_enabled_or_parked(void);
+bool wifi_has_default_route(void);
+
 #endif /* WIFI_H */

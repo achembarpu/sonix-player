@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -130,6 +131,7 @@ static bool worker_running;
 static job_t queue[JOB_QUEUE_LEN];
 static int queue_head, queue_count;
 
+static bool g_parked;
 static bool g_enabled;			 // the switch, as the user left it
 static bool g_power_busy;		 // a power job is in flight
 static bool g_scanning;
@@ -1562,6 +1564,7 @@ static void set_enabled(bool on, bool remember) {
 		return;
 	}
 	g_enabled = on;
+	g_parked = !on && !remember;
 	g_power_busy = true;
 	if (!on) {
 		memset(&g_status, 0, sizeof(g_status));
@@ -1743,4 +1746,32 @@ wifi_opkind_t wifi_last_op_kind(void) {
 	wifi_opkind_t kind = g_opkind;
 	pthread_mutex_unlock(&lock);
 	return kind;
+}
+
+bool wifi_get_enabled_or_parked(void) {
+	pthread_mutex_lock(&lock);
+	bool wanted = g_enabled || g_parked;
+	pthread_mutex_unlock(&lock);
+	return wanted;
+}
+
+bool wifi_has_default_route(void) {
+	FILE *routes = fopen("/proc/net/route", "r");
+	if (!routes) {
+		return false;
+	}
+	char line[256];
+	bool have = false;
+	while (fgets(line, sizeof(line), routes)) {
+		char iface[IFNAMSIZ];
+		unsigned long destination, flags;
+		// Linux prints the destination and flags as hexadecimal.
+		if (sscanf(line, "%15s %lx %*s %lx", iface, &destination, &flags) == 3 &&
+			destination == 0 && (flags & RTF_UP) && !strcmp(iface, WIFI_IFACE)) {
+			have = true;
+			break;
+		}
+	}
+	fclose(routes);
+	return have;
 }
