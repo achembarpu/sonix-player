@@ -52,6 +52,8 @@
 #   ./sonix_firmware_packer.sh --strip-debug-tools   the same, without the stock
 #                                                    debugging tools (see
 #                                                    STOCK_DEBUG_TOOLS below)
+#   ./sonix_firmware_packer.sh --r1-release-key PEM   trust signed device packages
+#   ./sonix_firmware_packer.sh --r1-card-fonts DIR    export optional font faces
 #   ./sonix_firmware_packer.sh --r1-compact-bold     subset MiSans Bold (requires FontTools)
 
 set -euo pipefail
@@ -62,6 +64,8 @@ COMPRESS_FONTS=0
 FONT_CODEC=zopfli
 R1_BROADCOM_ONLY=0
 STRIP_DEBUG_TOOLS=0
+R1_RELEASE_KEY=
+R1_CARD_FONTS=
 R1_COMPACT_BOLD=0
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -77,6 +81,12 @@ while [ $# -gt 0 ]; do
 	--compress-fonts-brotli) COMPRESS_FONTS=1; FONT_CODEC=brotli ;;
 	--r1-broadcom-only) R1_BROADCOM_ONLY=1 ;;
 	--strip-debug-tools) STRIP_DEBUG_TOOLS=1 ;;
+	--r1-release-key)
+		[ "$#" -ge 2 ] || { echo "--r1-release-key requires a public PEM file" >&2; exit 1; }
+		R1_RELEASE_KEY=$2; shift ;;
+	--r1-card-fonts)
+		[ "$#" -ge 2 ] || { echo "--r1-card-fonts requires an export directory" >&2; exit 1; }
+		R1_CARD_FONTS=$2; shift ;;
 	--r1-compact-bold) R1_COMPACT_BOLD=1 ;;
 	-h|--help) sed -n '2,/^set -euo pipefail/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
@@ -107,6 +117,17 @@ die()  { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
 # Where everything lives
 # ==========================================================================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+if [ -n "$R1_RELEASE_KEY" ]; then
+	[ -r "$R1_RELEASE_KEY" ] && grep -qxF -- '-----BEGIN PUBLIC KEY-----' "$R1_RELEASE_KEY" &&
+		! grep -q 'PRIVATE KEY' "$R1_RELEASE_KEY" || die "Expected an R1 release public key in PEM format."
+	R1_RELEASE_KEY="$(cd "$(dirname "$R1_RELEASE_KEY")" && pwd)/$(basename "$R1_RELEASE_KEY")"
+fi
+if [ -n "$R1_CARD_FONTS" ]; then
+	[ "$R1_BROADCOM_ONLY" -eq 1 ] || die "--r1-card-fonts requires --r1-broadcom-only."
+	mkdir "$R1_CARD_FONTS" || die "Expected a new optional font export directory."
+	R1_CARD_FONTS="$(cd "$R1_CARD_FONTS" && pwd)"
+fi
 
 if [ "$R1_COMPACT_BOLD" -eq 1 ]; then
 	[ "$R1_BROADCOM_ONLY" -eq 1 ] || die "--r1-compact-bold requires --r1-broadcom-only."
@@ -1149,6 +1170,11 @@ build_one() {
 		step "[$MODEL_NAME] stripping unused ELF symbols"
 		strip_rootfs_elf
 	fi
+	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_CARD_FONTS" ]; then
+		font_dir="$SQUASH_DIR/usr/resource/sonix/fonts"
+		mv "$font_dir/japanese-bold.otf" "$font_dir/korean-bold.otf" "$font_dir/ebook/"Bookerly-*.ttf "$R1_CARD_FONTS/"
+	fi
+
 	if [ "$MODEL_DIR" = R1 ] && [ "$R1_COMPACT_BOLD" -eq 1 ]; then
 		step "[$MODEL_NAME] subsetting MiSans Bold"
 		"$PACKER_PYTHON" "$SCRIPT_DIR/subset_bold_font.py" "$SQUASH_DIR/usr/resource/sonix"
@@ -1167,6 +1193,10 @@ build_one() {
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
+	if [ "$MODEL_DIR" = R1 ] && [ -n "$R1_RELEASE_KEY" ]; then
+		mkdir -p "$SQUASH_DIR/usr/share/sonix"
+		install -m 644 "$R1_RELEASE_KEY" "$SQUASH_DIR/usr/share/sonix/r1-release.pem"
+	fi
 	if [ "$MODEL_DIR" = R1 ] && [ "$R1_BROADCOM_ONLY" -eq 1 ]; then
 		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 16K -Xcompression-level 9 -all-root > /dev/null
 	else
