@@ -170,6 +170,16 @@ typedef struct {
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
+// A single authenticated HTTPS GET. The caller validates the range and
+// expected total before accepting bytes. The socket never follows redirects.
+typedef struct {
+	int status;
+	long long length;
+	char etag[80];
+	char range[96];
+} http_file_reply_t;
+bool http_file_get(http_stream_t *stream, const char *url, const char *headers, int timeout, http_file_reply_t *reply);
+
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the
 // number of bytes read, 0 at end of stream, -1 on error.

@@ -1,5 +1,6 @@
 #include "music.h"
 
+#include "src/system/net/librarysync.h"
 #include "lvgl/lvgl.h"
 
 #include <stdio.h>
@@ -73,6 +74,7 @@ static const struct {
 	[MUSIC_TILE_MOST_PLAYED] = {"most_played",
 								{"music_most_played", &icon_menu_most_played, NULL, open_most_played}},
 	[MUSIC_TILE_PLAYLISTS] = {"playlists", {"playlists", &icon_menu_playlist, NULL, open_playlists}},
+	[MUSIC_TILE_SYNC] = {"library_sync", {"Sync library", &icon_menu_wifi_transfer, NULL, library_sync_start}},
 	[MUSIC_TILE_BROWSE] = {"browse", {"music_browse", &icon_menu_explorer, NULL, open_browse}},
 };
 

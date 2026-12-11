@@ -1,3 +1,4 @@
+#include "src/system/net/librarysync.h"
 #include "system.h"
 
 #include <dirent.h>
@@ -806,6 +807,7 @@ bool storage_sd_ready(void) {
 }
 
 static void card_databases_detach(void) {
+	library_sync_cancel();
 	if (!card_attached) {
 		return;
 	}

@@ -1,0 +1,13 @@
+# Manual library sync on the R1
+
+The Mac mini publishes a one-way audio and playlist catalog. The R1's **Music → Sync library** tile checks it once and copies changes over HTTPS. Files under the existing `Syncthing Music` card directory remain available in Sonix, including its `_sonix_playlists` lists. Tracks point to the existing music files. This manual version leaves files removed from the source on the card.
+
+## Prepare a test
+
+Use a disposable source and card directory first. Build the Homelab `sonix-playlists` helper and export relative M3Us as usual. For manual verification, start `serve-library` with `--music-root`, `--playlists-root`, `--catalog-dir`, `--token-file`, `--cert`, `--key`, and the intended private LAN `--listen` address. The helper publishes a snapshot at startup, and only the published files are available through that session. Use a unique random token in a private file and a certificate trusted by Sonix for the configured hostname.
+
+For a card that already holds the library, use `sonix-playlists seed-library --catalog /absolute/path/library-v1.tsv --card-music '/Volumes/Card/Syncthing Music'` on the Mac. It reads the card and writes the verified-file ledger after comparing file digests. It makes no copies of the music. Safely eject the card when it finishes.
+
+Use a private `SONIX_CONFIG` profile or the player's internal settings for the manually provisioned `[library_sync]` section. Set `url` to the HTTPS origin without a trailing slash and `token` to the corresponding bearer token. A test CA may be set as `[network] ca_bundle` in the temporary profile. Keep test credentials and trust material outside source control. The player validates the source hostname.
+
+Use **Sync library** again after an interrupted transfer. Sonix checks the source revision, verifies the resumed file and publishes the playlist after its files. The temporary partial stays separate from playable files. A clean session closes its worker. No timer starts a sync.

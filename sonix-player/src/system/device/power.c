@@ -1,3 +1,4 @@
+#include "src/system/net/librarysync.h"
 /*
  * This file is largely LLM-written, be warned
  */
@@ -642,7 +643,7 @@ static bool wifi_in_use(void) {
 		   wifitransfer_get_enabled() || qobuzcache_downloading_id() > 0 ||
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
-		   lastfm_network_wanted() || listenbrainz_network_wanted() || ota_busy();
+		   lastfm_network_wanted() || listenbrainz_network_wanted() || library_sync_active() || ota_busy();
 }
 
 // Pushes the next suspend attempt out by the anti-hammer delay. A radio that has
