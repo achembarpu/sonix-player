@@ -4,7 +4,6 @@
 #include "src/system/library/cue.h"
 #include "src/system/library/library.h"
 #include "src/system/library/metadata.h"
-#include "src/system/net/syncthingsetup.h"
 #include "src/system/playback/playlist.h"
 
 #include <dirent.h>
@@ -757,7 +756,7 @@ static bool has_playlist_extension(const char *file_name) {
 #define SYNCED_PLAYLIST_MAX_ENTRIES 5000
 
 bool playlists_synced_music_root(char *out, size_t size) {
-	return card_root[0] && (size_t)snprintf(out, size, "%s/" SYNCTHING_MUSIC_DIR, card_root) < size;
+	return card_root[0] && (size_t)snprintf(out, size, "%s/" OFFLINE_MUSIC_DIR, card_root) < size;
 }
 
 static int synced_directory(const char *root) {
@@ -832,11 +831,11 @@ static FILE *synced_playlist_open(const char *root, const char *filename) {
 }
 
 // The card mount itself can have an alias. Resolve that parent only; the
-// Syncthing folder must be a real child of it.
+// offline music folder must be a real child of it.
 static bool synced_canonical_root(const char *root, char *out, size_t size) {
 	char card[512];
 	size_t root_len = strlen(root);
-	const char suffix[] = "/" SYNCTHING_MUSIC_DIR;
+	const char suffix[] = "/" OFFLINE_MUSIC_DIR;
 	if (root_len <= sizeof(suffix) - 1 || root_len >= sizeof(card) ||
 		strcmp(root + root_len - (sizeof(suffix) - 1), suffix) != 0) {
 		return false;

@@ -15,8 +15,6 @@ int sysserver_request(const char *command, char *reply, size_t size) {
 	return -1;
 }
 
-static _Atomic unsigned changes;
-void tailscale_network_changed(void) { changes++; }
 
 static void wait_state(wifi_state_t state, uint32_t limit_ms) {
 	uint32_t start = now_ms();
@@ -77,7 +75,6 @@ int main(int argc, char **argv) {
 	assert(close(creat(argv[2], 0600)) == 0);
 	wait_state(WIFI_STATE_CONNECTED, 1500);
 	printf("link event to published status: %u ms\n", now_ms() - started);
-	assert(changes > 0);
 
 	started = now_ms();
 	wifi_scan_start();
