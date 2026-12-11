@@ -49,12 +49,7 @@ Use Sonix's library scan to add music from that share to the music index.
 
 ## Network and storage
 
-Use a LAN address to connect directly over Wi-Fi. A full `.ts.net`
-hostname or Tailscale IP uses the R1's loopback SOCKS5 transport. For that
-address, enable and sign in to Tailscale under **Wireless → Tailscale**.
-The R1 initiates a TCP connection to the configured port on the source device. Make
-sure the source accepts traffic from the R1 there, including its tailnet policy
-when applicable. Syncthing verifies the source device certificate against the
+Enter the source's LAN address and allow its configured TCP port from the R1. Syncthing verifies the source device certificate against the
 Device ID you entered.
 
 The R1 uses one receive-only folder and one known peer. Discovery, relays,

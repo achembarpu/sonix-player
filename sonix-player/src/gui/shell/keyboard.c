@@ -1883,6 +1883,13 @@ void keyboard_set_visible(keyboard_t *kb, bool visible) {
 
 bool keyboard_is_visible(keyboard_t *kb) { return kb && kb->tray && !lv_obj_is_hidden(kb->tray); }
 
+void keyboard_commit(keyboard_t *kb) {
+	if (kb && kb->field) {
+		kb_kana_flush(kb);
+		kb_t9_commit(kb);
+	}
+}
+
 void keyboard_set_field(keyboard_t *kb, lv_obj_t *field) {
 	if (kb) {
 		kb->field = field;
