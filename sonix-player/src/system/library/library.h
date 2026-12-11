@@ -163,6 +163,8 @@ bool library_organize_check(void);
 // other settings than the current ones (library_reorganize) is filed again as
 // well: after the run, or on its own when the setting is off.
 bool library_card_returned(const char *root);
+// Refresh after a completed file sync. Called back on the scan thread.
+bool library_refresh_after_sync(const char *root, const char *subtree, void (*finished)(bool));
 
 // The same Detect changes run, asked for by hand: it goes ahead whether the
 // setting is on or off, and is told to the listener below in the same way.
