@@ -1,8 +1,8 @@
-#include "src/system/net/syncthing.h"
 // nftw
 #define _GNU_SOURCE
 
 #include "factoryreset.h"
+#include "src/system/net/syncthing.h"
 
 #include "src/system/audio/audio.h"
 #include "src/system/core/config.h"
