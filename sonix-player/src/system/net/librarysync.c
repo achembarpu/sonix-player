@@ -19,6 +19,7 @@
 #include "src/system/library/library.h"
 #include "src/system/library/playlists.h"
 #include "src/system/net/http.h"
+#include "src/system/net/wifi.h"
 
 #define MANIFEST ".sonix-library-sync.tsv"
 #define NEXT ".sonix-library-sync.next"
@@ -106,17 +107,23 @@ typedef struct {
 	char subtree[1025];
 } sync_job_t;
 
-static bool copy_body(http_stream_t *stream, int fd, long long remaining, sha256_ctx *hash, sync_job_t *job) {
-	while (remaining && !atomic_load(&cancelled) && storage_sd_ready()) {
-		int want = remaining > (long long)sizeof(job->buffer) ? (int)sizeof(job->buffer) : (int)remaining;
+typedef enum { BODY_COMPLETE, BODY_INTERRUPTED, BODY_STOPPED } body_result_t;
+
+static body_result_t copy_body(http_stream_t *stream, int fd, long long *remaining, sha256_ctx *hash,
+							   sync_job_t *job) {
+	while (*remaining && !atomic_load(&cancelled) && storage_sd_ready()) {
+		int want = *remaining > (long long)sizeof(job->buffer) ? (int)sizeof(job->buffer) : (int)*remaining;
 		int size = http_stream_read(stream, job->buffer, want);
-		if (size <= 0 || !write_all(fd, job->buffer, (size_t)size)) {
-			return false;
+		if (size <= 0) {
+			return BODY_INTERRUPTED;
+		}
+		if (!write_all(fd, job->buffer, (size_t)size)) {
+			return BODY_STOPPED;
 		}
 		sha256_update(hash, job->buffer, (size_t)size);
-		remaining -= size;
+		*remaining -= size;
 	}
-	return remaining == 0 && !atomic_load(&cancelled);
+	return *remaining == 0 && !atomic_load(&cancelled) ? BODY_COMPLETE : BODY_STOPPED;
 }
 
 static bool track_in_place(int dir, const char *leaf, off_t size, const char *digest, sync_job_t *job) {
@@ -176,7 +183,7 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	if (offset && !read_hash(fd, &hash, job->buffer, sizeof(job->buffer))) {
 		goto done;
 	}
-	if (offset < size) {
+	for (int attempt = 0; offset < size; ++attempt) {
 		char url[336], headers[360], expected[96], validator[68];
 		snprintf(url, sizeof(url), "%s/file/%s", job->base, digest);
 		snprintf(validator, sizeof(validator), "\"%s\"", digest);
@@ -193,13 +200,25 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 		}
 		snprintf(expected, sizeof(expected), "bytes %lld-%lld/%lld", (long long)offset, (long long)size - 1,
 				 (long long)size);
-		ok = !strcmp(validator, reply.etag) && reply.length == size - offset &&
-			 (offset ? reply.status == 206 && !strcmp(expected, reply.range) : reply.status == 200) &&
-			 copy_body(&stream, fd, reply.length, &hash, job);
+		long long remaining = size - offset;
+		bool valid = !strcmp(validator, reply.etag) && reply.length == remaining &&
+					 (offset ? reply.status == 206 && !strcmp(expected, reply.range) : reply.status == 200);
+		body_result_t body = valid ? copy_body(&stream, fd, &remaining, &hash, job) : BODY_STOPPED;
 		http_stream_close(&stream);
-		if (!ok) {
+		if (body == BODY_COMPLETE) {
+			break;
+		}
+		if (attempt || body != BODY_INTERRUPTED || remaining == size - offset ||
+			atomic_load(&cancelled) || !storage_sd_ready()) {
 			goto done;
 		}
+		wifi_status_t wifi;
+		wifi_get_status(&wifi);
+		if (wifi.state != WIFI_STATE_CONNECTED) {
+			goto done;
+		}
+		// Carry the open file and hash into one retry while the link is still up.
+		offset = size - remaining;
 	}
 	char actual[65];
 	sha256_final_hex(&hash, actual);
@@ -339,8 +358,9 @@ static const char *sync_card(int root, sync_job_t *job) {
 	}
 	int staging = openat(root, NEXT, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
 	sha256_init(&hash);
-	bool ok = staging >= 0 && reply.status == 200 && reply.length > 0 && reply.length <= CATALOG_LIMIT &&
-			  copy_body(&stream, staging, reply.length, &hash, job);
+	long long remaining = reply.length;
+	bool ok = staging >= 0 && reply.status == 200 && remaining > 0 && remaining <= CATALOG_LIMIT &&
+			  copy_body(&stream, staging, &remaining, &hash, job) == BODY_COMPLETE;
 	http_stream_close(&stream);
 	char actual[65], validator[68];
 	sha256_final_hex(&hash, actual);

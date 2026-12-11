@@ -13,6 +13,7 @@ from threading import Thread
 REPO = Path(__file__).resolve().parents[2]
 HARNESS = r'''
 #include "src/system/net/librarysync.h"
+#include "src/system/net/wifi.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -23,6 +24,9 @@ static const char *card, *url, *cert;
 const char *storage_sd_root(void) { return card; }
 bool storage_sd_ready(void) { return true; }
 bool storage_sd_writable(void) { return true; }
+void wifi_get_status(wifi_status_t *out) {
+    out->state = getenv("SONIX_FIXTURE_WIFI") ? WIFI_STATE_CONNECTED : WIFI_STATE_ON;
+}
 const char *tr(const char *text) { return text; }
 const char *config_get(const char *section, const char *key, const char *fallback) {
     if (!strcmp(section, "network") && !strcmp(key, "ca_bundle")) return cert;
@@ -103,6 +107,10 @@ def main():
                     self.wfile.write(audio[:32768])
                     self.wfile.flush()
                     return
+                if data == audio and start == 32768:
+                    self.wfile.write(audio[start:start + 8192])
+                    self.wfile.flush()
+                    return
                 self.wfile.write(data[start:])
 
         cert, key = work / "cert.pem", work / "key.pem"
@@ -123,9 +131,13 @@ def main():
             thread.start()
             args = [client, card, f"https://localhost:{server.server_port}", cert]
             try:
-                def call():
-                    return subprocess.check_output(args, timeout=9, text=True)
-                first = call()
+                def call(connected=True):
+                    env = os.environ.copy()
+                    env.pop("SONIX_FIXTURE_WIFI", None)
+                    if connected:
+                        env["SONIX_FIXTURE_WIFI"] = "1"
+                    return subprocess.check_output(args, timeout=9, text=True, env=env)
+                first = call(connected=False)
                 assert "interrupted" in first and receipt.read_bytes() == seed
                 assert not (managed / "_sonix_playlists/Latest.m3u").exists()
                 assert (managed / ".sonix-library-sync.part").stat().st_size == 32768
@@ -135,6 +147,7 @@ def main():
                 assert (managed / "_sonix_playlists/Latest.m3u").read_bytes() == alternate
                 assert receipt.read_bytes() == manifest
                 assert ("/file/" + digest(audio), "bytes=32768-") in seen
+                assert ("/file/" + digest(audio), "bytes=40960-") in seen
                 assert "up to date" in call()
             finally:
                 server.shutdown()

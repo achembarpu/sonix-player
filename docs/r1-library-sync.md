@@ -10,4 +10,4 @@ For a card that already holds the library, use `sonix-playlists seed-library --c
 
 Use a private `SONIX_CONFIG` profile or the player's internal settings for the manually provisioned `[library_sync]` section. Set `url` to the HTTPS origin without a trailing slash and `token` to the corresponding bearer token. A test CA may be set as `[network] ca_bundle` in the temporary profile. Keep test credentials and trust material outside source control. The player validates the source hostname.
 
-Use **Sync library** again after an interrupted transfer. Sonix checks the source revision, verifies the resumed file and publishes the playlist after its files. The temporary partial stays separate from playable files. A clean session closes its worker. No timer starts a sync.
+If a transfer stalls after receiving data while Wi-Fi remains connected, Sonix tries once more from the saved byte offset. If Wi-Fi disconnects, reconnect and tap **Sync library** again. Sonix checks the source revision, verifies the resumed file and publishes the playlist after its files. The partial stays separate from playable files. The worker exits when the session ends. No timer starts a sync.
