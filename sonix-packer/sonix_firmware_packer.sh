@@ -1167,7 +1167,11 @@ build_one() {
 	KERNEL_NEW="$KERNEL_DIR/xImage-$MODEL_DIR"
 
 	step "[$MODEL_NAME] building the filesystem"
-	mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	if [ "$MODEL_DIR" = R1 ] && [ "$R1_BROADCOM_ONLY" -eq 1 ]; then
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -b 16K -Xcompression-level 9 -all-root > /dev/null
+	else
+		mksquashfs "$SQUASH_DIR" "$ROOTFS_NEW" -comp lzo -all-root > /dev/null
+	fi
 
 	ORIGINAL_SUM="$(get_md5 "$ROOTFS_NEW")"
 	SIZE="$(get_size "$ROOTFS_NEW")"
