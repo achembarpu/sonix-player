@@ -1,8 +1,8 @@
-#include "src/system/net/tailscale.h"
 // nftw
 #define _GNU_SOURCE
 
 #include "factoryreset.h"
+#include "src/system/net/tailscale.h"
 
 #include "src/system/audio/audio.h"
 #include "src/system/core/config.h"
