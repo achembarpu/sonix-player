@@ -1,27 +1,21 @@
 # Wi-Fi library sync
 
-**Wireless → Library Sync** copies audio and playlists to the microSD card's `Music` folder. Portable playlists live in `Music/_sonix_playlists` and refer to the audio by relative path. The R1 plays them offline. The publisher leaves files that disappeared from the source on the card.
+**Wireless → Library Sync** copies music from Aurral to the microSD card's `Music` folder. It stores each track once and writes portable playlists under `Music/_sonix_playlists`, so the R1 can play them with Wi-Fi off.
 
 ## Set up a source
 
-Run the `sonix-playlists serve-library` publisher on a computer that can read the music. Set `--music-root`, `--playlists-root`, `--catalog-dir`, `--token-file`, `--cert`, `--key`, and `--listen`. Keep the catalog directory on private SSD storage across runs. For Aurral's current source playlists, point `--playlists-root` at their source directory and pass Aurral's absolute music path with `--aurral-root`. The publisher builds playable M3Us from those files without modifying them. A regular directory and portable M3Us also work.
+Use an Aurral build that supports the library sync endpoints. Create a dedicated personal API key in Aurral under **Settings → Profile → Security & access**. Use the same HTTPS origin you use for Aurral in your browser. The certificate must match the configured name or IP address.
 
-Use a private LAN listener and a dedicated random bearer token. A 32-byte random value encoded as hex works. The TLS certificate must match the configured name or IPv4 address. The optional `--allow-from` CIDR limits which clients can reach the publisher over that listener.
+Open **Wireless → Library Sync → Edit connection**. Enter the Aurral HTTPS origin and personal API key. Sonix stores them in a root-only file on internal storage. Leaving the key blank keeps the current key when saving the same address. **Forget source** clears the profile and leaves your music and playlists on the card.
 
-Put `sonix-library-source.txt` at the root of the microSD card. The first line is the HTTPS origin with its port and without a trailing slash. The second line is the bearer token. If the server uses a private CA or a self-signed certificate, append the PEM trust certificate below the token. Never copy a private key to the card. This certificate applies only to library sync.
-
-Open **Wireless → Library Sync → Edit connection**. Enter the HTTPS address and token for a server with a publicly trusted certificate, or use **Import setup file** for the microSD profile. Sonix stores the profile privately in internal storage and removes the setup file from the card when it can write to it. Remove any remaining copies of the setup file after importing.
-
-Enter a new token to rotate it. Leaving the token field blank keeps the current token when saving the same address. Use **Import setup file** to update a private trust certificate. **Forget source** removes the internal profile. The audio and playlists stay on the card.
+You can use **Import setup file** instead of typing on the R1. Put `sonix-aurral-source.txt` at the root of the microSD card. The first line is the HTTPS origin with no trailing slash, and the second is the personal API key. For a private CA or self-signed certificate, append the public PEM trust certificate below the key. Sonix removes the setup file after storing it internally. Remove any remaining copies from the card and the computer used to prepare it.
 
 ## Use and verify
 
-Connect to the publisher's Wi-Fi network, turn on **Use Library Sync**, and tap **Sync now**. The page shows progress and the result. Tap **Stop sync** to pause a run. Turning off **Use Library Sync** also stops the run and retains the connection details. An interrupted file resumes from the saved byte after reconnecting when possible. The player verifies each file before publishing it, then applies the corresponding playlists. After the first publication the server only rehashes files with changed fingerprints. It checks the source on an authenticated catalog request.
+Connect to a Wi-Fi network that reaches Aurral, turn on **Use Library Sync**, and tap **Sync now**. **Playlists only** downloads tracks used by your accessible playlists and flows. Turn it off to sync the whole library. Aurral may need time to prepare the first catalog. Tap **Stop sync** to pause. The player can resume a partial download later and verifies each file before saving it. Music already on the card is reused when its path and contents match. Files removed from a source playlist stay on the card.
 
-`serve-library --check-paths` checks names and playlist references without reading audio. `--catalog-only` writes a verified catalog without opening a listener. The publisher maps playlist entries to the actual catalog spelling, reports unavailable tracks, and leaves an old playlist on the card if every entry in its replacement is unavailable. Filenames that collide on the card stop publication.
+## Sync protocol
 
-## Publisher protocol
+The player sends the personal key as a bearer credential on HTTPS requests to the configured origin. `GET /rest/getLibrarySync.view` returns the catalog, with `scope=playlists` for playlist-only sync. Each newline-terminated UTF-8 TSV row has a type (`A` for audio or `P` for a playlist), a card-relative path, a lowercase SHA-256 digest, and a decimal byte length. Rows are sorted by type then path in UTF-8 byte order. The quoted SHA-256 of the complete catalog is its ETag. The R1 accepts catalogs up to 16 MiB, respects `304` when its applied receipt matches, and retries a `202` while Aurral prepares the catalog.
 
-The player sends `Authorization: Bearer …` on HTTPS requests to the configured origin. `GET /manifest` serves a newline-delimited UTF-8 TSV of type (`A` for media or `P` for a playlist), relative path, lowercase SHA-256, and decimal byte length. Sort rows by type and path. The quoted SHA-256 of the entire manifest is its ETag. Return `304` for a matching conditional request. The manifest is limited to 4 MiB.
-
-`GET /file/<sha256>` serves the corresponding bytes with the quoted file hash as its ETag. Honor a single byte range with `If-Range` and include accurate `Content-Length` and `Content-Range` headers. The player verifies the certificate and name, expects a direct response from this origin, and checks the length and digest. A server adapter can translate another media API to this protocol while keeping that API's credentials on the publisher.
+`GET /rest/getLibrarySyncFile.view?sha256=<digest>` serves an original audio file or rendered M3U with the quoted file hash as its ETag. The R1 resumes with a single byte range and `If-Range`. It verifies the certificate and hostname, validates the response length and digest, and expects a direct response from the configured origin.

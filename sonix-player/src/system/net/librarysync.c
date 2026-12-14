@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "src/gui/shell/gui.h"
@@ -26,11 +27,12 @@
 #define NEXT ".sonix-library-sync.next"
 #define PART ".sonix-library-sync.part"
 #define PART_ID ".sonix-library-sync.partial-id"
-#define CATALOG_LIMIT (4 * 1024 * 1024)
+#define CATALOG_LIMIT (16 * 1024 * 1024)
 #define IO_TIMEOUT 5
 #define CATALOG_TIMEOUT 25
+#define CATALOG_PREPARE_TIMEOUT (15 * 60)
 #define FILE_RETRIES 3
-#define SOURCE_NAME "sonix-library-source.txt"
+#define SOURCE_NAME "sonix-aurral-source.txt"
 #define SOURCE_LIMIT (16 * 1024)
 
 static atomic_bool active, cancelled;
@@ -47,6 +49,16 @@ bool library_sync_active(void) { return atomic_load(&active); }
 void library_sync_cancel(void) { atomic_store(&cancelled, true); }
 
 bool library_sync_enabled(void) { return config_get_bool("library_sync", "enabled", true); }
+
+bool library_sync_playlists_only(void) { return config_get_bool("library_sync", "playlists_only", true); }
+
+void library_sync_set_playlists_only(bool playlists_only) {
+	if (!library_sync_active()) {
+		config_set_bool("library_sync", "playlists_only", playlists_only);
+		config_save();
+		reset_status(NULL);
+	}
+}
 
 void library_sync_set_enabled(bool enabled) {
 	config_set_bool("library_sync", "enabled", enabled);
@@ -138,13 +150,14 @@ typedef struct {
 	char buffer[32768];
 	bool audio_changed;
 	bool card_full;
+	bool playlists_only;
 	unsigned received_remainder;
 	char subtree[1025];
 } sync_job_t;
 
 static bool source_path(char path[512]) {
 	const char *base = config_path();
-	return base && snprintf(path, 512, "%s.library-source", base) < 512;
+	return base && snprintf(path, 512, "%s" LIBRARY_SYNC_SOURCE_SUFFIX, base) < 512;
 }
 
 static bool source_line(FILE *fp, char *line, size_t capacity) {
@@ -299,7 +312,7 @@ void library_sync_import_source(void) {
 	if (card >= 0) {
 		close(card);
 	}
-	gui_notify_popup(!ok ? "Check sonix-library-source.txt" : removed ? "Library source saved"
+	gui_notify_popup(!ok ? "Check sonix-aurral-source.txt" : removed ? "Library source saved"
 																  : "Source saved. Remove the setup file from the card");
 }
 
@@ -324,6 +337,36 @@ static bool can_retry(void) {
 	wifi_status_t wifi;
 	wifi_get_status(&wifi);
 	return wifi.state == WIFI_STATE_CONNECTED;
+}
+
+static bool fetch_catalog(http_stream_t *stream, http_file_reply_t *reply, const char *url,
+						  const char *headers, tls_trust_t *trust) {
+	struct timespec started, now;
+	clock_gettime(CLOCK_MONOTONIC, &started);
+	bool retried = false;
+	while (!atomic_load(&cancelled)) {
+		if (http_file_get_trusted(stream, url, headers, CATALOG_TIMEOUT, reply, trust)) {
+			return true;
+		}
+		if (!can_retry()) {
+			return false;
+		}
+		if (reply->status <= 0 && !retried) {
+			retried = true;
+			continue;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (reply->status != 202 || now.tv_sec - started.tv_sec >= CATALOG_PREPARE_TIMEOUT) {
+			return false;
+		}
+		atomic_store(&status_text, "Preparing Aurral library…");
+		// Aurral asks us to retry in two seconds. Check for cancellation between
+		// short sleeps so stopping a pending catalog does not have to wait.
+		for (int tick = 0; tick < 20 && !atomic_load(&cancelled); ++tick) {
+			usleep(100000);
+		}
+	}
+	return false;
 }
 
 static body_result_t copy_body(http_stream_t *stream, int fd, long long *remaining, sha256_ctx *hash,
@@ -414,8 +457,8 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	}
 	bool was_stalled = false;
 	for (int attempt = 0; offset < size; ++attempt) {
-		char url[336], headers[360], expected[96], validator[68];
-		snprintf(url, sizeof(url), "%s/file/%s", job->base, digest);
+		char url[384], headers[360], expected[96], validator[68];
+		snprintf(url, sizeof(url), "%s/rest/getLibrarySyncFile.view?sha256=%s", job->base, digest);
 		snprintf(validator, sizeof(validator), "\"%s\"", digest);
 		if (offset) {
 			snprintf(headers, sizeof(headers), "%sRange: bytes=%lld-\r\nIf-Range: %s\r\n", job->auth,
@@ -579,28 +622,28 @@ static const char *sync_card(int root, sync_job_t *job) {
 		}
 		return "Prepare this card for library sync on the Mac";
 	}
-	char current[65], url[272], headers[256];
+	char current[65], url[304], headers[256];
 	sha256_final_hex(&hash, current);
-	snprintf(url, sizeof(url), "%s/manifest", job->base);
+	snprintf(url, sizeof(url), "%s/rest/getLibrarySync.view%s", job->base,
+			 job->playlists_only ? "?scope=playlists" : "");
 	snprintf(headers, sizeof(headers), "%sIf-None-Match: \"%s\"\r\n", job->auth, current);
 	http_stream_t stream;
-	http_file_reply_t reply;
-	bool reached = http_file_get_trusted(&stream, url, headers, CATALOG_TIMEOUT, &reply, job->trust);
-	if (!reached && reply.status <= 0 && can_retry()) {
-		reached = http_file_get_trusted(&stream, url, headers, CATALOG_TIMEOUT, &reply, job->trust);
-	}
-	if (!reached) {
+	http_file_reply_t reply = {0};
+	if (!fetch_catalog(&stream, &reply, url, headers, job->trust)) {
 		close(saved);
 		if (reply.status == 304) {
 			return "Library is up to date";
 		}
-		return reply.status == 401 || reply.status == 403 ? "Check the access token" : "Cannot reach the library source";
+		if (reply.status == 202) {
+			return "Aurral is still preparing the library";
+		}
+		return reply.status == 401 || reply.status == 403 ? "Check the Aurral API key" : "Cannot reach Aurral";
 	}
 	atomic_store(&status_text, "Syncing library…");
 	int staging = openat(root, NEXT, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
 	sha256_init(&hash);
 	long long remaining = reply.length;
-	bool ok = staging >= 0 && reply.status == 200 && remaining > 0 && remaining <= CATALOG_LIMIT &&
+	bool ok = staging >= 0 && reply.status == 200 && remaining >= 0 && remaining <= CATALOG_LIMIT &&
 			  copy_body(&stream, staging, &remaining, &hash, job) == BODY_COMPLETE;
 	http_stream_close(&stream);
 	char actual[65], validator[68];
@@ -669,6 +712,7 @@ void library_sync_start(void) {
 	sync_job_t *job = calloc(1, sizeof(*job));
 	pthread_t worker;
 	if (job) {
+		job->playlists_only = library_sync_playlists_only();
 		if (pthread_create(&worker, NULL, run, job) == 0) {
 			pthread_detach(worker);
 			return;

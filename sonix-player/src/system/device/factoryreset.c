@@ -16,6 +16,7 @@
 #include "src/system/remote/dlna.h"
 #include "src/system/device/sysserver.h"
 #include "src/system/device/system.h"
+#include "src/system/net/librarysync.h"
 
 #include <dirent.h>
 #include <ftw.h>
@@ -80,7 +81,7 @@
 // the script is deliberate: on a rootfs missing the two pieces above, the reset
 // still amounts to "settings are back to new", the part the user notices most.
 #define CONFIG_FILE "/usr/data/device_config.ini"
-#define LIBRARY_SOURCE_FILE CONFIG_FILE ".library-source"
+#define LIBRARY_SOURCE_FILE CONFIG_FILE LIBRARY_SYNC_SOURCE_SUFFIX
 // And the reader's, which is a second file for the reason config.h explains.
 // Listed here because a reset that leaves every book open at the page it was on
 // is not a reset -- and because a file nobody deletes is a file that outlives

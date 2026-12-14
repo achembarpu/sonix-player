@@ -15,7 +15,7 @@
 
 static gui_config_t *config;
 static lv_obj_t *screen, *edit_screen;
-static lv_obj_t *status, *sync_row, *edit_row, *use_switch;
+static lv_obj_t *status, *sync_row, *edit_row, *use_switch, *scope_switch;
 static lv_obj_t *address_field, *token_field, *forget_row, *import_row;
 static keyboard_t *keyboard;
 static bool configured;
@@ -47,6 +47,8 @@ static void refresh(lv_timer_t *timer) {
 	lv_obj_set_state(sync_row, LV_STATE_DISABLED, !active && (!enabled || !configured));
 	lv_obj_set_state(edit_row, LV_STATE_DISABLED, active);
 	lv_obj_set_state(use_switch, LV_STATE_CHECKED, enabled);
+	lv_obj_set_state(scope_switch, LV_STATE_CHECKED, library_sync_playlists_only());
+	lv_obj_set_state(scope_switch, LV_STATE_DISABLED, active);
 }
 
 static void sync_cb(lv_event_t *event) {
@@ -61,6 +63,11 @@ static void sync_cb(lv_event_t *event) {
 
 static void enabled_cb(lv_event_t *event) {
 	library_sync_set_enabled(lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED));
+	refresh(NULL);
+}
+
+static void scope_cb(lv_event_t *event) {
+	library_sync_set_playlists_only(lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED));
 	refresh(NULL);
 }
 
@@ -92,7 +99,7 @@ static void reset_fields(void) {
 	configured = library_sync_address(address, sizeof(address));
 	lv_textarea_set_text(address_field, address);
 	lv_textarea_set_text(token_field, "");
-	lv_textarea_set_placeholder_text(token_field, tr(configured ? "New access token" : "Access token"));
+	lv_textarea_set_placeholder_text(token_field, tr(configured ? "New personal API key" : "Personal API key"));
 	keyboard_reset(keyboard);
 	hide_keyboard();
 	refresh(NULL);
@@ -106,7 +113,7 @@ static void clear_token_cb(lv_event_t *event) {
 static void save_cb(lv_event_t *event) {
 	(void)event;
 	if (!library_sync_save_source(lv_textarea_get_text(address_field), lv_textarea_get_text(token_field))) {
-		gui_notify_popup(tr("Check HTTPS address and access token"));
+		gui_notify_popup(tr("Check HTTPS address and API key"));
 		return;
 	}
 	reset_fields();
@@ -154,10 +161,10 @@ static void edit_cb(lv_event_t *event) {
 		lv_obj_t *content = settingsrow_page(edit_screen, config, "Edit connection");
 		settingsrow_title_corner_slots(settingsrow_page_title(edit_screen), config, 0);
 		lv_obj_set_style_pad_row(content, 14, 0);
-		settingsrow_heading(content, "HTTPS address");
+		settingsrow_heading(content, "Aurral HTTPS address");
 		address_field = add_field(content, "https://", 255);
-		settingsrow_heading(content, "Access token");
-		token_field = add_field(content, "Access token", 128);
+		settingsrow_heading(content, "Aurral API key");
+		token_field = add_field(content, "Personal API key", 128);
 		keyboard_style_password(token_field, 0);
 		settingsrow_action(content, "Save", save_cb, NULL);
 		import_row = settingsrow_action(content, "Import setup file", import_cb, NULL);
@@ -186,6 +193,7 @@ void librarysyncpage_open(void) {
 		lv_obj_add_style(status, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(status, &font_ui_24, 0);
 		settingsrow_toggle(content, "Use Library Sync", &use_switch, enabled_cb);
+		settingsrow_toggle(content, "Playlists only", &scope_switch, scope_cb);
 		sync_row = settingsrow_action(content, "Sync now", sync_cb, NULL);
 		edit_row = settingsrow_add(content, "Edit connection", NULL, edit_cb, NULL);
 		lv_obj_add_style(sync_row, &theme_style_card, LV_STATE_DISABLED);
