@@ -42,12 +42,32 @@ bool library_refresh_after_sync(const char *root, const char *scope, void (*fini
     return true;
 }
 void gui_notify_popup(const char *text) { puts(text); }
+static bool enabled = true;
+bool config_get_bool(const char *section, const char *key, bool fallback) {
+    (void)section; (void)key; (void)fallback;
+    return enabled;
+}
+void config_set_bool(const char *section, const char *key, bool value) {
+    (void)section; (void)key;
+    enabled = value;
+}
+bool config_save(void) { return true; }
 int main(int argc, char **argv) {
     assert(argc == 3);
     card = argv[1]; config = argv[2];
     if (getenv("SONIX_FIXTURE_IMPORT")) library_sync_import_source();
+    char source[256];
+    assert(library_sync_address(source, sizeof(source)));
+    assert(!library_sync_save_source("https://different.example", ""));
+    assert(library_sync_save_source(source, ""));
+    library_sync_set_enabled(false);
+    library_sync_start();
+    assert(!library_sync_active());
+    library_sync_set_enabled(true);
     library_sync_start();
     for (int i = 0; i < 500 && library_sync_active(); ++i) usleep(10000);
+    const char *status = library_sync_status();
+    if (status) puts(status);
     return library_sync_active();
 }
 '''

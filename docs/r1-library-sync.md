@@ -1,6 +1,6 @@
 # Wi-Fi library sync
 
-**Music → Sync library** copies audio and playlists to the microSD card's `Music` folder. Portable playlists live in `Music/_sonix_playlists` and refer to the audio by relative path. The R1 plays them offline. The publisher leaves files that disappeared from the source on the card.
+**Wireless → Library Sync** copies audio and playlists to the microSD card's `Music` folder. Portable playlists live in `Music/_sonix_playlists` and refer to the audio by relative path. The R1 plays them offline. The publisher leaves files that disappeared from the source on the card.
 
 ## Set up a source
 
@@ -10,11 +10,13 @@ Use a private LAN listener and a dedicated random bearer token. A 32-byte random
 
 Put `sonix-library-source.txt` at the root of the microSD card. The first line is the HTTPS origin with its port and without a trailing slash. The second line is the bearer token. If the server uses a private CA or a self-signed certificate, append the PEM trust certificate below the token. Never copy a private key to the card. This certificate applies only to library sync.
 
-Use **Music settings → Library → Import sync source**. Sonix stores the profile privately in internal storage and removes the setup file from the card when it can write to it. Remove any remaining copies of the setup file after importing. **Forget sync source** removes the internal profile. The audio and playlists stay on the card.
+Open **Wireless → Library Sync → Edit connection**. Enter the HTTPS address and token for a server with a publicly trusted certificate, or use **Import setup file** for the microSD profile. Sonix stores the profile privately in internal storage and removes the setup file from the card when it can write to it. Remove any remaining copies of the setup file after importing.
+
+Enter a new token to rotate it. Leaving the token field blank keeps the current token when saving the same address. Use **Import setup file** to update a private trust certificate. **Forget source** removes the internal profile. The audio and playlists stay on the card.
 
 ## Use and verify
 
-Tap **Sync library** to get changes. Tap it again to stop a running transfer. An interrupted file resumes from the saved byte after reconnecting when possible. The player verifies each file before publishing it, then applies the corresponding playlists. After the first publication the server only rehashes files with changed fingerprints. It checks the source on an authenticated catalog request.
+Connect to the publisher's Wi-Fi network, turn on **Use Library Sync**, and tap **Sync now**. The page shows progress and the result. Tap **Stop sync** to pause a run. Turning off **Use Library Sync** also stops the run and retains the connection details. An interrupted file resumes from the saved byte after reconnecting when possible. The player verifies each file before publishing it, then applies the corresponding playlists. After the first publication the server only rehashes files with changed fingerprints. It checks the source on an authenticated catalog request.
 
 `serve-library --check-paths` checks names and playlist references without reading audio. `--catalog-only` writes a verified catalog without opening a listener. The publisher maps playlist entries to the actual catalog spelling, reports unavailable tracks, and leaves an old playlist on the card if every entry in its replacement is unavailable. Filenames that collide on the card stop publication.
 

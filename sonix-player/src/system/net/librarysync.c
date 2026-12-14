@@ -34,9 +34,37 @@
 #define SOURCE_LIMIT (16 * 1024)
 
 static atomic_bool active, cancelled;
+static atomic_uint received_kib, received_files;
+static _Atomic(const char *) status_text;
+
+static void reset_status(const char *text) {
+	atomic_store(&received_kib, 0);
+	atomic_store(&received_files, 0);
+	atomic_store(&status_text, text);
+}
 
 bool library_sync_active(void) { return atomic_load(&active); }
 void library_sync_cancel(void) { atomic_store(&cancelled, true); }
+
+bool library_sync_enabled(void) { return config_get_bool("library_sync", "enabled", true); }
+
+void library_sync_set_enabled(bool enabled) {
+	config_set_bool("library_sync", "enabled", enabled);
+	config_save();
+	if (!enabled && library_sync_active()) {
+		library_sync_cancel();
+	}
+}
+
+const char *library_sync_status(void) {
+	if (library_sync_active() && atomic_load(&cancelled)) {
+		return "Stopping…";
+	}
+	return atomic_load(&status_text);
+}
+
+unsigned library_sync_received_kib(void) { return atomic_load(&received_kib); }
+unsigned library_sync_files(void) { return atomic_load(&received_files); }
 
 static bool write_all(int fd, const char *data, size_t count) {
 	while (count) {
@@ -110,6 +138,7 @@ typedef struct {
 	char buffer[32768];
 	bool audio_changed;
 	bool card_full;
+	unsigned received_remainder;
 	char subtree[1025];
 } sync_job_t;
 
@@ -133,7 +162,18 @@ static bool source_line(FILE *fp, char *line, size_t capacity) {
 	return true;
 }
 
-static bool source_load(const char *path, sync_job_t *job) {
+static bool valid_address(const char *address) {
+	return strlen(address) < 256 && !strncmp(address, "https://", 8) && address[8] &&
+		   !strpbrk(address + 8, "/?#@ \\%\r\n\t");
+}
+
+static bool valid_token(const char *token) {
+	size_t len = strlen(token);
+	return len >= 32 && len <= 128 &&
+		   strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") == len;
+}
+
+static FILE *source_read(const char *path, char address[256], char token[132]) {
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	struct stat info;
 	FILE *fp = fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= SOURCE_LIMIT &&
@@ -142,17 +182,73 @@ static bool source_load(const char *path, sync_job_t *job) {
 		if (fd >= 0) {
 			close(fd);
 		}
+		return NULL;
+	}
+	if (!source_line(fp, address, 256) || !source_line(fp, token, 132) || !valid_address(address) ||
+		!valid_token(token)) {
+		fclose(fp);
+		return NULL;
+	}
+	return fp;
+}
+
+bool library_sync_address(char *out, size_t size) {
+	char path[512], address[256], token[132];
+	FILE *fp = source_path(path) ? source_read(path, address, token) : NULL;
+	if (!fp) {
 		return false;
 	}
-	char token[132];
-	bool valid = source_line(fp, job->base, sizeof(job->base)) && source_line(fp, token, sizeof(token));
-	int more = valid ? fgetc(fp) : EOF;
 	fclose(fp);
-	if (!valid || strncmp(job->base, "https://", 8) || !job->base[8] ||
-		strpbrk(job->base + 8, "/?#@ \\%\r\n\t") || strlen(token) < 32 || strlen(token) > 128 ||
-		strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") != strlen(token)) {
+	return (size_t)snprintf(out, size, "%s", address) < size;
+}
+
+bool library_sync_save_source(const char *address, const char *token) {
+	char path[512], stage[544], previous[256], saved_token[132];
+	if (library_sync_active() || !valid_address(address) || !source_path(path)) {
 		return false;
 	}
+	FILE *saved = source_read(path, previous, saved_token);
+	bool same_source = saved && !strcmp(address, previous);
+	if (!*token && same_source) {
+		token = saved_token;
+	}
+	snprintf(stage, sizeof(stage), "%s.XXXXXX", path);
+	int fd = valid_token(token) ? mkstemp(stage) : -1;
+	char header[392];
+	int header_size = snprintf(header, sizeof(header), "%s\n%s\n", address, token);
+	bool ok = fd >= 0 && header_size > 0 && (size_t)header_size < sizeof(header) &&
+			  write_all(fd, header, (size_t)header_size);
+	if (ok && same_source) {
+		char pem[1024];
+		size_t len, total = (size_t)header_size;
+		while (ok && (len = fread(pem, 1, sizeof(pem), saved)) != 0) {
+			total += len;
+			ok = total <= SOURCE_LIMIT && write_all(fd, pem, len);
+		}
+		ok = ok && !ferror(saved);
+	}
+	if (saved) {
+		fclose(saved);
+	}
+	if (fd >= 0) {
+		ok = ok && fsync(fd) == 0 && rename(stage, path) == 0;
+		close(fd);
+		unlink(stage);
+	}
+	if (ok) {
+		reset_status(NULL);
+	}
+	return ok;
+}
+
+static bool source_load(const char *path, sync_job_t *job) {
+	char token[132];
+	FILE *fp = source_read(path, job->base, token);
+	if (!fp) {
+		return false;
+	}
+	int more = fgetc(fp);
+	fclose(fp);
 	if (more != EOF) {
 		job->trust = more == '-' ? tls_trust_open(path) : NULL;
 		if (!job->trust) {
@@ -197,6 +293,9 @@ void library_sync_import_source(void) {
 		close(from);
 	}
 	bool removed = ok && unlinkat(card, SOURCE_NAME, 0) == 0;
+	if (ok) {
+		reset_status(NULL);
+	}
 	if (card >= 0) {
 		close(card);
 	}
@@ -209,6 +308,7 @@ void library_sync_forget_source(void) {
 	if (library_sync_active()) {
 		gui_notify_popup("Wait for the current sync to finish");
 	} else if (source_path(path) && (unlink(path) == 0 || errno == ENOENT)) {
+		reset_status(NULL);
 		gui_notify_popup("Library source removed");
 	} else {
 		gui_notify_popup("Could not remove the library source");
@@ -238,6 +338,9 @@ static body_result_t copy_body(http_stream_t *stream, int fd, long long *remaini
 			return BODY_STOPPED;
 		}
 		sha256_update(hash, job->buffer, (size_t)size);
+		unsigned received = job->received_remainder + (unsigned)size;
+		atomic_fetch_add(&received_kib, received / 1024);
+		job->received_remainder = received % 1024;
 		*remaining -= size;
 	}
 	return *remaining == 0 && !atomic_load(&cancelled) ? BODY_COMPLETE : BODY_STOPPED;
@@ -356,6 +459,7 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	*published = !atomic_load(&cancelled) && storage_sd_ready() && fsync(fd) == 0 &&
 				 renameat(root, PART, dir, leaf) == 0;
 	if (*published) {
+		atomic_fetch_add(&received_files, 1);
 		unlinkat(root, PART_ID, 0);
 		ok = fsync(dir) == 0;
 	}
@@ -487,8 +591,12 @@ static const char *sync_card(int root, sync_job_t *job) {
 	}
 	if (!reached) {
 		close(saved);
-		return reply.status == 304 ? "Library is up to date" : "Cannot reach the library source";
+		if (reply.status == 304) {
+			return "Library is up to date";
+		}
+		return reply.status == 401 || reply.status == 403 ? "Check the access token" : "Cannot reach the library source";
 	}
+	atomic_store(&status_text, "Syncing library…");
 	int staging = openat(root, NEXT, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
 	sha256_init(&hash);
 	long long remaining = reply.length;
@@ -513,7 +621,7 @@ static void *run(void *arg) {
 	char source[512];
 	if (!source_path(source) || !source_load(source, job)) {
 		free(job);
-		gui_notify_popup("Check your library source in Music settings");
+		atomic_store(&status_text, "Check your library source");
 		atomic_store(&active, false);
 		return NULL;
 	}
@@ -531,7 +639,7 @@ static void *run(void *arg) {
 	const char *result = root >= 0 ? sync_card(root, job) : "Library card is unavailable";
 	if (root >= 0) close(root);
 	if (card >= 0) close(card);
-	if (job->audio_changed && !atomic_load(&cancelled) && storage_sd_ready()) {
+	if (job->audio_changed && storage_sd_ready()) {
 		snprintf(scope, sizeof(scope), "%s/%s%s%s", card_path, OFFLINE_MUSIC_DIR, job->subtree[0] ? "/" : "",
 				 job->subtree);
 		library_refresh_after_sync(card_path, scope, NULL);
@@ -539,37 +647,34 @@ static void *run(void *arg) {
 	tls_trust_close(job->trust);
 	bool card_full = job->card_full;
 	free(job);
-	if (!atomic_load(&cancelled)) {
-		gui_notify_popup(card_full ? "Not enough space on the card" : result);
-	}
+	atomic_store(&status_text, atomic_load(&cancelled) ? "Sync stopped. You can resume later."
+													: card_full ? "Not enough space on the card" : result);
 	atomic_store(&active, false);
 	return NULL;
 }
 
 void library_sync_start(void) {
-	if (library_sync_active()) {
-		library_sync_cancel();
-		gui_notify_popup("Stopping sync. You can resume later");
+	if (library_sync_active() || !library_sync_enabled()) {
 		return;
 	}
 	if (!storage_sd_ready() || !storage_sd_writable()) {
-		gui_notify_popup("Insert a writable microSD card");
+		reset_status("Insert a writable microSD card");
 		return;
 	}
 	if (atomic_exchange(&active, true)) {
 		return;
 	}
 	atomic_store(&cancelled, false);
+	reset_status("Checking catalog…");
 	sync_job_t *job = calloc(1, sizeof(*job));
 	pthread_t worker;
 	if (job) {
 		if (pthread_create(&worker, NULL, run, job) == 0) {
 			pthread_detach(worker);
-			gui_notify_popup("Syncing library…");
 			return;
 		}
 	}
 	free(job);
 	atomic_store(&active, false);
-	gui_notify_popup("Could not start library sync");
+	atomic_store(&status_text, "Could not start library sync");
 }
