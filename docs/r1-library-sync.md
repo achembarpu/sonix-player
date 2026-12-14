@@ -12,7 +12,7 @@ You can use **Import setup file** instead of typing on the R1. Put `sonix-aurral
 
 ## Use and verify
 
-Connect to a Wi-Fi network that reaches Aurral, turn on **Use Library Sync**, and tap **Sync now**. **Playlists only** downloads tracks used by your accessible playlists and flows. Turn it off to sync the whole library. Aurral may need time to prepare the first catalog. Tap **Stop sync** to pause. The player can resume a partial download later and verifies each file before saving it. Music already on the card is reused when its path and contents match. Files removed from a source playlist stay on the card.
+Connect to a Wi-Fi network that reaches Aurral, turn on **Use Library Sync**, and tap **Sync now**. The default **Full library** syncs the whole library. Choose **Playlists** to limit downloads to tracks used by your accessible playlists and flows. Aurral may need time to prepare the first catalog. Tap **Stop sync** to pause. The player can resume a partial download later and verifies each file before saving it. Music already on the card is reused when its path and contents match. Files removed from a source playlist stay on the card.
 
 ## Sync protocol
 

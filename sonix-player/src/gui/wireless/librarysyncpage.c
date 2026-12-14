@@ -1,5 +1,6 @@
 #include "librarysyncpage.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -15,7 +16,8 @@
 
 static gui_config_t *config;
 static lv_obj_t *screen, *edit_screen;
-static lv_obj_t *status, *sync_row, *edit_row, *use_switch, *scope_switch;
+static lv_obj_t *status, *sync_row, *edit_row, *use_switch;
+static lv_obj_t *playlists_pill, *full_library_pill;
 static lv_obj_t *address_field, *token_field, *forget_row, *import_row;
 static keyboard_t *keyboard;
 static bool configured;
@@ -24,6 +26,12 @@ static void set_label(lv_obj_t *label, const char *text) {
 	if (strcmp(lv_label_get_text(label), text)) {
 		lv_label_set_text(label, text);
 	}
+}
+
+static void paint_scope(void) {
+	bool playlists_only = library_sync_playlists_only();
+	settingsrow_pill_active(playlists_pill, playlists_only);
+	settingsrow_pill_active(full_library_pill, !playlists_only);
 }
 
 static void refresh(lv_timer_t *timer) {
@@ -47,8 +55,8 @@ static void refresh(lv_timer_t *timer) {
 	lv_obj_set_state(sync_row, LV_STATE_DISABLED, !active && (!enabled || !configured));
 	lv_obj_set_state(edit_row, LV_STATE_DISABLED, active);
 	lv_obj_set_state(use_switch, LV_STATE_CHECKED, enabled);
-	lv_obj_set_state(scope_switch, LV_STATE_CHECKED, library_sync_playlists_only());
-	lv_obj_set_state(scope_switch, LV_STATE_DISABLED, active);
+	lv_obj_set_state(playlists_pill, LV_STATE_DISABLED, active);
+	lv_obj_set_state(full_library_pill, LV_STATE_DISABLED, active);
 }
 
 static void sync_cb(lv_event_t *event) {
@@ -67,8 +75,12 @@ static void enabled_cb(lv_event_t *event) {
 }
 
 static void scope_cb(lv_event_t *event) {
-	library_sync_set_playlists_only(lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED));
-	refresh(NULL);
+	bool playlists_only = (intptr_t)lv_event_get_user_data(event) != 0;
+	if (playlists_only != library_sync_playlists_only()) {
+		library_sync_set_playlists_only(playlists_only);
+		paint_scope();
+		refresh(NULL);
+	}
 }
 
 static void hide_keyboard(void) {
@@ -193,7 +205,13 @@ void librarysyncpage_open(void) {
 		lv_obj_add_style(status, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(status, &font_ui_24, 0);
 		settingsrow_toggle(content, "Use Library Sync", &use_switch, enabled_cb);
-		settingsrow_toggle(content, "Playlists only", &scope_switch, scope_cb);
+		lv_obj_t *pills = NULL;
+		settingsrow_pills(content, "Sync scope", &pills);
+		playlists_pill = settingsrow_pill(pills, "playlists", 1, scope_cb);
+		full_library_pill = settingsrow_pill(pills, "Full library", 0, scope_cb);
+		lv_obj_set_style_opa(playlists_pill, LV_OPA_50, LV_STATE_DISABLED);
+		lv_obj_set_style_opa(full_library_pill, LV_OPA_50, LV_STATE_DISABLED);
+		theme_register_refresh(paint_scope);
 		sync_row = settingsrow_action(content, "Sync now", sync_cb, NULL);
 		edit_row = settingsrow_add(content, "Edit connection", NULL, edit_cb, NULL);
 		lv_obj_add_style(sync_row, &theme_style_card, LV_STATE_DISABLED);
@@ -205,6 +223,7 @@ void librarysyncpage_open(void) {
 	}
 	char address[256];
 	configured = library_sync_address(address, sizeof(address));
+	paint_scope();
 	refresh(NULL);
 	switch_screen(screen);
 }

@@ -50,7 +50,7 @@ void library_sync_cancel(void) { atomic_store(&cancelled, true); }
 
 bool library_sync_enabled(void) { return config_get_bool("library_sync", "enabled", true); }
 
-bool library_sync_playlists_only(void) { return config_get_bool("library_sync", "playlists_only", true); }
+bool library_sync_playlists_only(void) { return config_get_bool("library_sync", "playlists_only", false); }
 
 void library_sync_set_playlists_only(bool playlists_only) {
 	if (!library_sync_active()) {

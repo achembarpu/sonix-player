@@ -43,17 +43,20 @@ bool library_refresh_after_sync(const char *root, const char *scope, void (*fini
 }
 void gui_notify_popup(const char *text) { puts(text); }
 static bool enabled = true;
-static bool playlists_only = true;
+static bool playlists_only, scope_saved;
 bool config_get_bool(const char *section, const char *key, bool fallback) {
     assert(!strcmp(section, "library_sync"));
     if (!strcmp(key, "enabled")) return enabled;
-    if (!strcmp(key, "playlists_only")) return playlists_only;
+    if (!strcmp(key, "playlists_only")) return scope_saved ? playlists_only : fallback;
     return fallback;
 }
 void config_set_bool(const char *section, const char *key, bool value) {
     assert(!strcmp(section, "library_sync"));
     if (!strcmp(key, "enabled")) enabled = value;
-    else if (!strcmp(key, "playlists_only")) playlists_only = value;
+    else if (!strcmp(key, "playlists_only")) {
+        playlists_only = value;
+        scope_saved = true;
+    }
     else assert(false);
 }
 bool config_save(void) { return true; }
@@ -72,6 +75,7 @@ int main(int argc, char **argv) {
     library_sync_start();
     assert(!library_sync_active());
     library_sync_set_enabled(true);
+    assert(!library_sync_playlists_only());
     library_sync_set_playlists_only(!getenv("SONIX_FIXTURE_FULL_LIBRARY"));
     library_sync_start();
     for (int i = 0; i < 500 && library_sync_active(); ++i) {
