@@ -6,12 +6,12 @@
 #include "lvgl/lvgl.h"
 
 #include "src/gui/fonts/fonts.h"
-#include "src/gui/shell/gui.h"
 #include "src/gui/shell/theme.h"
 #include "src/system/core/lang.h"
 #include "src/system/device/firmware.h"
 #include "src/system/device/ota.h"
 #include "src/system/device/power.h"
+#include "src/system/device/restart.h"
 #include "src/system/device/sysinfo.h"
 
 #define CARD_W 420
@@ -26,8 +26,9 @@
 // The notes scroll inside the card past this share of the screen height.
 #define NOTES_MAX_PERCENT 40
 
-// Between "Installing..." being drawn and the screen fading out.
+// Give the preparation message a frame before flushing storage on the UI thread.
 #define INSTALL_DELAY_MS 600
+#define RESTART_NOTICE_MS 15000
 
 typedef void (*action_fn)(void);
 
@@ -541,15 +542,43 @@ static void show_release(void) {
 	hide_buttons(2);
 }
 
+static void show_manual_restart(lv_timer_t *timer) {
+	(void)timer;
+	lv_label_set_text(message_label, tr("system_update_manual_restart"));
+}
+
 static void install_cb(lv_timer_t *timer) {
 	(void)timer;
-	firmware_update_start();
-	// Returns only on the host build.
-	close_card();
+	switch (firmware_update_prepare()) {
+	case FIRMWARE_UPDATE_READY:
+		lv_label_set_text(message_label, tr("system_restarting"));
+		lv_refr_now(NULL);
+		if (restart_request("firmware update")) {
+			lv_timer_set_repeat_count(lv_timer_create(show_manual_restart, RESTART_NOTICE_MS, NULL), 1);
+		} else {
+			show_manual_restart(NULL);
+		}
+		break;
+	case FIRMWARE_UPDATE_NO_FILE:
+		show_notice(tr("system_update_file_missing"));
+		break;
+	case FIRMWARE_UPDATE_USB_CONNECTED:
+		show_notice(tr("system_update_unplug"));
+		break;
+	case FIRMWARE_UPDATE_ARM_FAILED:
+		show_notice(tr("system_update_prepare_failed"));
+		break;
+	case FIRMWARE_UPDATE_ARM_UNCERTAIN:
+		show_notice(tr("system_update_recovery_unverified"));
+		break;
+	case FIRMWARE_UPDATE_SIMULATED:
+		close_card();
+		break;
+	}
 }
 
 static void show_installing(void) {
-	layout(PRODUCT_NAME, tr("system_update_installing"), false, false);
+	layout(tr("system_update_firmware"), tr("system_update_preparing"), false, false);
 	hide_buttons(0);
 	lv_timer_t *t = lv_timer_create(install_cb, INSTALL_DELAY_MS, NULL);
 	lv_timer_set_repeat_count(t, 1);
@@ -635,28 +664,10 @@ static void online_clicked(void) {
 	start_polling();
 }
 
-// The card goes first, then the file is looked for: on success the screen
-// fades out, and a card left over it would be the last thing drawn.
-static void sd_run(void *unused) {
-	(void)unused;
-	char path[512];
-	if (!firmware_update_file_find(path, sizeof(path))) {
-		gui_notify_popup("system_update_file_missing");
-		return;
-	}
-	printf("firmware: update file %s\n", path);
-	firmware_update_start();
-}
-
-static void sd_clicked(void) {
-	close_card();
-	lv_async_call(sd_run, NULL);
-}
-
 static void show_choice(void) {
 	layout(tr("system_update_firmware"), NULL, false, false);
 	set_button(0, "system_update_online", true, online_clicked);
-	set_button(1, "system_update_from_sd", false, sd_clicked);
+	set_button(1, "system_update_from_sd", false, show_installing);
 	set_button(2, "cancel", false, close_card);
 }
 

@@ -1,11 +1,11 @@
 #include "firmware.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -16,9 +16,11 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/remote/dlna.h"
-#include "src/system/device/power.h"
+#include "src/system/device/restart.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/device/system.h"
+#include "src/system/device/usb.h"
+#include "src/system/playback/device_state.h"
 
 
 // The card is scanned once and every name compared case-insensitively,
@@ -101,19 +103,86 @@ bool firmware_update_file_find(char *out, size_t out_size) {
 	return find_in_dir(root, name, out, out_size);
 }
 
-void firmware_update_start(void) {
+#ifndef HOST_BUILD
+typedef enum { BOOT_UNKNOWN, BOOT_NORMAL, BOOT_RECOVERY } boot_mode_t;
+
+static boot_mode_t r1_boot_mode(void) {
+	FILE *name = fopen("/sys/class/mtd/mtd5/name", "r");
+	if (!name) {
+		return BOOT_UNKNOWN;
+	}
+	char partition[16];
+	bool ota = fgets(partition, sizeof(partition), name) && strcmp(partition, "ota\n") == 0;
+	fclose(name);
+	if (!ota) {
+		return BOOT_UNKNOWN;
+	}
+
+	// Read the MTD character device directly after the stock writer closes
+	// it. Both stock selector strings are padded with spaces.
+	static const char recovery[] = "ota:kernel2 ";
+	static const char normal[] = "ota:kernel ";
+	char marker[sizeof(recovery) - 1];
+	int fd = open("/dev/mtd5", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return BOOT_UNKNOWN;
+	}
+	ssize_t count = read(fd, marker, sizeof(marker));
+	close(fd);
+	if (count != sizeof(marker)) {
+		return BOOT_UNKNOWN;
+	}
+	if (memcmp(marker, recovery, sizeof(recovery) - 1) == 0) {
+		return BOOT_RECOVERY;
+	}
+	return memcmp(marker, normal, sizeof(normal) - 1) == 0 ? BOOT_NORMAL : BOOT_UNKNOWN;
+}
+#endif
+
+firmware_update_result_t firmware_update_prepare(void) {
+	char path[512];
+	if (!firmware_update_file_find(path, sizeof(path))) {
+		return FIRMWARE_UPDATE_NO_FILE;
+	}
 #ifdef HOST_BUILD
-	printf("firmware: (host build) would arm recovery and reboot\n");
+	printf("firmware: (host build) would prepare recovery\n");
+	return FIRMWARE_UPDATE_SIMULATED;
 #else
-	printf("firmware: arming recovery\n");
+	const sysinfo_model_t *model = sysinfo_model();
+	bool r1 = model && strcmp(model->update_stem, "r1") == 0;
+	if (r1 && usb_vbus_present()) {
+		return FIRMWARE_UPDATE_USB_CONNECTED;
+	}
+	boot_mode_t before = r1 ? r1_boot_mode() : BOOT_NORMAL;
+	if (before == BOOT_UNKNOWN) {
+		restart_trace("firmware update", "could not read current boot selector");
+		return FIRMWARE_UPDATE_ARM_UNCERTAIN;
+	}
 
-	// The screen fades out the way the power key puts it out, first: what
-	// follows holds this thread for seconds, and a frozen page reads as a
-	// device that has hung. A dark one reads as a device that is restarting.
-	power_screen_off();
+	if (before != BOOT_RECOVERY) {
+		// Flush the staged file before arming recovery. Leave the card mounted
+		// until we know the selector took, so the player can report a failure.
+		sync();
+		if (r1 && usb_vbus_present()) {
+			return FIRMWARE_UPDATE_USB_CONNECTED;
+		}
+		restart_trace("firmware update", "arming recovery");
+		int rc = system("/usr/bin/bootmode.sh Recovery");
+		if (rc != 0) {
+			fprintf(stderr, "firmware: bootmode.sh Recovery failed (status %d)\n", rc);
+		}
+		// The R1 bootloader uses the bytes in NAND, so readback is authoritative
+		// even when the vendor script reports an error.
+		boot_mode_t after = r1 ? r1_boot_mode() : (rc == 0 ? BOOT_RECOVERY : BOOT_NORMAL);
+		if (after != BOOT_RECOVERY) {
+			restart_trace("firmware update",
+					  after == BOOT_NORMAL ? "recovery was not armed" : "boot selector unreadable after arming");
+			return after == BOOT_NORMAL ? FIRMWARE_UPDATE_ARM_FAILED : FIRMWARE_UPDATE_ARM_UNCERTAIN;
+		}
+	}
 
-	// Playback down first: the card is about to be handed to the recovery
-	// kernel, and the decoder still has it open.
+	restart_trace("firmware update", "recovery armed; releasing card");
+	device_state_remember_flush();
 	audio_stop();
 
 	// The streaming caches (tracks and covers) survive no power cycle, the
@@ -131,30 +200,6 @@ void firmware_update_start(void) {
 	// The recovery kernel reads the update off the card: it finds it clean.
 	storage_release_for_shutdown();
 	sync();
-	sleep(1);
-
-	// Two commands: erase the first block of /dev/mtd5, write "ota:kernel2"
-	// into it. That is the whole of the stock firmware's bootmode.sh, and it
-	// is what U-Boot reads to decide which kernel to start.
-	int rc = system("/usr/bin/bootmode.sh Recovery");
-	if (rc != 0) {
-		printf("firmware: bootmode.sh Recovery failed (rc=%d)\n", rc);
-	}
-
-	sync();
-	sleep(1);
-
-	rc = system("reboot");
-	(void)rc;
-
-	// Spins here rather than returning, as the stock binary does: with recovery
-	// already armed there is nothing sensible left to do, and going back to the
-	// settings page would leave the device one power-cycle away from an update
-	// the user is no longer expecting.
-	sleep(10);
-	reboot(RB_AUTOBOOT);
-	for (;;) {
-		sleep(1);
-	}
+	return FIRMWARE_UPDATE_READY;
 #endif
 }

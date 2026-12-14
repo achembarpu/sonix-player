@@ -29,6 +29,10 @@ Once Sonix Player is installed, later versions can be installed straight from
 the player: Settings > System > Update firmware > Via internet downloads the
 right file from the latest release by itself.
 
+On the HiBy R1, unplug USB before starting the update and leave it unplugged
+until Sonix starts again. If the file finished downloading while USB was
+connected, disconnect the cable and select **From SD card** to install it.
+
 > **Going back to the stock firmware:** flash the original firmware from
 > HiBy's website the same way.
 

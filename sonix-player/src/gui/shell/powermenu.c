@@ -3,7 +3,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/reboot.h>
 #include <unistd.h>
 
 #include "lvgl/lvgl.h"
@@ -16,6 +15,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/core/lang.h"
 #include "src/system/device/power.h"
+#include "src/system/device/restart.h"
 #include "src/system/device/system.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/podcastcache.h"
@@ -102,7 +102,9 @@ static void do_power_off(void) {
 }
 
 static void do_reboot(void) {
-	printf("power: rebooting\n");
+	gui_modal_show(NULL, lv_color_black(), "system_restarting", NULL);
+	lv_refr_now(NULL);
+	restart_trace("power menu", "releasing card");
 	device_state_remember_flush();
 	clock_shutdown();
 	radio_store_close();
@@ -110,22 +112,19 @@ static void do_reboot(void) {
 	tidalcache_clear_on_exit();
 	podcastcache_clear_on_exit();
 	dlna_clear_on_exit();
-	power_screen_off(); // same instant-feedback trick as the shutdown
 	storage_release_for_shutdown();
 	sync();
 
-	// Through init, the same way down as power_shutdown(). `reboot(RB_AUTOBOOT)`
-	// restarts the machine from inside this process: init's shutdown hooks never
-	// run, so the daemons are not stopped and nothing is remounted read-only or
-	// unmounted, apart from the card, which is released above either way.
-	//
-	// The syscall stays as the last resort, on the same eight-second guard, for
-	// a firmware whose init never gets there.
-	int rc = system("reboot");
-	(void)rc;
-	sleep(8);
-	reboot(RB_AUTOBOOT);
-	execl("/bin/sh", "sh", "-c", "reboot", (char *)NULL);
+	if (restart_request("power menu")) {
+		// Init will terminate the player as part of shutdown. Keep the last
+		// frame visible and wait without bypassing the shutdown hooks.
+		for (;;) {
+			pause();
+		}
+	}
+	gui_modal_hide();
+	hide();
+	gui_notify_popup("powermenu_restart_failed");
 }
 
 static void cancel_cb(lv_event_t *e) {

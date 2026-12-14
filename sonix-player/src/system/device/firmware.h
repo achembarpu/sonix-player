@@ -44,14 +44,17 @@ const char *firmware_update_stem(void);
 // accepted, "update.upt" included.
 bool firmware_update_file_find(char *out, size_t out_size);
 
-// Arms recovery and reboots into it. Does not return on the device.
-//
-// Stops playback and flushes the filesystems first: the card is about to be
-// read by the recovery kernel, and an unflushed write on it is how a good
-// .upt file turns into a failed update.
-//
-// A no-op that only logs on the host build -- writing to /dev/mtd5 on the
-// developer's own machine is not a mistake worth being able to make.
-void firmware_update_start(void);
+typedef enum {
+	FIRMWARE_UPDATE_READY,
+	FIRMWARE_UPDATE_NO_FILE,
+	FIRMWARE_UPDATE_USB_CONNECTED,
+	FIRMWARE_UPDATE_ARM_FAILED,
+	FIRMWARE_UPDATE_ARM_UNCERTAIN,
+	FIRMWARE_UPDATE_SIMULATED,
+} firmware_update_result_t;
+
+// Check the card and recovery selector, then release the card. Only READY
+// permits requesting a restart. A failed prepare leaves the card mounted.
+firmware_update_result_t firmware_update_prepare(void);
 
 #endif /* FIRMWARE_H */

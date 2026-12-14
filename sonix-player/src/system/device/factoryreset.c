@@ -207,10 +207,9 @@ void factoryreset_run(void) {
 	int rc = system("reboot");
 	(void)rc;
 
-	// As in firmware_update_start(), there is no way back from here. The
-	// configuration is gone and the note is written; returning to the settings
-	// page would leave the device in a state that no longer matches anything it
-	// displays.
+	// The configuration is gone and the note is written. Returning to the
+	// settings page would leave the device in a state that no longer matches
+	// what it displays.
 	sleep(10);
 	reboot(RB_AUTOBOOT);
 	for (;;) {
