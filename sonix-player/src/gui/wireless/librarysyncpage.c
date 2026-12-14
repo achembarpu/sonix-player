@@ -51,7 +51,7 @@ static void refresh(lv_timer_t *timer) {
 		set_label(status, tr(message ? message : "Checking catalog…"));
 	}
 	set_label(settingsrow_name_label(sync_row), tr(active ? "Stop sync" : "Sync now"));
-	set_label(settingsrow_name_label(connect_row), tr(configured ? "Edit connection" : "Connect to Aurral"));
+	set_label(settingsrow_name_label(connect_row), tr(configured ? "Edit connection" : "Connect to server"));
 	lv_obj_set_state(connect_row, LV_STATE_DISABLED, active);
 	lv_obj_set_state(playlists_pill, LV_STATE_DISABLED, active);
 	lv_obj_set_state(full_library_pill, LV_STATE_DISABLED, active);
@@ -126,7 +126,7 @@ static void save_cb(lv_event_t *event) {
 static void disconnect_source(void *user) {
 	(void)user;
 	if (!library_sync_forget_source()) {
-		gui_notify_popup(tr("Could not disconnect Aurral"));
+		gui_notify_popup(tr("Could not disconnect the server"));
 		return;
 	}
 	reset_fields();
@@ -135,7 +135,7 @@ static void disconnect_source(void *user) {
 
 static void disconnect_cb(lv_event_t *event) {
 	(void)event;
-	confirm_show("Disconnect Aurral?", NULL, NULL, disconnect_source, NULL);
+	confirm_show("Disconnect from server?", NULL, NULL, disconnect_source, NULL);
 }
 
 static lv_obj_t *add_field(lv_obj_t *parent, const char *name, unsigned max_length) {
@@ -175,7 +175,7 @@ static void edit_cb(lv_event_t *event) {
 		switcher_attach_back_gesture(edit_screen);
 	}
 	reset_fields();
-	set_label(settingsrow_page_title(edit_screen), tr(configured ? "Edit connection" : "Connect to Aurral"));
+	set_label(settingsrow_page_title(edit_screen), tr(configured ? "Edit connection" : "Connect to server"));
 	switch_screen(edit_screen);
 }
 
@@ -200,7 +200,7 @@ void librarysyncpage_open(void) {
 		lv_obj_set_style_pad_hor(status, 14, 0);
 		lv_obj_add_style(status, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(status, &font_ui_24, 0);
-		connect_row = settingsrow_add(content, "Connect to Aurral", NULL, edit_cb, NULL);
+		connect_row = settingsrow_add(content, "Connect to server", NULL, edit_cb, NULL);
 		lv_obj_add_style(connect_row, &theme_style_card, LV_STATE_DISABLED);
 		lv_obj_set_style_opa(connect_row, LV_OPA_50, LV_STATE_DISABLED);
 		pagetimer_bind(lv_timer_create(refresh, 400, NULL), screen, NULL);

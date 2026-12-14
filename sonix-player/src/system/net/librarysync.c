@@ -300,8 +300,8 @@ static bool fetch_catalog(http_stream_t *stream, http_file_reply_t *reply, const
 		if (reply->status != 202 || now.tv_sec - started.tv_sec >= CATALOG_PREPARE_TIMEOUT) {
 			return false;
 		}
-		atomic_store(&status_text, "Preparing Aurral library…");
-		// Aurral asks us to retry in two seconds. Check for cancellation between
+		atomic_store(&status_text, "Preparing library…");
+		// The catalog may take time to prepare. Check for cancellation between
 		// short sleeps so stopping a pending catalog does not have to wait.
 		for (int tick = 0; tick < 20 && !atomic_load(&cancelled); ++tick) {
 			usleep(100000);
@@ -561,7 +561,7 @@ static const char *sync_card(int root, sync_job_t *job) {
 		if (saved >= 0) {
 			close(saved);
 		}
-		return "Prepare this card for library sync on the Mac";
+		return "Cannot read the sync index";
 	}
 	char current[65], url[304], headers[256];
 	sha256_final_hex(&hash, current);
@@ -576,9 +576,12 @@ static const char *sync_card(int root, sync_job_t *job) {
 			return "Library is up to date";
 		}
 		if (reply.status == 202) {
-			return "Aurral is still preparing the library";
+			return "The server is still preparing the library";
 		}
-		return reply.status == 401 || reply.status == 403 ? "Check the Aurral API key" : "Cannot reach Aurral";
+		if (reply.status == 404 || reply.status == 501) {
+			return "The server does not support Library Sync";
+		}
+		return reply.status == 401 || reply.status == 403 ? "Check the API key" : "Cannot load the library catalog";
 	}
 	atomic_store(&status_text, "Syncing library…");
 	int staging = openat(root, NEXT, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);

@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
     library_sync_start();
     for (int i = 0; i < 500 && library_sync_active(); ++i) {
         const char *status = library_sync_status();
-        if (getenv("SONIX_FIXTURE_STOP_PREPARING") && status && !strcmp(status, "Preparing Aurral library…")) {
+        if (getenv("SONIX_FIXTURE_STOP_PREPARING") && status && !strcmp(status, "Preparing library…")) {
             library_sync_cancel();
         }
         usleep(10000);
@@ -113,7 +113,7 @@ def main():
         manifest = catalog(playlist)
         seen = []
         interrupted_manifest = False
-        reject_key = False
+        catalog_error = None
         pending_catalog = 0
 
         class Server(BaseHTTPRequestHandler):
@@ -124,8 +124,8 @@ def main():
                 nonlocal interrupted_manifest, pending_catalog
                 assert self.headers["Authorization"] == "Bearer fixture-token-of-adequate-length"
                 if self.path in (playlists_path, manifest_path):
-                    if reject_key:
-                        self.send_response(401)
+                    if catalog_error:
+                        self.send_response(catalog_error)
                         self.end_headers()
                         return
                     if pending_catalog:
@@ -242,10 +242,13 @@ def main():
                 assert "complete" in call()
                 assert seen[previous_requests:] == [(playlists_path, None), (file_path + digest(reordered), None)]
                 assert (managed / "_sonix_playlists/Latest.m3u").read_bytes() == reordered
-                reject_key = True
-                assert "Check the Aurral API key" in call()
+                catalog_error = 401
+                assert "Check the API key" in call()
                 assert receipt.read_bytes() == manifest
-                reject_key = False
+                catalog_error = 404
+                assert "The server does not support Library Sync" in call()
+                assert receipt.read_bytes() == manifest
+                catalog_error = None
                 manifest = b""
                 assert "complete" in call()
                 assert "up to date" in call()
@@ -255,6 +258,11 @@ def main():
                 previous_requests = len(seen)
                 assert "complete" in call(full_library=True)
                 assert seen[previous_requests:] == [(manifest_path, None)]
+                receipt.unlink()
+                previous_requests = len(seen)
+                assert "complete" in call(full_library=True)
+                assert seen[previous_requests:] == [(manifest_path, None)]
+                assert receipt.read_bytes() == manifest
                 call(disconnect=True)
                 assert not source.exists()
                 assert (managed / "Album/Track.flac").read_bytes() == audio
