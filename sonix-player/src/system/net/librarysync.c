@@ -27,6 +27,7 @@
 #define PART_ID ".sonix-library-sync.partial-id"
 #define CATALOG_LIMIT (4 * 1024 * 1024)
 #define IO_TIMEOUT 5
+#define FILE_RETRIES 3
 
 static atomic_bool active, cancelled;
 
@@ -102,12 +103,20 @@ typedef struct {
 	char base[256];
 	char auth[160];
 	char buffer[32768];
-	unsigned files;
 	bool audio_changed;
 	char subtree[1025];
 } sync_job_t;
 
 typedef enum { BODY_COMPLETE, BODY_INTERRUPTED, BODY_STOPPED } body_result_t;
+
+static bool can_retry(void) {
+	if (atomic_load(&cancelled) || !storage_sd_ready()) {
+		return false;
+	}
+	wifi_status_t wifi;
+	wifi_get_status(&wifi);
+	return wifi.state == WIFI_STATE_CONNECTED;
+}
 
 static body_result_t copy_body(http_stream_t *stream, int fd, long long *remaining, sha256_ctx *hash,
 							   sync_job_t *job) {
@@ -142,7 +151,7 @@ static bool track_in_place(int dir, const char *leaf, off_t size, const char *di
 	return ok && !strcmp(actual, digest);
 }
 
-static bool catalog_file(int root, const char *path, const char *digest, off_t size, sync_job_t *job) {
+static bool catalog_file(int root, const char *path, const char *digest, off_t size, sync_job_t *job, bool *published) {
 	char relative[1025], *leaf;
 	snprintf(relative, sizeof(relative), "%s", path);
 	int dir = open_parent(root, relative, &leaf);
@@ -175,7 +184,10 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	struct stat info;
 	off_t offset = fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : -1;
 	bool ok = false;
-	if (offset < 0 || offset > size) {
+	if (offset > size && ftruncate(fd, 0) == 0) {
+		offset = 0;
+	}
+	if (offset < 0 || offset > size || atomic_load(&cancelled)) {
 		goto done;
 	}
 	sha256_ctx hash;
@@ -183,6 +195,7 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	if (offset && !read_hash(fd, &hash, job->buffer, sizeof(job->buffer))) {
 		goto done;
 	}
+	bool was_stalled = false;
 	for (int attempt = 0; offset < size; ++attempt) {
 		char url[336], headers[360], expected[96], validator[68];
 		snprintf(url, sizeof(url), "%s/file/%s", job->base, digest);
@@ -195,29 +208,28 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 		}
 		http_stream_t stream;
 		http_file_reply_t reply;
-		if (!http_file_get(&stream, url, headers, IO_TIMEOUT, &reply)) {
-			goto done;
-		}
-		snprintf(expected, sizeof(expected), "bytes %lld-%lld/%lld", (long long)offset, (long long)size - 1,
-				 (long long)size);
 		long long remaining = size - offset;
-		bool valid = !strcmp(validator, reply.etag) && reply.length == remaining &&
-					 (offset ? reply.status == 206 && !strcmp(expected, reply.range) : reply.status == 200);
-		body_result_t body = valid ? copy_body(&stream, fd, &remaining, &hash, job) : BODY_STOPPED;
-		http_stream_close(&stream);
+		body_result_t body = BODY_STOPPED;
+		if (http_file_get(&stream, url, headers, IO_TIMEOUT, &reply)) {
+			snprintf(expected, sizeof(expected), "bytes %lld-%lld/%lld", (long long)offset, (long long)size - 1,
+					 (long long)size);
+			bool valid = !strcmp(validator, reply.etag) && reply.length == remaining &&
+						 (offset ? reply.status == 206 && !strcmp(expected, reply.range) : reply.status == 200);
+			body = valid ? copy_body(&stream, fd, &remaining, &hash, job) : BODY_STOPPED;
+			http_stream_close(&stream);
+		} else if (reply.status <= 0) {
+			body = BODY_INTERRUPTED;
+		}
 		if (body == BODY_COMPLETE) {
 			break;
 		}
-		if (attempt || body != BODY_INTERRUPTED || remaining == size - offset ||
-			atomic_load(&cancelled) || !storage_sd_ready()) {
+		bool stalled = remaining == size - offset;
+		if (attempt == FILE_RETRIES || body != BODY_INTERRUPTED || (stalled && was_stalled) || !can_retry()) {
 			goto done;
 		}
-		wifi_status_t wifi;
-		wifi_get_status(&wifi);
-		if (wifi.state != WIFI_STATE_CONNECTED) {
-			goto done;
-		}
-		// Carry the open file and hash into one retry while the link is still up.
+		// Keep the open file and hash while the link is up. A dead connection
+		// gets at most one retry without progress, even after a saved partial.
+		was_stalled = stalled;
 		offset = size - remaining;
 	}
 	char actual[65];
@@ -227,10 +239,11 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 		unlinkat(root, PART, 0);
 		goto done;
 	}
-	ok = !atomic_load(&cancelled) && fsync(fd) == 0 && renameat(root, PART, dir, leaf) == 0 && fsync(dir) == 0;
-	if (ok) {
+	*published = !atomic_load(&cancelled) && storage_sd_ready() && fsync(fd) == 0 &&
+				 renameat(root, PART, dir, leaf) == 0;
+	if (*published) {
 		unlinkat(root, PART_ID, 0);
-		job->files++;
+		ok = fsync(dir) == 0;
 	}
 done:
 	if (fd >= 0) {
@@ -306,7 +319,7 @@ static bool reconcile(int root, FILE *applied, FILE *next, sync_job_t *job) {
 			return false;
 		}
 		strcpy(previous, key);
-		while (old[0] && strncmp(old, key, strlen(key)) < 0) {
+		while (old[0] && strncmp(old, line, (size_t)(tab - line) + 1) < 0) {
 			if (!row_read(applied, old)) {
 				return false;
 			}
@@ -323,11 +336,13 @@ static bool reconcile(int root, FILE *applied, FILE *next, sync_job_t *job) {
 			return false;
 		}
 		if (!unchanged) {
-			if (atomic_load(&cancelled) || !catalog_file(root, relative, digest, size, job)) {
-				return false;
-			}
-			if (!playlist) {
+			bool published = false;
+			bool ok = !atomic_load(&cancelled) && catalog_file(root, relative, digest, size, job, &published);
+			if (published && !playlist) {
 				note_audio(job, relative);
+			}
+			if (!ok) {
+				return false;
 			}
 		}
 	}
@@ -352,7 +367,11 @@ static const char *sync_card(int root, sync_job_t *job) {
 	snprintf(headers, sizeof(headers), "%sIf-None-Match: \"%s\"\r\n", job->auth, current);
 	http_stream_t stream;
 	http_file_reply_t reply;
-	if (!http_file_get(&stream, url, headers, IO_TIMEOUT, &reply)) {
+	bool reached = http_file_get(&stream, url, headers, IO_TIMEOUT, &reply);
+	if (!reached && reply.status <= 0 && can_retry()) {
+		reached = http_file_get(&stream, url, headers, IO_TIMEOUT, &reply);
+	}
+	if (!reached) {
 		close(saved);
 		return reply.status == 304 ? "Library is up to date" : "Cannot reach the library source";
 	}

@@ -911,6 +911,10 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	*status_out = status;
 	if (reply) {
 		reply->status = status;
+		if (status != 200 && status != 206) {
+			conn_close(&conn);
+			return false;
+		}
 		header_value(headers, "ETag", reply->etag, sizeof(reply->etag));
 		header_value(headers, "Content-Range", reply->range, sizeof(reply->range));
 		char length[24], *end;
@@ -921,7 +925,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 				reply->length = size;
 			}
 		}
-		if ((status != 200 && status != 206) || reply->length < 0 || reply->length < st->lead_len) {
+		if (reply->length < 0 || reply->length < st->lead_len) {
 			conn_close(&conn);
 			return false;
 		}

@@ -73,17 +73,22 @@ def main():
         manifest = (f"A\tAlbum/Track.flac\t{digest(audio)}\t{len(audio)}\n".encode() + seed +
                     f"P\t_sonix_playlists/Latest.m3u\t{digest(alternate)}\t{len(alternate)}\n".encode())
         seen = []
+        interrupted_manifest = False
 
         class Server(BaseHTTPRequestHandler):
             def log_message(self, *_):
                 pass
 
             def do_GET(self):
+                nonlocal interrupted_manifest
                 assert self.headers["Authorization"] == "Bearer fixture-token-of-adequate-length"
                 if self.path == "/manifest":
                     if self.headers.get("If-None-Match") == f'"{digest(manifest)}"':
                         self.send_response(304)
                         self.end_headers()
+                        return
+                    if seen and not interrupted_manifest:
+                        interrupted_manifest = True
                         return
                     data = manifest
                 elif self.path == "/file/" + digest(audio):
@@ -96,6 +101,8 @@ def main():
                 requested = self.headers.get("Range")
                 seen.append((self.path, requested))
                 start = int(requested.removeprefix("bytes=").removesuffix("-")) if requested else 0
+                if data == audio and start == 40960 and seen.count((self.path, requested)) == 1:
+                    return  # Wi-Fi stays up, but this request loses its connection before the headers.
                 self.send_response(206 if requested else 200)
                 self.send_header("ETag", etag)
                 self.send_header("Content-Length", str(len(data) - start))
@@ -108,6 +115,10 @@ def main():
                     self.wfile.flush()
                     return
                 if data == audio and start == 32768:
+                    self.wfile.write(audio[start:start + 8192])
+                    self.wfile.flush()
+                    return
+                if data == audio and start == 40960:
                     self.wfile.write(audio[start:start + 8192])
                     self.wfile.flush()
                     return
@@ -146,9 +157,11 @@ def main():
                 assert (managed / "Album/Track.flac").read_bytes() == audio
                 assert (managed / "_sonix_playlists/Latest.m3u").read_bytes() == alternate
                 assert receipt.read_bytes() == manifest
-                assert ("/file/" + digest(audio), "bytes=32768-") in seen
-                assert ("/file/" + digest(audio), "bytes=40960-") in seen
+                assert [offset for name, offset in seen if name == "/file/" + digest(audio)] == [
+                    None, "bytes=32768-", "bytes=40960-", "bytes=40960-", "bytes=49152-",
+                ]
                 assert "up to date" in call()
+                assert interrupted_manifest
             finally:
                 server.shutdown()
                 thread.join()
