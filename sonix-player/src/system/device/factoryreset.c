@@ -80,6 +80,7 @@
 // the script is deliberate: on a rootfs missing the two pieces above, the reset
 // still amounts to "settings are back to new", the part the user notices most.
 #define CONFIG_FILE "/usr/data/device_config.ini"
+#define LIBRARY_SOURCE_FILE CONFIG_FILE ".library-source"
 // And the reader's, which is a second file for the reason config.h explains.
 // Listed here because a reset that leaves every book open at the page it was on
 // is not a reset -- and because a file nobody deletes is a file that outlives
@@ -188,7 +189,7 @@ void factoryreset_run(void) {
 	unmount_card();
 
 	// This player's configuration goes now, without waiting for the reboot.
-	static const char *const OURS[] = {CONFIG_FILE, EBOOK_CONFIG_FILE};
+	static const char *const OURS[] = {CONFIG_FILE, EBOOK_CONFIG_FILE, LIBRARY_SOURCE_FILE};
 	for (size_t i = 0; i < sizeof(OURS) / sizeof(OURS[0]); i++) {
 		if (unlink(OURS[i]) == 0) {
 			printf("factoryreset: %s deleted\n", OURS[i]);

@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "tls.h"
+
 // A very small HTTP/1.1 client.
 //
 // http:// goes over a plain socket. https:// goes over the OpenSSL the device
@@ -179,6 +181,8 @@ typedef struct {
 	char range[96];
 } http_file_reply_t;
 bool http_file_get(http_stream_t *stream, const char *url, const char *headers, int timeout, http_file_reply_t *reply);
+bool http_file_get_trusted(http_stream_t *stream, const char *url, const char *headers, int timeout,
+						   http_file_reply_t *reply, tls_trust_t *trust);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "src/gui/shell/gui.h"
@@ -27,7 +28,10 @@
 #define PART_ID ".sonix-library-sync.partial-id"
 #define CATALOG_LIMIT (4 * 1024 * 1024)
 #define IO_TIMEOUT 5
+#define CATALOG_TIMEOUT 25
 #define FILE_RETRIES 3
+#define SOURCE_NAME "sonix-library-source.txt"
+#define SOURCE_LIMIT (16 * 1024)
 
 static atomic_bool active, cancelled;
 
@@ -102,10 +106,114 @@ static int open_parent(int root, char *path, char **leaf) {
 typedef struct {
 	char base[256];
 	char auth[160];
+	tls_trust_t *trust;
 	char buffer[32768];
 	bool audio_changed;
+	bool card_full;
 	char subtree[1025];
 } sync_job_t;
+
+static bool source_path(char path[512]) {
+	const char *base = config_path();
+	return base && snprintf(path, 512, "%s.library-source", base) < 512;
+}
+
+static bool source_line(FILE *fp, char *line, size_t capacity) {
+	if (!fgets(line, capacity, fp)) {
+		return false;
+	}
+	char *end = strchr(line, '\n');
+	if (!end) {
+		return false;
+	}
+	if (end > line && end[-1] == '\r') {
+		--end;
+	}
+	*end = '\0';
+	return true;
+}
+
+static bool source_load(const char *path, sync_job_t *job) {
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	struct stat info;
+	FILE *fp = fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= SOURCE_LIMIT &&
+				 !(info.st_mode & 0077) ? fdopen(fd, "r") : NULL;
+	if (!fp) {
+		if (fd >= 0) {
+			close(fd);
+		}
+		return false;
+	}
+	char token[132];
+	bool valid = source_line(fp, job->base, sizeof(job->base)) && source_line(fp, token, sizeof(token));
+	int more = valid ? fgetc(fp) : EOF;
+	fclose(fp);
+	if (!valid || strncmp(job->base, "https://", 8) || !job->base[8] ||
+		strpbrk(job->base + 8, "/?#@ \\%\r\n\t") || strlen(token) < 32 || strlen(token) > 128 ||
+		strspn(token, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") != strlen(token)) {
+		return false;
+	}
+	if (more != EOF) {
+		job->trust = more == '-' ? tls_trust_open(path) : NULL;
+		if (!job->trust) {
+			return false;
+		}
+	}
+	snprintf(job->auth, sizeof(job->auth), "Authorization: Bearer %s\r\n", token);
+	return true;
+}
+
+void library_sync_import_source(void) {
+	if (library_sync_active()) {
+		gui_notify_popup("Wait for the current sync to finish");
+		return;
+	}
+	char path[512], stage[544];
+	if (!source_path(path) || !storage_sd_ready()) {
+		gui_notify_popup("Insert the setup card");
+		return;
+	}
+	int card = open(storage_sd_root(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	int from = card >= 0 ? openat(card, SOURCE_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+	struct stat info;
+	bool ok = from >= 0 && fstat(from, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= SOURCE_LIMIT;
+	snprintf(stage, sizeof(stage), "%s.XXXXXX", path);
+	int to = ok ? mkstemp(stage) : -1;
+	sync_job_t *job = calloc(1, sizeof(*job));
+	if (to >= 0 && job) {
+		ssize_t n = read(from, job->buffer, SOURCE_LIMIT + 1);
+		ok = n == info.st_size && write_all(to, job->buffer, (size_t)n) && fsync(to) == 0 &&
+			 source_load(stage, job) && rename(stage, path) == 0;
+		tls_trust_close(job->trust);
+	} else {
+		ok = false;
+	}
+	free(job);
+	if (to >= 0) {
+		close(to);
+		unlink(stage);
+	}
+	if (from >= 0) {
+		close(from);
+	}
+	bool removed = ok && unlinkat(card, SOURCE_NAME, 0) == 0;
+	if (card >= 0) {
+		close(card);
+	}
+	gui_notify_popup(!ok ? "Check sonix-library-source.txt" : removed ? "Library source saved"
+																  : "Source saved. Remove the setup file from the card");
+}
+
+void library_sync_forget_source(void) {
+	char path[512];
+	if (library_sync_active()) {
+		gui_notify_popup("Wait for the current sync to finish");
+	} else if (source_path(path) && (unlink(path) == 0 || errno == ENOENT)) {
+		gui_notify_popup("Library source removed");
+	} else {
+		gui_notify_popup("Could not remove the library source");
+	}
+}
 
 typedef enum { BODY_COMPLETE, BODY_INTERRUPTED, BODY_STOPPED } body_result_t;
 
@@ -190,6 +298,12 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 	if (offset < 0 || offset > size || atomic_load(&cancelled)) {
 		goto done;
 	}
+	struct statvfs space;
+	if (offset < size && fstatvfs(fd, &space) == 0 &&
+		 (unsigned long long)(size - offset) > (unsigned long long)space.f_bavail * space.f_frsize) {
+		job->card_full = true;
+		goto done;
+	}
 	sha256_ctx hash;
 	sha256_init(&hash);
 	if (offset && !read_hash(fd, &hash, job->buffer, sizeof(job->buffer))) {
@@ -210,7 +324,7 @@ static bool catalog_file(int root, const char *path, const char *digest, off_t s
 		http_file_reply_t reply;
 		long long remaining = size - offset;
 		body_result_t body = BODY_STOPPED;
-		if (http_file_get(&stream, url, headers, IO_TIMEOUT, &reply)) {
+		if (http_file_get_trusted(&stream, url, headers, IO_TIMEOUT, &reply, job->trust)) {
 			snprintf(expected, sizeof(expected), "bytes %lld-%lld/%lld", (long long)offset, (long long)size - 1,
 					 (long long)size);
 			bool valid = !strcmp(validator, reply.etag) && reply.length == remaining &&
@@ -367,9 +481,9 @@ static const char *sync_card(int root, sync_job_t *job) {
 	snprintf(headers, sizeof(headers), "%sIf-None-Match: \"%s\"\r\n", job->auth, current);
 	http_stream_t stream;
 	http_file_reply_t reply;
-	bool reached = http_file_get(&stream, url, headers, IO_TIMEOUT, &reply);
+	bool reached = http_file_get_trusted(&stream, url, headers, CATALOG_TIMEOUT, &reply, job->trust);
 	if (!reached && reply.status <= 0 && can_retry()) {
-		reached = http_file_get(&stream, url, headers, IO_TIMEOUT, &reply);
+		reached = http_file_get_trusted(&stream, url, headers, CATALOG_TIMEOUT, &reply, job->trust);
 	}
 	if (!reached) {
 		close(saved);
@@ -396,12 +510,21 @@ static const char *sync_card(int root, sync_job_t *job) {
 
 static void *run(void *arg) {
 	sync_job_t *job = arg;
+	char source[512];
+	if (!source_path(source) || !source_load(source, job)) {
+		free(job);
+		gui_notify_popup("Check your library source in Music settings");
+		atomic_store(&active, false);
+		return NULL;
+	}
 	char card_path[512], scope[1600];
 	snprintf(card_path, sizeof(card_path), "%s", storage_sd_root());
 	int card = open(card_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	bool fresh = card >= 0 && mkdirat(card, OFFLINE_MUSIC_DIR, 0755) == 0;
+	if (card >= 0) {
+		mkdirat(card, OFFLINE_MUSIC_DIR, 0755);
+	}
 	int root = card < 0 ? -1 : openat(card, OFFLINE_MUSIC_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (fresh && root >= 0) {
+	if (root >= 0) {
 		int seed = openat(root, MANIFEST, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 		if (seed >= 0) close(seed);
 	}
@@ -413,9 +536,11 @@ static void *run(void *arg) {
 				 job->subtree);
 		library_refresh_after_sync(card_path, scope, NULL);
 	}
+	tls_trust_close(job->trust);
+	bool card_full = job->card_full;
 	free(job);
 	if (!atomic_load(&cancelled)) {
-		gui_notify_popup(result);
+		gui_notify_popup(card_full ? "Not enough space on the card" : result);
 	}
 	atomic_store(&active, false);
 	return NULL;
@@ -423,19 +548,12 @@ static void *run(void *arg) {
 
 void library_sync_start(void) {
 	if (library_sync_active()) {
-		gui_notify_popup("Library sync is running");
+		library_sync_cancel();
+		gui_notify_popup("Stopping sync. You can resume later");
 		return;
 	}
 	if (!storage_sd_ready() || !storage_sd_writable()) {
 		gui_notify_popup("Insert a writable microSD card");
-		return;
-	}
-	const char *base = config_get("library_sync", "url", "");
-	const char *token = config_get("library_sync", "token", "");
-	size_t len = strlen(base), token_length = strlen(token);
-	if (len < 9 || len >= sizeof(((sync_job_t *)0)->base) || strncmp(base, "https://", 8) ||
-		strpbrk(base + 8, "/?#@ \r\n\t") || token_length < 32 || token_length > 128 || strpbrk(token, " \r\n\t")) {
-		gui_notify_popup("Configure a library sync source first");
 		return;
 	}
 	if (atomic_exchange(&active, true)) {
@@ -445,8 +563,6 @@ void library_sync_start(void) {
 	sync_job_t *job = calloc(1, sizeof(*job));
 	pthread_t worker;
 	if (job) {
-		snprintf(job->base, sizeof(job->base), "%s", base);
-		snprintf(job->auth, sizeof(job->auth), "Authorization: Bearer %s\r\n", token);
 		if (pthread_create(&worker, NULL, run, job) == 0) {
 			pthread_detach(worker);
 			gui_notify_popup("Syncing library…");

@@ -51,6 +51,12 @@ const char *tls_ca_source(void);
 void tls_set_card_root(const char *sd_root);
 
 typedef struct tls_conn tls_conn_t;
+typedef struct ssl_ctx_st tls_trust_t;
+
+// Private trust store for one sync job. Passing NULL uses the regular store.
+tls_trust_t *tls_trust_open(const char *ca_file);
+void tls_trust_close(tls_trust_t *trust);
+tls_conn_t *tls_client_trusted(int fd, const char *hostname, char *err, size_t err_size, tls_trust_t *trust);
 
 // Wraps an already-connected socket in TLS and performs the handshake,
 // including certificate and hostname verification. `hostname` is both the SNI

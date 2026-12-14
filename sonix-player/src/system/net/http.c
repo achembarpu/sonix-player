@@ -292,7 +292,8 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
+static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size, tls_trust_t *trust,
+					  bool log_peer) {
 	c->fd = -1;
 	c->tls = NULL;
 	if (err && err_size) {
@@ -301,8 +302,10 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, si
 
 	c->fd = connect_to(u->host, u->port, timeout_secs);
 	if (c->fd < 0) {
-		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
-				http_last_error() ? http_last_error() : "?");
+		if (log_peer) {
+			fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
+					http_last_error() ? http_last_error() : "?");
+		}
 		return false;
 	}
 
@@ -310,9 +313,11 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, si
 		return true;
 	}
 
-	c->tls = tls_client(c->fd, u->host, err, err_size);
+	c->tls = tls_client_trusted(c->fd, u->host, err, err_size, trust);
 	if (!c->tls) {
-		fprintf(stderr, "http: TLS to %s failed: %s\n", u->host, (err && err[0]) ? err : "?");
+		if (log_peer) {
+			fprintf(stderr, "http: TLS to %s failed: %s\n", u->host, (err && err[0]) ? err : "?");
+		}
 		if (err && err[0]) {
 			set_last_error("%s", err);
 		}
@@ -630,7 +635,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	}
 
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open(&conn, u, timeout_secs, err, err_size, NULL, true)) {
 		return false;
 	}
 
@@ -869,7 +874,7 @@ static conn_t stream_conn(http_stream_t *st) {
 
 static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out,
 							 char *location, size_t location_size, const char *file_headers,
-							 http_file_reply_t *reply) {
+							 http_file_reply_t *reply, tls_trust_t *trust) {
 	url_t u;
 	if (!url_parse(url, &u) || (reply && !u.secure)) {
 		return false;
@@ -877,7 +882,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err), trust, reply == NULL)) {
 		return false;
 	}
 
@@ -988,7 +993,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		char location[2048] = "";
-		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), NULL, NULL)) {
+		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location), NULL, NULL, NULL)) {
 			return true;
 		}
 		if (status < 300 || status >= 400 || !location[0]) {
@@ -1011,12 +1016,17 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 }
 
 bool http_file_get(http_stream_t *stream, const char *url, const char *headers, int timeout, http_file_reply_t *reply) {
+	return http_file_get_trusted(stream, url, headers, timeout, reply, NULL);
+}
+
+bool http_file_get_trusted(http_stream_t *stream, const char *url, const char *headers, int timeout,
+						   http_file_reply_t *reply, tls_trust_t *trust) {
 	*stream = (http_stream_t){.fd = -1};
 	*reply = (http_file_reply_t){.length = -1};
 	clear_last_error();
 	int status = 0;
 	char location[1];
-	return stream_open_once(stream, url, timeout, &status, location, sizeof(location), headers, reply);
+	return stream_open_once(stream, url, timeout, &status, location, sizeof(location), headers, reply, trust);
 }
 
 // Reads exactly `len` raw bytes (lead buffer first, then the socket).

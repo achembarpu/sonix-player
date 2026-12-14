@@ -20,7 +20,8 @@ HARNESS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-static const char *card, *url, *cert;
+static const char *card, *config;
+const char *config_path(void) { return config; }
 const char *storage_sd_root(void) { return card; }
 bool storage_sd_ready(void) { return true; }
 bool storage_sd_writable(void) { return true; }
@@ -29,23 +30,22 @@ void wifi_get_status(wifi_status_t *out) {
 }
 const char *tr(const char *text) { return text; }
 const char *config_get(const char *section, const char *key, const char *fallback) {
-    if (!strcmp(section, "network") && !strcmp(key, "ca_bundle")) return cert;
-    if (!strcmp(section, "library_sync")) {
-        return !strcmp(key, "url") ? url : "fixture-token-of-adequate-length";
-    }
+    (void)section;
+    (void)key;
     return fallback;
 }
 bool library_refresh_after_sync(const char *root, const char *scope, void (*finished)(bool)) {
     assert(!strcmp(root, card));
-    assert(scope && strstr(scope, "/Syncthing Music/Album"));
+    assert(scope && strstr(scope, "/Music/Album"));
     assert(!finished);
     puts("indexed: Album");
     return true;
 }
 void gui_notify_popup(const char *text) { puts(text); }
 int main(int argc, char **argv) {
-    assert(argc == 4);
-    card = argv[1]; url = argv[2]; cert = argv[3];
+    assert(argc == 3);
+    card = argv[1]; config = argv[2];
+    if (getenv("SONIX_FIXTURE_IMPORT")) library_sync_import_source();
     library_sync_start();
     for (int i = 0; i < 500 && library_sync_active(); ++i) usleep(10000);
     return library_sync_active();
@@ -61,7 +61,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sonix-library-sync-") as temp:
         work = Path(temp)
         card = work / "card"
-        managed = card / "Syncthing Music"
+        managed = card / "Music"
         managed.mkdir(parents=True)
         kept = managed / "Keep.flac"
         kept.write_bytes(b"existing offline track")
@@ -126,7 +126,7 @@ def main():
 
         cert, key = work / "cert.pem", work / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
                         "-keyout", key, "-out", cert], capture_output=True, check=True)
         (work / "client.c").write_text(HARNESS)
         client = work / "client"
@@ -140,15 +140,23 @@ def main():
             server.socket = context.wrap_socket(server.socket, server_side=True)
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            args = [client, card, f"https://localhost:{server.server_port}", cert]
+            config = work / "device_config.ini"
+            setup = card / "sonix-library-source.txt"
+            setup.write_bytes(f"https://127.0.0.1:{server.server_port}\nfixture-token-of-adequate-length\n".encode() + cert.read_bytes())
+            args = [client, card, config]
             try:
-                def call(connected=True):
+                def call(connected=True, import_source=False):
                     env = os.environ.copy()
                     env.pop("SONIX_FIXTURE_WIFI", None)
+                    env.pop("SONIX_FIXTURE_IMPORT", None)
                     if connected:
                         env["SONIX_FIXTURE_WIFI"] = "1"
+                    if import_source:
+                        env["SONIX_FIXTURE_IMPORT"] = "1"
                     return subprocess.check_output(args, timeout=9, text=True, env=env)
-                first = call(connected=False)
+                first = call(connected=False, import_source=True)
+                assert "Library source saved" in first and not setup.exists()
+                assert (work / "device_config.ini.library-source").stat().st_mode & 0o777 == 0o600
                 assert "interrupted" in first and receipt.read_bytes() == seed
                 assert not (managed / "_sonix_playlists/Latest.m3u").exists()
                 assert (managed / ".sonix-library-sync.part").stat().st_size == 32768

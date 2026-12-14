@@ -6,6 +6,7 @@
 
 #include "src/system/core/lang.h"
 
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -73,6 +74,7 @@ struct openssl_api {
 	int (*SSL_set_fd)(SSL *, int fd);
 	long (*SSL_ctrl)(SSL *, int cmd, long larg, void *parg);
 	int (*SSL_set1_host)(SSL *, const char *hostname);
+	void *(*SSL_get0_param)(SSL *);
 	int (*SSL_connect)(SSL *);
 	int (*SSL_read)(SSL *, void *buf, int num);
 	int (*SSL_write)(SSL *, const void *buf, int num);
@@ -84,6 +86,7 @@ struct openssl_api {
 	unsigned long (*ERR_get_error)(void);
 	void (*ERR_error_string_n)(unsigned long e, char *buf, size_t len);
 	const char *(*X509_verify_cert_error_string)(long n);
+	int (*X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
 	const char *(*OpenSSL_version)(int type); // optional; NULL is fine
 };
 
@@ -153,6 +156,7 @@ static bool load_symbols(void) {
 	BIND(lib_ssl, SSL_set_fd);
 	BIND(lib_ssl, SSL_ctrl);
 	BIND(lib_ssl, SSL_set1_host);
+	BIND(lib_ssl, SSL_get0_param);
 	BIND(lib_ssl, SSL_connect);
 	BIND(lib_ssl, SSL_read);
 	BIND(lib_ssl, SSL_write);
@@ -163,6 +167,7 @@ static bool load_symbols(void) {
 	BIND(lib_crypto, ERR_get_error);
 	BIND(lib_crypto, ERR_error_string_n);
 	BIND(lib_crypto, X509_verify_cert_error_string);
+	BIND(lib_crypto, X509_VERIFY_PARAM_set1_ip_asc);
 
 	// Only for the log line, and its name changed between 1.0 and 1.1.
 	void *v = dlsym(lib_crypto, "OpenSSL_version");
@@ -366,7 +371,34 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
 	}
 }
 
+tls_trust_t *tls_trust_open(const char *ca_file) {
+	if (!ensure_loaded()) {
+		return NULL;
+	}
+	SSL_CTX *ctx = api.SSL_CTX_new(api.TLS_client_method());
+	if (!ctx) {
+		return NULL;
+	}
+	if (api.SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
+		api.SSL_CTX_free(ctx);
+		return NULL;
+	}
+	api.SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, NULL);
+	api.SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+	return ctx;
+}
+
+void tls_trust_close(tls_trust_t *trust) {
+	if (trust) {
+		api.SSL_CTX_free(trust);
+	}
+}
+
 tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+	return tls_client_trusted(fd, hostname, err, err_size, NULL);
+}
+
+tls_conn_t *tls_client_trusted(int fd, const char *hostname, char *err, size_t err_size, tls_trust_t *trust) {
 	if (err && err_size) {
 		err[0] = '\0';
 	}
@@ -380,7 +412,7 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 		return NULL;
 	}
 
-	SSL *ssl = api.SSL_new(shared_ctx);
+	SSL *ssl = api.SSL_new(trust ? trust : shared_ctx);
 	if (!ssl) {
 		if (err) {
 			snprintf(err, err_size, "%s", tr("tls_no_memory"));
@@ -399,10 +431,15 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	//   certificate against the requested one. Without it a valid certificate
 	//   for any other domain would sail through, and the whole exercise would
 	//   be pointless.
-	api.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)hostname);
-	api.SSL_set1_host(ssl, hostname);
+	struct in_addr address;
+	bool numeric = inet_pton(AF_INET, hostname, &address) == 1;
+	if (!numeric) {
+		api.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)hostname);
+	}
+	int verify_name = numeric ? api.X509_VERIFY_PARAM_set1_ip_asc(api.SSL_get0_param(ssl), hostname)
+							  : api.SSL_set1_host(ssl, hostname);
 
-	if (api.SSL_set_fd(ssl, fd) != 1) {
+	if (verify_name != 1 || api.SSL_set_fd(ssl, fd) != 1) {
 		api.SSL_free(ssl);
 		if (err) {
 			snprintf(err, err_size, "%s", tr("tls_handshake_failed"));

@@ -13,7 +13,7 @@ REPO = Path(__file__).resolve().parents[2]
 def main():
     with tempfile.TemporaryDirectory(prefix="sonix-synced-playlists-") as directory:
         card = Path(directory)
-        managed = card / "Syncthing Music"
+        managed = card / "Music"
         artist = managed / "Artist"
         artist.mkdir(parents=True)
         for name in ("One.flac", "Two.flac"):

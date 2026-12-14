@@ -28,7 +28,7 @@
 // file as written by this player. It is a comment, so every other player still
 // reads the file, and it is read back either way, so a marker added by hand
 // without the '#' is still understood and never counted as a track.
-#define OFFLINE_MUSIC_DIR "Syncthing Music" // Existing card path, also used by exported M3Us.
+#define OFFLINE_MUSIC_DIR "Music"
 
 #define PLAYLISTS_MARKER "[Sonix Playlist]"
 

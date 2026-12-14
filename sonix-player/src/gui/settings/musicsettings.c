@@ -37,6 +37,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/library/library.h"
+#include "src/system/net/librarysync.h"
 #include "src/system/library/metadata.h"
 
 lv_obj_t *musicsettings_screen;
@@ -1490,6 +1491,16 @@ static void allow_delete_cb(lv_event_t *e) {
 	medialist_set_allow_delete(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
+static void import_sync_source_cb(lv_event_t *event) {
+	(void)event;
+	library_sync_import_source();
+}
+
+static void forget_sync_source_cb(lv_event_t *event) {
+	(void)event;
+	library_sync_forget_source();
+}
+
 static void build_library_page(gui_config_t *cfg) {
 	library_screen = lv_obj_create(NULL);
 	lv_obj_t *container = settingsrow_page(library_screen, cfg, "musicsettings_library");
@@ -1498,6 +1509,8 @@ static void build_library_page(gui_config_t *cfg) {
 	// Which tiles the Music page shows, and in what order.
 	musictiles_init(cfg);
 	settingsrow_add(container, "musicsettings_rearrange_main_page", NULL, switch_screen_cb, musictiles_screen);
+	settingsrow_add(container, "Import sync source", NULL, import_sync_source_cb, NULL);
+	settingsrow_add(container, "Forget sync source", NULL, forget_sync_source_cb, NULL);
 
 	// The album carousel. Off by default: it is a second way into the records,
 	// not a replacement for the list, and the covers it draws are decoded at a
