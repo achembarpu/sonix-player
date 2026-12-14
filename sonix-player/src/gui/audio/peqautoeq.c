@@ -836,17 +836,22 @@ static void build_pages(gui_config_t *config) {
 void peqautoeq_init(gui_config_t *config) {
 	cfg = config;
 	set_paths();
-	build_pages(config);
 }
 
-lv_obj_t *peqautoeq_screen(void) { return search_screen; }
+lv_obj_t *peqautoeq_screen(void) {
+	if (!search_screen) {
+		build_pages(cfg);
+	}
+	return search_screen;
+}
 
 void peqautoeq_set_reload_cb(void (*cb)(void)) { reload_cb = cb; }
 
 void peqautoeq_open(void) {
+	lv_obj_t *screen = peqautoeq_screen();
 	lv_textarea_set_text(search_field, "");
 	keyboard_reset(search_keyboard);
-	switch_screen(search_screen);
+	switch_screen(screen);
 	lv_obj_add_state(search_field, LV_STATE_FOCUSED);
 	lv_obj_send_event(search_field, LV_EVENT_FOCUSED, NULL);
 }

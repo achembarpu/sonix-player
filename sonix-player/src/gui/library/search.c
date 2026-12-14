@@ -972,9 +972,9 @@ static void refresh_theme(void) {
 
 // ---------------------------------------------------------------------------
 
-void search_open(void) { switch_screen(search_screen); }
+static gui_config_t *search_cfg;
 
-void search_init(gui_config_t *cfg) {
+static void build_search(gui_config_t *cfg) {
 	search_timer = lv_timer_create(search_tick, 50, NULL);
 	lv_timer_pause(search_timer);
 	search_screen = lv_obj_create(NULL);
@@ -1095,4 +1095,13 @@ void search_init(gui_config_t *cfg) {
 	lv_obj_add_event_cb(search_screen, screen_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(search_screen);
 	player_sheet_attach_drag(search_screen, true);
+}
+
+void search_init(gui_config_t *cfg) { search_cfg = cfg; }
+
+void search_open(void) {
+	if (!search_screen) {
+		build_search(search_cfg);
+	}
+	switch_screen(search_screen);
 }

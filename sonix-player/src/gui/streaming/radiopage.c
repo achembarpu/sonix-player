@@ -1219,8 +1219,13 @@ static void recent_cb(lv_event_t *e) {
 	open_stored(LIST_RECENT, "radio_recently_played");
 }
 
+static void build_search_page(gui_config_t *cfg);
+
 static void search_cb(lv_event_t *e) {
 	(void)e;
+	if (!search_field) {
+		build_search_page(g_cfg);
+	}
 	lv_textarea_set_text(search_field, "");
 	switch_screen(radiosearch_screen);
 }
@@ -1419,7 +1424,6 @@ void radiopage_init(gui_config_t *cfg) {
 	hide(hub_wifi_row);
 
 	build_list_page(cfg);
-	build_search_page(cfg);
 
 	lv_obj_add_event_cb(radiopage_screen, hub_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 
