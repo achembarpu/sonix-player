@@ -14,7 +14,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "src/gui/shell/gui.h"
 #include "src/system/core/config.h"
 #include "src/system/core/sha256.h"
 #include "src/system/device/system.h"
@@ -32,7 +31,6 @@
 #define CATALOG_TIMEOUT 25
 #define CATALOG_PREPARE_TIMEOUT (15 * 60)
 #define FILE_RETRIES 3
-#define SOURCE_NAME "sonix-aurral-source.txt"
 #define SOURCE_LIMIT (16 * 1024)
 
 static atomic_bool active, cancelled;
@@ -48,8 +46,6 @@ static void reset_status(const char *text) {
 bool library_sync_active(void) { return atomic_load(&active); }
 void library_sync_cancel(void) { atomic_store(&cancelled, true); }
 
-bool library_sync_enabled(void) { return config_get_bool("library_sync", "enabled", true); }
-
 bool library_sync_playlists_only(void) { return config_get_bool("library_sync", "playlists_only", false); }
 
 void library_sync_set_playlists_only(bool playlists_only) {
@@ -57,14 +53,6 @@ void library_sync_set_playlists_only(bool playlists_only) {
 		config_set_bool("library_sync", "playlists_only", playlists_only);
 		config_save();
 		reset_status(NULL);
-	}
-}
-
-void library_sync_set_enabled(bool enabled) {
-	config_set_bool("library_sync", "enabled", enabled);
-	config_save();
-	if (!enabled && library_sync_active()) {
-		library_sync_cancel();
 	}
 }
 
@@ -272,60 +260,13 @@ static bool source_load(const char *path, sync_job_t *job) {
 	return true;
 }
 
-void library_sync_import_source(void) {
-	if (library_sync_active()) {
-		gui_notify_popup("Wait for the current sync to finish");
-		return;
-	}
-	char path[512], stage[544];
-	if (!source_path(path) || !storage_sd_ready()) {
-		gui_notify_popup("Insert the setup card");
-		return;
-	}
-	int card = open(storage_sd_root(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-	int from = card >= 0 ? openat(card, SOURCE_NAME, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
-	struct stat info;
-	bool ok = from >= 0 && fstat(from, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= SOURCE_LIMIT;
-	snprintf(stage, sizeof(stage), "%s.XXXXXX", path);
-	int to = ok ? mkstemp(stage) : -1;
-	sync_job_t *job = calloc(1, sizeof(*job));
-	if (to >= 0 && job) {
-		ssize_t n = read(from, job->buffer, SOURCE_LIMIT + 1);
-		ok = n == info.st_size && write_all(to, job->buffer, (size_t)n) && fsync(to) == 0 &&
-			 source_load(stage, job) && rename(stage, path) == 0;
-		tls_trust_close(job->trust);
-	} else {
-		ok = false;
-	}
-	free(job);
-	if (to >= 0) {
-		close(to);
-		unlink(stage);
-	}
-	if (from >= 0) {
-		close(from);
-	}
-	bool removed = ok && unlinkat(card, SOURCE_NAME, 0) == 0;
-	if (ok) {
-		reset_status(NULL);
-	}
-	if (card >= 0) {
-		close(card);
-	}
-	gui_notify_popup(!ok ? "Check sonix-aurral-source.txt" : removed ? "Library source saved"
-																  : "Source saved. Remove the setup file from the card");
-}
-
-void library_sync_forget_source(void) {
+bool library_sync_forget_source(void) {
 	char path[512];
-	if (library_sync_active()) {
-		gui_notify_popup("Wait for the current sync to finish");
-	} else if (source_path(path) && (unlink(path) == 0 || errno == ENOENT)) {
-		reset_status(NULL);
-		gui_notify_popup("Library source removed");
-	} else {
-		gui_notify_popup("Could not remove the library source");
+	if (library_sync_active() || !source_path(path) || (unlink(path) != 0 && errno != ENOENT)) {
+		return false;
 	}
+	reset_status(NULL);
+	return true;
 }
 
 typedef enum { BODY_COMPLETE, BODY_INTERRUPTED, BODY_STOPPED } body_result_t;
@@ -697,7 +638,7 @@ static void *run(void *arg) {
 }
 
 void library_sync_start(void) {
-	if (library_sync_active() || !library_sync_enabled()) {
+	if (library_sync_active()) {
 		return;
 	}
 	if (!storage_sd_ready() || !storage_sd_writable()) {

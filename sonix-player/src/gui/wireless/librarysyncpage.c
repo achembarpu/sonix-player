@@ -16,9 +16,9 @@
 
 static gui_config_t *config;
 static lv_obj_t *screen, *edit_screen;
-static lv_obj_t *status, *sync_row, *edit_row, *use_switch;
-static lv_obj_t *playlists_pill, *full_library_pill;
-static lv_obj_t *address_field, *token_field, *forget_row, *import_row;
+static lv_obj_t *status, *sync_row, *connect_row;
+static lv_obj_t *scope_card, *playlists_pill, *full_library_pill;
+static lv_obj_t *address_field, *token_field, *disconnect_row;
 static keyboard_t *keyboard;
 static bool configured;
 
@@ -36,15 +36,14 @@ static void paint_scope(void) {
 
 static void refresh(lv_timer_t *timer) {
 	(void)timer;
-	bool enabled = library_sync_enabled();
 	bool active = library_sync_active();
 	const char *message = library_sync_status();
-	if (!active) {
-		message = !enabled ? "Off" : !configured ? "Setup needed" : message ? message : "Ready";
-	}
+	lv_obj_set_hidden(scope_card, !configured);
+	lv_obj_set_hidden(sync_row, !configured);
+	lv_obj_set_hidden(status, !configured || (!active && !message));
 	unsigned kib = library_sync_received_kib();
 	char display[160];
-	if ((active || (enabled && configured)) && kib) {
+	if (kib) {
 		snprintf(display, sizeof(display), "%s\n%s %u · %u.%u MiB", tr(message ? message : "Syncing library…"),
 				 tr("Files received"), library_sync_files(), kib / 1024, kib % 1024 * 10 / 1024);
 		set_label(status, display);
@@ -52,9 +51,8 @@ static void refresh(lv_timer_t *timer) {
 		set_label(status, tr(message ? message : "Checking catalog…"));
 	}
 	set_label(settingsrow_name_label(sync_row), tr(active ? "Stop sync" : "Sync now"));
-	lv_obj_set_state(sync_row, LV_STATE_DISABLED, !active && (!enabled || !configured));
-	lv_obj_set_state(edit_row, LV_STATE_DISABLED, active);
-	lv_obj_set_state(use_switch, LV_STATE_CHECKED, enabled);
+	set_label(settingsrow_name_label(connect_row), tr(configured ? "Edit connection" : "Connect to Aurral"));
+	lv_obj_set_state(connect_row, LV_STATE_DISABLED, active);
 	lv_obj_set_state(playlists_pill, LV_STATE_DISABLED, active);
 	lv_obj_set_state(full_library_pill, LV_STATE_DISABLED, active);
 }
@@ -66,11 +64,6 @@ static void sync_cb(lv_event_t *event) {
 	} else {
 		library_sync_start();
 	}
-	refresh(NULL);
-}
-
-static void enabled_cb(lv_event_t *event) {
-	library_sync_set_enabled(lv_obj_has_state(lv_event_get_target(event), LV_STATE_CHECKED));
 	refresh(NULL);
 }
 
@@ -87,8 +80,7 @@ static void hide_keyboard(void) {
 	keyboard_set_visible(keyboard, false);
 	keyboard_show_caret(address_field, false);
 	keyboard_show_caret(token_field, false);
-	lv_obj_set_hidden(import_row, false);
-	lv_obj_set_hidden(forget_row, !configured);
+	lv_obj_set_hidden(disconnect_row, !configured);
 }
 
 static void keyboard_done_cb(lv_event_t *event) {
@@ -101,8 +93,7 @@ static void field_cb(lv_event_t *event) {
 	keyboard_set_field(keyboard, field);
 	keyboard_show_caret(address_field, field == address_field);
 	keyboard_show_caret(token_field, field == token_field);
-	lv_obj_set_hidden(import_row, true);
-	lv_obj_set_hidden(forget_row, true);
+	lv_obj_set_hidden(disconnect_row, true);
 	keyboard_set_visible(keyboard, true);
 }
 
@@ -111,7 +102,7 @@ static void reset_fields(void) {
 	configured = library_sync_address(address, sizeof(address));
 	lv_textarea_set_text(address_field, address);
 	lv_textarea_set_text(token_field, "");
-	lv_textarea_set_placeholder_text(token_field, tr(configured ? "New personal API key" : "Personal API key"));
+	lv_textarea_set_placeholder_text(token_field, tr(configured ? "New API key" : "Personal API key"));
 	keyboard_reset(keyboard);
 	hide_keyboard();
 	refresh(NULL);
@@ -132,21 +123,19 @@ static void save_cb(lv_event_t *event) {
 	switch_screen_return_to(screen);
 }
 
-static void import_cb(lv_event_t *event) {
-	(void)event;
-	library_sync_import_source();
-	reset_fields();
-}
-
-static void forget_source(void *user) {
+static void disconnect_source(void *user) {
 	(void)user;
-	library_sync_forget_source();
+	if (!library_sync_forget_source()) {
+		gui_notify_popup(tr("Could not disconnect Aurral"));
+		return;
+	}
 	reset_fields();
+	switch_screen_return_to(screen);
 }
 
-static void forget_cb(lv_event_t *event) {
+static void disconnect_cb(lv_event_t *event) {
 	(void)event;
-	confirm_show(tr("Forget library source?"), NULL, tr("Forget source"), forget_source, NULL);
+	confirm_show("Disconnect Aurral?", NULL, NULL, disconnect_source, NULL);
 }
 
 static lv_obj_t *add_field(lv_obj_t *parent, const char *name, unsigned max_length) {
@@ -172,21 +161,21 @@ static void edit_cb(lv_event_t *event) {
 		edit_screen = lv_obj_create(NULL);
 		lv_obj_t *content = settingsrow_page(edit_screen, config, "Edit connection");
 		settingsrow_title_corner_slots(settingsrow_page_title(edit_screen), config, 0);
-		lv_obj_set_style_pad_row(content, 14, 0);
-		settingsrow_heading(content, "Aurral HTTPS address");
+		lv_obj_set_style_pad_row(content, 12, 0);
+		settingsrow_heading(content, "Server URL");
 		address_field = add_field(content, "https://", 255);
-		settingsrow_heading(content, "Aurral API key");
+		settingsrow_heading(content, "API key");
 		token_field = add_field(content, "Personal API key", 128);
 		keyboard_style_password(token_field, 0);
 		settingsrow_action(content, "Save", save_cb, NULL);
-		import_row = settingsrow_action(content, "Import setup file", import_cb, NULL);
-		forget_row = settingsrow_action(content, "Forget source", forget_cb, NULL);
+		disconnect_row = settingsrow_action(content, "disconnect", disconnect_cb, NULL);
 		keyboard = keyboard_create(edit_screen, config->screen_width, 308, address_field, NULL,
 								   tr("done"), keyboard_done_cb, NULL);
 		lv_obj_add_event_cb(edit_screen, clear_token_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 		switcher_attach_back_gesture(edit_screen);
 	}
 	reset_fields();
+	set_label(settingsrow_page_title(edit_screen), tr(configured ? "Edit connection" : "Connect to Aurral"));
 	switch_screen(edit_screen);
 }
 
@@ -198,26 +187,22 @@ void librarysyncpage_open(void) {
 		lv_obj_t *content = settingsrow_page(screen, config, "Library Sync");
 		settingsrow_title_corner_slots(settingsrow_page_title(screen), config, 0);
 		lv_obj_set_style_pad_row(content, 14, 0);
+		lv_obj_t *pills = NULL;
+		scope_card = settingsrow_pills(content, "Sync scope", &pills);
+		full_library_pill = settingsrow_pill(pills, "Full library", 0, scope_cb);
+		playlists_pill = settingsrow_pill(pills, "playlists", 1, scope_cb);
+		lv_obj_set_style_opa(full_library_pill, LV_OPA_50, LV_STATE_DISABLED);
+		lv_obj_set_style_opa(playlists_pill, LV_OPA_50, LV_STATE_DISABLED);
+		theme_register_refresh(paint_scope);
+		sync_row = settingsrow_action(content, "Sync now", sync_cb, NULL);
 		status = lv_label_create(content);
 		lv_obj_set_width(status, LV_PCT(100));
-		lv_obj_set_style_pad_ver(status, 12, 0);
 		lv_obj_set_style_pad_hor(status, 14, 0);
 		lv_obj_add_style(status, &theme_style_text_dim, 0);
 		lv_obj_set_style_text_font(status, &font_ui_24, 0);
-		settingsrow_toggle(content, "Use Library Sync", &use_switch, enabled_cb);
-		lv_obj_t *pills = NULL;
-		settingsrow_pills(content, "Sync scope", &pills);
-		playlists_pill = settingsrow_pill(pills, "playlists", 1, scope_cb);
-		full_library_pill = settingsrow_pill(pills, "Full library", 0, scope_cb);
-		lv_obj_set_style_opa(playlists_pill, LV_OPA_50, LV_STATE_DISABLED);
-		lv_obj_set_style_opa(full_library_pill, LV_OPA_50, LV_STATE_DISABLED);
-		theme_register_refresh(paint_scope);
-		sync_row = settingsrow_action(content, "Sync now", sync_cb, NULL);
-		edit_row = settingsrow_add(content, "Edit connection", NULL, edit_cb, NULL);
-		lv_obj_add_style(sync_row, &theme_style_card, LV_STATE_DISABLED);
-		lv_obj_add_style(edit_row, &theme_style_card, LV_STATE_DISABLED);
-		lv_obj_set_style_opa(sync_row, LV_OPA_50, LV_STATE_DISABLED);
-		lv_obj_set_style_opa(edit_row, LV_OPA_50, LV_STATE_DISABLED);
+		connect_row = settingsrow_add(content, "Connect to Aurral", NULL, edit_cb, NULL);
+		lv_obj_add_style(connect_row, &theme_style_card, LV_STATE_DISABLED);
+		lv_obj_set_style_opa(connect_row, LV_OPA_50, LV_STATE_DISABLED);
 		pagetimer_bind(lv_timer_create(refresh, 400, NULL), screen, NULL);
 		switcher_attach_back_gesture(screen);
 	}

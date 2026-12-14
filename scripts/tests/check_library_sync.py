@@ -41,40 +41,32 @@ bool library_refresh_after_sync(const char *root, const char *scope, void (*fini
     puts("indexed: Album");
     return true;
 }
-void gui_notify_popup(const char *text) { puts(text); }
-static bool enabled = true;
 static bool playlists_only, scope_saved;
 bool config_get_bool(const char *section, const char *key, bool fallback) {
     assert(!strcmp(section, "library_sync"));
-    if (!strcmp(key, "enabled")) return enabled;
     if (!strcmp(key, "playlists_only")) return scope_saved ? playlists_only : fallback;
     return fallback;
 }
 void config_set_bool(const char *section, const char *key, bool value) {
     assert(!strcmp(section, "library_sync"));
-    if (!strcmp(key, "enabled")) enabled = value;
-    else if (!strcmp(key, "playlists_only")) {
-        playlists_only = value;
-        scope_saved = true;
-    }
-    else assert(false);
+    assert(!strcmp(key, "playlists_only"));
+    playlists_only = value;
+    scope_saved = true;
 }
 bool config_save(void) { return true; }
 int main(int argc, char **argv) {
     assert(argc == 3);
     card = argv[1]; config = argv[2];
     char source[256];
-    if (getenv("SONIX_FIXTURE_IMPORT")) {
+    if (getenv("SONIX_FIXTURE_DISCONNECT")) {
+        assert(library_sync_address(source, sizeof(source)));
+        assert(library_sync_forget_source());
         assert(!library_sync_address(source, sizeof(source)));
-        library_sync_import_source();
+        return 0;
     }
     assert(library_sync_address(source, sizeof(source)));
     assert(!library_sync_save_source("https://different.example", ""));
     assert(library_sync_save_source(source, ""));
-    library_sync_set_enabled(false);
-    library_sync_start();
-    assert(!library_sync_active());
-    library_sync_set_enabled(true);
     assert(!library_sync_playlists_only());
     library_sync_set_playlists_only(!getenv("SONIX_FIXTURE_FULL_LIBRARY"));
     library_sync_start();
@@ -203,32 +195,29 @@ def main():
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             config = work / "device_config.ini"
-            setup = card / "sonix-aurral-source.txt"
             profile = f"https://127.0.0.1:{server.server_port}\nfixture-token-of-adequate-length\n".encode() + cert.read_bytes()
-            setup.write_bytes(profile)
-            old_profile = work / "device_config.ini.library-source"
-            old_profile.write_bytes(profile)
-            old_profile.chmod(0o600)
+            source = work / "device_config.ini.aurral-source"
+            source.touch(mode=0o600)
+            source.write_bytes(profile)
             args = [client, card, config]
             try:
-                def call(connected=True, import_source=False, full_library=False, stop_preparing=False):
+                def call(connected=True, full_library=False, stop_preparing=False, disconnect=False):
                     env = os.environ.copy()
                     env.pop("SONIX_FIXTURE_WIFI", None)
-                    env.pop("SONIX_FIXTURE_IMPORT", None)
                     env.pop("SONIX_FIXTURE_FULL_LIBRARY", None)
                     env.pop("SONIX_FIXTURE_STOP_PREPARING", None)
+                    env.pop("SONIX_FIXTURE_DISCONNECT", None)
                     if connected:
                         env["SONIX_FIXTURE_WIFI"] = "1"
-                    if import_source:
-                        env["SONIX_FIXTURE_IMPORT"] = "1"
                     if full_library:
                         env["SONIX_FIXTURE_FULL_LIBRARY"] = "1"
                     if stop_preparing:
                         env["SONIX_FIXTURE_STOP_PREPARING"] = "1"
+                    if disconnect:
+                        env["SONIX_FIXTURE_DISCONNECT"] = "1"
                     return subprocess.check_output(args, timeout=9, text=True, env=env)
-                first = call(connected=False, import_source=True)
-                assert "Library source saved" in first and not setup.exists()
-                assert (work / "device_config.ini.aurral-source").stat().st_mode & 0o777 == 0o600
+                first = call(connected=False)
+                assert source.stat().st_mode & 0o777 == 0o600
                 assert "interrupted" in first and receipt.read_bytes() == seed
                 assert not (managed / "_sonix_playlists/Latest.m3u").exists()
                 assert (managed / ".sonix-library-sync.part").stat().st_size == 32768
@@ -266,6 +255,10 @@ def main():
                 previous_requests = len(seen)
                 assert "complete" in call(full_library=True)
                 assert seen[previous_requests:] == [(manifest_path, None)]
+                call(disconnect=True)
+                assert not source.exists()
+                assert (managed / "Album/Track.flac").read_bytes() == audio
+                assert (managed / "_sonix_playlists/Latest.m3u").read_bytes() == reordered
             finally:
                 server.shutdown()
                 thread.join()

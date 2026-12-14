@@ -6,13 +6,13 @@
 
 Use an Aurral build that supports the library sync endpoints. Create a dedicated personal API key in Aurral under **Settings → Profile → Security & access**. Use the same HTTPS origin you use for Aurral in your browser. The certificate must match the configured name or IP address.
 
-Open **Wireless → Library Sync → Edit connection**. Enter the Aurral HTTPS origin and personal API key. Sonix stores them in a root-only file on internal storage. Leaving the key blank keeps the current key when saving the same address. **Forget source** clears the profile and leaves your music and playlists on the card.
+Open **Wireless → Library Sync → Connect to Aurral**. Enter the HTTPS origin and personal API key, then tap **Save**. Sonix stores both in a root-only file on internal storage. Under **Edit connection**, leaving the key blank keeps the current key when saving the same address. **Disconnect** clears the profile and leaves your music and playlists on the card.
 
-You can use **Import setup file** instead of typing on the R1. Put `sonix-aurral-source.txt` at the root of the microSD card. The first line is the HTTPS origin with no trailing slash, and the second is the personal API key. For a private CA or self-signed certificate, append the public PEM trust certificate below the key. Sonix removes the setup file after storing it internally. Remove any remaining copies from the card and the computer used to prepare it.
+If Aurral uses a private CA, install its public CA certificate in the R1's trusted CA bundle. Sonix also reads an administrator-provisioned bundle from the `[network]` setting `ca_bundle`. Existing source profiles with a private certificate retain it when you edit the key for the same address.
 
 ## Use and verify
 
-Connect to a Wi-Fi network that reaches Aurral, turn on **Use Library Sync**, and tap **Sync now**. The default **Full library** syncs the whole library. Choose **Playlists** to limit downloads to tracks used by your accessible playlists and flows. Aurral may need time to prepare the first catalog. Tap **Stop sync** to pause. The player can resume a partial download later and verifies each file before saving it. Music already on the card is reused when its path and contents match. Files removed from a source playlist stay on the card.
+Connect to a Wi-Fi network that reaches Aurral, then tap **Sync now**. **Full library** is selected by default. Choose **Playlists** if you only want tracks used by your accessible playlists and flows. Aurral may need time to prepare the first catalog. Tap **Stop sync** to pause. The player can resume a partial download later and verifies each file before saving it. Music already on the card is reused when its path and contents match. Files removed from a source playlist stay on the card.
 
 ## Sync protocol
 
