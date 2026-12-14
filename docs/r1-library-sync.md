@@ -8,6 +8,8 @@ Use a disposable source and card directory first. Build the Homelab `sonix-playl
 
 Use `serve-library --check-paths` with `--music-root` and `--playlists-root` to check playlist paths without reading audio. Use `--catalog-only` with the three directory flags to build a verified catalog without starting a listener. To use the latest Aurral lists, pass their source directory as `--playlists-root` and Aurral's absolute music path as `--aurral-root`. The publisher builds portable M3Us without modifying those source lists. It maps entries to the actual catalog spelling, reports unavailable tracks, and leaves an old playlist on the card if every entry in its replacement is unavailable. Filenames that collide on the card stop publication.
 
+Reuse the same private SSD `--catalog-dir` across publications. The first publication hashes the audio. Later publications reuse hashes for files whose identity, size, modification time and change time match the saved fingerprints. The R1 still verifies the bytes it downloads.
+
 For a card that already holds the library, use `sonix-playlists seed-library --catalog /absolute/path/library-v1.tsv --card-music '/Volumes/Card/Syncthing Music'` on the Mac. It reads the card and writes the verified-file ledger after comparing file digests. It makes no copies of the music. Safely eject the card when it finishes.
 
 Use a private `SONIX_CONFIG` profile or the player's internal settings for the manually provisioned `[library_sync]` section. Set `url` to the HTTPS origin without a trailing slash and `token` to the corresponding bearer token. A test CA may be set as `[network] ca_bundle` in the temporary profile. Keep test credentials and trust material outside source control. The player validates the source hostname.
